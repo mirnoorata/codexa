@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isTestPath } from "../language.js";
+import { isRunnableTestPath, isTestPath } from "../language.js";
 import type { ChangeType, CodexaIndex, Confidence, EvidenceTier, FileFact, TestRecommendation, TestRecommendationProvenance, TestRecommendationProvenanceSource } from "../types.js";
 import { uniqueSorted } from "../util.js";
 import { candidateTestCommand } from "./test-commands.js";
@@ -55,7 +55,7 @@ export function recommendTests(
   const testFiles: FileFact[] = [];
   for (const file of index.files) {
     fileByPath.set(file.path, file);
-    if (file.test) testFiles.push(file);
+    if (file.test && isRunnableTestPath(file.path)) testFiles.push(file);
   }
   const importsByResolvedPath = new Map<string, CodexaIndex["imports"]>();
   for (const edge of index.imports) {
@@ -98,6 +98,12 @@ export function recommendTests(
     provenanceSource: TestRecommendationProvenanceSource = evidenceTier === "heuristic" || evidenceTier === "fallback" ? "heuristic_match" : "derived_impact_expansion",
     provenanceTargets: string[] = sourcePath ? [sourcePath] : paths
   ) => {
+    // Helpers, fixtures, setup files and docs in test directories carry test
+    // edges, but no runner executes them; tests that import them are still
+    // reached through the transitive importer walk below.
+    if (!isRunnableTestPath(pathValue)) {
+      return;
+    }
     const compatibilityGate = evidenceTier === "heuristic" || evidenceTier === "fallback";
     if (sourcePath && compatibilityGate && !compatibleTestPath(sourcePath, pathValue)) {
       return;

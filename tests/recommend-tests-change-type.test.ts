@@ -307,6 +307,37 @@ describe("recommendTests change-type filter", () => {
   });
 });
 
+describe("recommendTests runnable-test filter", () => {
+  it("recommends the tests behind a helper instead of the helper, fixtures, or docs", () => {
+    const index = {
+      snapshot: { repoRoot: "/fake/repo" },
+      files: [
+        { path: "src/auth.ts", test: false },
+        { path: "tests/auth-fixtures.ts", test: true },
+        { path: "tests/auth.test.ts", test: true },
+        { path: "tests/auth/README.md", test: true },
+        { path: "tests/auth/__init__.py", test: true },
+        { path: "tests/helpers/auth.ts", test: true }
+      ],
+      imports: [
+        { path: "tests/auth-fixtures.ts", specifier: "../src/auth", resolvedPath: "src/auth.ts" },
+        { path: "tests/helpers/auth.ts", specifier: "../../src/auth", resolvedPath: "src/auth.ts" },
+        { path: "tests/auth.test.ts", specifier: "./auth-fixtures", resolvedPath: "tests/auth-fixtures.ts" }
+      ],
+      testEdges: [
+        { path: "tests/auth-fixtures.ts", targetPath: "src/auth.ts", reason: "imports src/auth.ts", confidence: "authoritative" },
+        { path: "tests/helpers/auth.ts", targetPath: "src/auth.ts", reason: "imports src/auth.ts", confidence: "authoritative" }
+      ]
+    } as unknown as CodexaIndex;
+
+    const paths = recommendTests(index, ["src/auth.ts"], "/fake/repo").map((entry) => entry.path);
+    expect(paths).toEqual(["tests/auth.test.ts"]);
+
+    const changedHelper = recommendTests(index, ["tests/auth-fixtures.ts"], "/fake/repo").map((entry) => entry.path);
+    expect(changedHelper).toEqual(["tests/auth.test.ts"]);
+  });
+});
+
 function countedArrayReads<T>(values: T[]): { value: T[]; numericReads: () => number } {
   let numericReads = 0;
   const value = new Proxy(values, {

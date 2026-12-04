@@ -114,6 +114,77 @@ export function isTestPath(filePath: string): boolean {
   );
 }
 
+const TEST_SUPPORT_SEGMENTS = new Set([
+  "__fixtures__",
+  "__helpers__",
+  "__mocks__",
+  "__snapshots__",
+  "data",
+  "fakes",
+  "fixture",
+  "fixtures",
+  "helper",
+  "helpers",
+  "mocks",
+  "snapshots",
+  "stubs",
+  "support",
+  "test-data",
+  "testdata",
+  "utils"
+]);
+const TEST_SUPPORT_NAME =
+  /(?:^|[-_.])(?:conftest|fakes?|factor(?:y|ies)|fixtures?|helpers?|mocks?|setup|stubs?|support|teardown|utils?)(?:$|[-_.])/u;
+
+/**
+ * True when a test runner would execute the file as a test module, as opposed
+ * to test-support material that merely lives in a test directory (helpers,
+ * fixtures, setup files, snapshots, data, READMEs). `isTestPath` answers "is
+ * this test territory?"; recommendations and verification obligations need
+ * this narrower answer, or they ask for checks no runner can perform.
+ *
+ * Naming conventions follow runner defaults: Vitest/Jest/Mocha/Cypress
+ * `*.test|spec|cy.*`, pytest `test_*.py` / `*_test.py`, Go `*_test.go`,
+ * Maven/Gradle `Test*` / `*Test(s)` / `*TestCase` / `*IT`. Plain JavaScript,
+ * TypeScript and shell files directly in a test directory are runnable for
+ * directory-collecting runners (node --test, AVA, Jest `__tests__`, Bats),
+ * except AVA-style support: helper/fixture directories, `_`-prefixed files and
+ * support names. Cargo runs each top-level `tests/*.rs` as an integration test.
+ */
+export function isRunnableTestPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/gu, "/");
+  const lower = normalized.toLowerCase();
+  if (!isTestPath(lower)) {
+    return false;
+  }
+  if (
+    /\.(test|spec|cy)\.[cm]?[jt]sx?$/u.test(lower) ||
+    /(^|\/)test_[^/]+\.py$/u.test(lower) ||
+    /(^|\/)[^/]+_test\.(?:py|go)$/u.test(lower) ||
+    /(^|\/)tests\/[^/]+\.rs$/u.test(lower)
+  ) {
+    return true;
+  }
+  const segments = normalized.split("/");
+  const basename = segments[segments.length - 1] ?? "";
+  if (/\.(?:java|kt)$/u.test(lower)) {
+    return /^(?:Test[A-Z0-9_]\w*|\w+(?:Tests?|TestCase|IT))\.(?:java|kt)$/u.test(basename);
+  }
+  if (!/\.(?:[cm]?[jt]sx?|sh|bats)$/u.test(lower) || /\.d\.[cm]?ts$/u.test(lower)) {
+    return false;
+  }
+  const testRoot = segments.findIndex((segment) => /^(?:tests?|__tests__)$/iu.test(segment));
+  const belowTestRoot = testRoot >= 0 ? segments.slice(testRoot + 1, -1) : [];
+  if (belowTestRoot.some((segment) => TEST_SUPPORT_SEGMENTS.has(segment.toLowerCase()))) {
+    return false;
+  }
+  const stem = basename
+    .replace(/\.[^.]+$/u, "")
+    .replace(/([a-z0-9])([A-Z])/gu, "$1-$2")
+    .toLowerCase();
+  return !basename.startsWith("_") && !TEST_SUPPORT_NAME.test(stem);
+}
+
 export function isCypressTestPath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/gu, "/").toLowerCase();
   return /(^|\/)[^/]+\.cy\.[cm]?[jt]sx?$/u.test(normalized);
