@@ -3,7 +3,7 @@ import { focusBriefQuery, testPlanQuery } from "./queries.js";
 import { loadPolicyPack, type PolicyPackSummary } from "./policy-pack.js";
 import { loadTaskSnapshot, type TaskSnapshotLoadResult } from "./task-snapshots.js";
 import { freshnessBanner } from "./query/runtime.js";
-import { createQuerySession } from "./query/session.js";
+import { createQuerySession, type QuerySession } from "./query/session.js";
 import { evaluateRequiredChecks } from "./query/required-checks.js";
 import { formatVerificationCoverage, formatVerificationLedger, verificationCommandPlan, verificationEvidenceForCommandReports, verificationLedgerForPostEdit } from "./query/verification.js";
 import {
@@ -171,11 +171,15 @@ interface WorktreeShape {
   degradedReasons?: unknown;
 }
 
-export async function proveQuery(repoRoot: string, options: ProveOptions = {}): Promise<QueryResult> {
+/**
+ * `existingSession` lets a long-lived caller (the MCP server) reuse the index
+ * it already holds instead of re-reading and re-parsing the artifact from disk.
+ */
+export async function proveQuery(repoRoot: string, options: ProveOptions = {}, existingSession?: QuerySession): Promise<QueryResult> {
   const repo = path.resolve(repoRoot);
   const task = options.task?.trim() || "Codexa proof card";
   const diff = options.diff ?? true;
-  const session = await createQuerySession(repo, options);
+  const session = existingSession ?? await createQuerySession(repo, options);
   const focusPromise = focusBriefQuery(session, { task, diff, tokenBudget: Math.min(options.tokenBudget ?? 1800, 3000), limit: 8 }, options);
   const policiesPromise = loadPolicyPack(repo);
   const snapshotLoad = await loadTaskSnapshot(repo, options.taskId);
