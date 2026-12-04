@@ -317,6 +317,8 @@ symbol report.
 
 Unchanged files are reused from a content-hash parse cache at `.codex/cache/codexa-parse-cache.json`. The cache stores pre-resolution parse results and rebases snapshot metadata on reuse. The resolver still runs over the full current index, so changed files can relink against cached unchanged files. Cache misses, corrupt caches, parser-version changes, missing entries, Git-inspection failures, and repository-tracked cache files fall back to normal parsing. Codexa does not overwrite a tracked parse cache: only its untracked local derived state is eligible for reuse or publication.
 
+TypeScript semantic assist results are cached per file at `.codex/cache/codexa-ts-semantic-cache.json`. Each entry records the file's compiler analysis as replayable operations, with the file's content hash, a semantic signature, a global-scope flag, and the repository files its analysis depends on. The signature hashes the file's tokens without comments, whitespace, and the bodies of functions, methods, arrows, and getters that declare a return type, and of setters; JavaScript files hash their full text because JSDoc defines types there. On the next run only changed files are reanalyzed, plus every file that transitively depends on a file whose signature changed. Cached results that point into a changed file are relocated to the declaration's new position. Programs for this partial analysis are rooted at the reanalyzed files and every global-scope file. A compiler, configuration, or indexed-file-set change; a change that reaches a global-scope file (scripts, `declare global` or `declare module` augmentations, UMD globals, triple-slash directives); reanalysis of more than 30% of the files; or any analysis error falls back to a full pass. Results are applied in path order, and a symbol merged across files resolves to its primary declaration, then the first in path order, so incremental and full passes produce the same facts. Setting `CODEXA_INCREMENTAL_VERIFY=1` also runs the full pass, keeps it if the two differ, and records a parser warning. The cache follows the parse cache's trust rules: a tracked or redirected copy is never read or overwritten.
+
 The resolver reads TypeScript `tsconfig.json` path aliases and project-reference
 metadata from indexed files. Import edges preserve both the exported/imported
 name and the local alias. The resolver then binds usage sites through named
@@ -701,7 +703,7 @@ Live indexing uses the same operational guarantees from the CLI side. A running
 `codexa watch <repo>` subscribes to git-visible directories with `fs.watch`,
 filters Codexa-generated paths, and polls freshness as a portable backstop for
 missed platform watcher events. It coalesces bursts into one rebuild and relies
-on the parse cache for unchanged files; it does not attempt per-file graph
+on the parse and TypeScript semantic caches for unchanged files; it does not attempt per-file graph
 patching in V1 because partial graph mutation is a larger correctness surface
 than a cache-backed full resolver pass.
 

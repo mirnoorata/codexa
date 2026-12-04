@@ -23,6 +23,13 @@ export interface ResolveSymbolOp {
   path: string;
   info: SymbolInfo;
   range: Range;
+  /**
+   * Position-independent key of the declaration in `path` (see
+   * `declarationLocators`), used to relocate the operation when that file
+   * changes without changing its signature. Absent when the declaration sits
+   * inside a body the signature ignores.
+   */
+  locator?: string;
 }
 
 /** A synthetic `default export` symbol in the analyzed file. */
@@ -101,8 +108,8 @@ export class SemanticOpRecorder {
     this.ops = { path, symbols: [], edges: [] };
   }
 
-  resolveSymbol(path: string, info: SymbolInfo, range: Range): SymbolHandle {
-    this.ops.symbols.push({ op: "symbol", path, info, range });
+  resolveSymbol(path: string, info: SymbolInfo, range: Range, locator: string | undefined): SymbolHandle {
+    this.ops.symbols.push(locator === undefined ? { op: "symbol", path, info, range } : { op: "symbol", path, info, range, locator });
     return { ref: this.ops.symbols.length - 1, path, kind: info.kind };
   }
 

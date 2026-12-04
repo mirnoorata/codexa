@@ -481,7 +481,8 @@ Pipeline:
 1. Discover git-visible files and dirty state.
 2. Parse source files and reuse the content-hash parse cache where possible.
 3. Import external static-analysis and symbol-report facts.
-4. Apply TypeScript/Python semantic assists.
+4. Apply TypeScript/Python semantic assists; TypeScript reanalyzes only changed
+   files and their dependents, reusing a per-file semantic cache.
 5. Resolve imports, usage sites, aliases, test edges, and graph links.
 6. Rank files/modules with centrality, usage, churn, tests, dirty risk, and
    bounded outcome signals.
