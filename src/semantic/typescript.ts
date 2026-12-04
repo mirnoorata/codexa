@@ -4,8 +4,6 @@ import path from "node:path";
 import ts from "typescript";
 import type {
   CodexaIndex,
-  Confidence,
-  FactSource,
   ImportEdgeFact,
   ParserErrorFact,
   Range,
@@ -14,6 +12,17 @@ import type {
 } from "../types.js";
 import { isSubpath, normalizePath, stableId } from "../util.js";
 import { resolvablePropertyAccessNames } from "./typescript-member-names.js";
+import {
+  applySemanticOps,
+  rebuildSemanticMergeIndexes,
+  rebuildSymbolMaps,
+  semanticBaseFact,
+  SemanticOpRecorder,
+  type FileSemanticOps,
+  type SemanticContext,
+  type SymbolHandle,
+  type SymbolInfo
+} from "./typescript-ops.js";
 
 export interface TypeScriptSemanticSourceFile {
   path: string;
@@ -33,21 +42,6 @@ interface CompilerProject {
   checker: ts.TypeChecker;
   warnings: ParserErrorFact[];
   propertyAccessNames?: ReadonlySet<string>;
-}
-
-interface SemanticContext {
-  repoRoot: string;
-  snapshotId: string;
-  indexedAt: string;
-  indexedPaths: Set<string>;
-  symbols: SymbolFact[];
-  usageSites: UsageSiteFact[];
-  imports: ImportEdgeFact[];
-  parserErrors: ParserErrorFact[];
-  symbolById: Map<string, SymbolFact>;
-  symbolsByPath: Map<string, SymbolFact[]>;
-  usageSitesByMergeKey: Map<string, UsageSiteFact[]>;
-  importsByMergeKey: Map<string, ImportEdgeFact>;
 }
 
 const MAX_COMPILER_PROJECT_CACHE_ENTRIES = 6;
@@ -93,11 +87,12 @@ export async function applyTypeScriptSemanticAssist(
   rebuildSemanticMergeIndexes(context);
 
   const projects = groupSemanticProjects(index, semanticFiles, options.files);
+  const fileOps: FileSemanticOps[] = [];
   for (const project of projects) {
     try {
       const compilerProject = await loadCompilerProject(repoRoot, project, context.snapshotId, context.indexedAt);
       context.parserErrors.push(...compilerProject.warnings);
-      analyzeCompilerProject(compilerProject, context, new Set(project.files.map((file) => file.path)));
+      fileOps.push(...analyzeCompilerProject(compilerProject, context, new Set(project.files.map((file) => file.path))));
     } catch (error) {
       context.parserErrors.push(
         semanticWarning(
@@ -109,6 +104,9 @@ export async function applyTypeScriptSemanticAssist(
       );
     }
   }
+  // Path order, not the compiler's source-file order: results then depend only
+  // on file contents, which is what lets per-file results be cached.
+  applySemanticOps(context, fileOps.sort((a, b) => a.path.localeCompare(b.path)));
 
   return {
     ...index,
@@ -249,55 +247,56 @@ async function compilerOptionsForProject(
   };
 }
 
-function analyzeCompilerProject(project: CompilerProject, context: SemanticContext, projectPaths: Set<string>): void {
+function analyzeCompilerProject(project: CompilerProject, context: SemanticContext, projectPaths: Set<string>): FileSemanticOps[] {
   // Programs are cached by content, so the derived name set is cached with them.
   project.propertyAccessNames ??= resolvablePropertyAccessNames(
     project.program.getSourceFiles(),
     (sourceFile) => repoRelativePath(context.repoRoot, sourceFile.fileName) !== undefined
   );
+  const fileOps: FileSemanticOps[] = [];
   for (const sourceFile of project.program.getSourceFiles()) {
     const relativePath = repoRelativePath(context.repoRoot, sourceFile.fileName);
     if (!relativePath || !projectPaths.has(relativePath)) {
       continue;
     }
-    analyzeImports(sourceFile, project, context, relativePath);
-    analyzeExports(sourceFile, project, context, relativePath);
-    analyzeReferences(sourceFile, project, context, relativePath, project.propertyAccessNames);
+    const analysis: FileAnalysis = { sourceFile, relativePath, project, context, recorder: new SemanticOpRecorder(relativePath) };
+    analyzeImports(analysis);
+    analyzeExports(analysis);
+    analyzeReferences(analysis, project.propertyAccessNames);
+    fileOps.push(analysis.recorder.ops);
   }
+  return fileOps;
 }
 
-function analyzeImports(sourceFile: ts.SourceFile, project: CompilerProject, context: SemanticContext, relativePath: string): void {
+interface FileAnalysis {
+  sourceFile: ts.SourceFile;
+  relativePath: string;
+  project: CompilerProject;
+  context: SemanticContext;
+  recorder: SemanticOpRecorder;
+}
+
+function analyzeImports({ sourceFile, project, context, recorder }: FileAnalysis): void {
+  const record = (node: ts.Node, specifier: string, importedName: string | undefined, localName: string | undefined, reExport: boolean, typeOnly: boolean, resolvedPath: string | undefined) => {
+    recorder.importEdge({ range: rangeFromNode(sourceFile, node), specifier, importedName, localName, reExport, typeOnly, resolvedPath });
+  };
   const visit = (node: ts.Node) => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
       const resolvedPath = resolveModulePath(specifier, sourceFile.fileName, project.program.getCompilerOptions(), context);
       const clause = node.importClause;
       if (!clause) {
-        mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, undefined, undefined, false, false, resolvedPath));
+        record(node, specifier, undefined, undefined, false, false, resolvedPath);
       } else {
         if (clause.name) {
-          mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "default", clause.name.text, false, Boolean(clause.isTypeOnly), resolvedPath));
+          record(node, specifier, "default", clause.name.text, false, Boolean(clause.isTypeOnly), resolvedPath);
         }
         if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-          mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "*", clause.namedBindings.name.text, false, Boolean(clause.isTypeOnly), resolvedPath));
+          record(node, specifier, "*", clause.namedBindings.name.text, false, Boolean(clause.isTypeOnly), resolvedPath);
         }
         if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
           for (const spec of clause.namedBindings.elements) {
-            mergeImport(
-              context,
-              importFact(
-                context,
-                sourceFile,
-                spec,
-                relativePath,
-                specifier,
-                (spec.propertyName ?? spec.name).text,
-                spec.name.text,
-                false,
-                Boolean(clause.isTypeOnly || spec.isTypeOnly),
-                resolvedPath
-              )
-            );
+            record(spec, specifier, (spec.propertyName ?? spec.name).text, spec.name.text, false, Boolean(clause.isTypeOnly || spec.isTypeOnly), resolvedPath);
           }
         }
       }
@@ -307,26 +306,12 @@ function analyzeImports(sourceFile: ts.SourceFile, project: CompilerProject, con
       const resolvedPath = resolveModulePath(specifier, sourceFile.fileName, project.program.getCompilerOptions(), context);
       const typeOnly = Boolean(node.isTypeOnly);
       if (!node.exportClause) {
-        mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "*", "*", true, typeOnly, resolvedPath));
+        record(node, specifier, "*", "*", true, typeOnly, resolvedPath);
       } else if (ts.isNamespaceExport(node.exportClause)) {
-        mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "*", node.exportClause.name.text, true, typeOnly, resolvedPath));
+        record(node, specifier, "*", node.exportClause.name.text, true, typeOnly, resolvedPath);
       } else if (ts.isNamedExports(node.exportClause)) {
         for (const spec of node.exportClause.elements) {
-          mergeImport(
-            context,
-            importFact(
-              context,
-              sourceFile,
-              spec,
-              relativePath,
-              specifier,
-              (spec.propertyName ?? spec.name).text,
-              spec.name.text,
-              true,
-              Boolean(typeOnly || spec.isTypeOnly),
-              resolvedPath
-            )
-          );
+          record(spec, specifier, (spec.propertyName ?? spec.name).text, spec.name.text, true, Boolean(typeOnly || spec.isTypeOnly), resolvedPath);
         }
       }
     }
@@ -335,21 +320,19 @@ function analyzeImports(sourceFile: ts.SourceFile, project: CompilerProject, con
   visit(sourceFile);
 }
 
-function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, context: SemanticContext, relativePath: string): void {
+function analyzeExports(analysis: FileAnalysis): void {
+  const { sourceFile, project, context, relativePath, recorder } = analysis;
   const moduleSymbol = project.checker.getSymbolAtLocation(sourceFile);
   if (moduleSymbol) {
     for (const exportSymbol of project.checker.getExportsOfModule(moduleSymbol)) {
-      const targetSymbol = symbolFromTsSymbol(exportSymbol, project, context);
+      const targetSymbol = symbolFromTsSymbol(exportSymbol, analysis);
       if (targetSymbol) {
         if (targetSymbol.path === relativePath) {
-          targetSymbol.exported = true;
+          recorder.markExported(targetSymbol);
         }
         const exportDeclaration = exportSymbol.declarations?.find((declaration) => repoRelativePath(context.repoRoot, declaration.getSourceFile().fileName) === relativePath);
         if (exportDeclaration && targetSymbol.path !== relativePath) {
-          mergeUsage(
-            context,
-            usageFact(context, sourceFile, exportDeclaration, relativePath, exportSymbol.name, typeUsageKind(targetSymbol), `re-export ${exportSymbol.name}`, targetSymbol.id, "authoritative")
-          );
+          recordUsage(analysis, exportDeclaration, exportSymbol.name, typeUsageKind(targetSymbol), `re-export ${exportSymbol.name}`, targetSymbol);
         }
       }
     }
@@ -361,13 +344,11 @@ function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, con
         if (spec.name.text !== "default") {
           continue;
         }
-        const target = symbolFromNode(spec.propertyName ?? spec.name, project, context);
-        const targetKind = target?.kind ?? "unknown";
-        const defaultSymbol = ensureSyntheticDefaultExport(context, sourceFile, spec.name, relativePath, targetKind);
+        const target = symbolFromNode(spec.propertyName ?? spec.name, analysis);
+        recorder.defaultExport(rangeFromNode(sourceFile, spec.name), target?.kind ?? "unknown");
         if (target) {
-          mergeUsage(context, usageFact(context, sourceFile, spec, relativePath, (spec.propertyName ?? spec.name).text, typeUsageKind(target), "local default export alias", target.id, "authoritative"));
+          recordUsage(analysis, spec, (spec.propertyName ?? spec.name).text, typeUsageKind(target), "local default export alias", target);
         }
-        defaultSymbol.exported = true;
       }
     }
     ts.forEachChild(node, visit);
@@ -375,38 +356,33 @@ function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, con
   visit(sourceFile);
 }
 
-function analyzeReferences(
-  sourceFile: ts.SourceFile,
-  project: CompilerProject,
-  context: SemanticContext,
-  relativePath: string,
-  propertyAccessNames: ReadonlySet<string>
-): void {
+function analyzeReferences(analysis: FileAnalysis, propertyAccessNames: ReadonlySet<string>): void {
+  const { sourceFile } = analysis;
   const visit = (node: ts.Node) => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      const target = symbolFromNode(node.tagName, project, context);
+      const target = symbolFromNode(node.tagName, analysis);
       const name = node.tagName.getText(sourceFile);
       if (target && /^[A-Z]/.test(name)) {
-        mergeUsage(context, usageFact(context, sourceFile, node.tagName, relativePath, name, "reference", `jsx component ${name}`, target.id, "authoritative"));
+        recordUsage(analysis, node.tagName, name, "reference", `jsx component ${name}`, target);
       }
     }
 
     // Resolving a member forces the checker to type its receiver; skip names
     // that cannot resolve to a recorded declaration (see typescript-member-names).
     if (ts.isPropertyAccessExpression(node) && propertyAccessNames.has(node.name.text)) {
-      const target = symbolFromNode(node.name, project, context);
+      const target = symbolFromNode(node.name, analysis);
       if (target) {
         const name = compactTsName(node.getText(sourceFile));
         const isCall = ts.isCallExpression(node.parent) && node.parent.expression === node;
-        mergeUsage(context, usageFact(context, sourceFile, node, relativePath, name, isCall ? "call" : "reference", isCall ? `method call ${name}` : `property reference ${name}`, target.id, "authoritative"));
+        recordUsage(analysis, node, name, isCall ? "call" : "reference", isCall ? `method call ${name}` : `property reference ${name}`, target);
       }
     }
 
     if (ts.isTypeReferenceNode(node)) {
-      const target = symbolFromNode(node.typeName, project, context);
+      const target = symbolFromNode(node.typeName, analysis);
       if (target) {
         const name = compactTsName(node.typeName.getText(sourceFile));
-        mergeUsage(context, usageFact(context, sourceFile, node.typeName, relativePath, name, "type_reference", `type reference ${name}`, target.id, "authoritative"));
+        recordUsage(analysis, node.typeName, name, "type_reference", `type reference ${name}`, target);
       }
     }
 
@@ -415,12 +391,31 @@ function analyzeReferences(
   visit(sourceFile);
 }
 
-function symbolFromNode(node: ts.Node, project: CompilerProject, context: SemanticContext): SymbolFact | undefined {
-  const symbol = project.checker.getSymbolAtLocation(node);
-  return symbol ? symbolFromTsSymbol(symbol, project, context) : undefined;
+function recordUsage(
+  { sourceFile, recorder }: FileAnalysis,
+  node: ts.Node,
+  name: string,
+  kind: UsageSiteFact["kind"],
+  text: string,
+  target: SymbolHandle
+): void {
+  recorder.usage({
+    range: rangeFromNode(sourceFile, node),
+    name,
+    kind,
+    text: text.replace(/\s+/g, " ").slice(0, 240),
+    target: target.ref,
+    confidence: "authoritative",
+    enclosing: enclosingDeclaration(sourceFile, node)
+  });
 }
 
-function symbolFromTsSymbol(symbol: ts.Symbol, project: CompilerProject, context: SemanticContext): SymbolFact | undefined {
+function symbolFromNode(node: ts.Node, analysis: FileAnalysis): SymbolHandle | undefined {
+  const symbol = analysis.project.checker.getSymbolAtLocation(node);
+  return symbol ? symbolFromTsSymbol(symbol, analysis) : undefined;
+}
+
+function symbolFromTsSymbol(symbol: ts.Symbol, { project, context, recorder }: FileAnalysis): SymbolHandle | undefined {
   const target = safeAliasedSymbol(project.checker, symbol);
   const declarations = target.declarations ?? symbol.declarations ?? [];
   for (const declaration of declarations) {
@@ -433,7 +428,7 @@ function symbolFromTsSymbol(symbol: ts.Symbol, project: CompilerProject, context
     if (!symbolInfo) {
       continue;
     }
-    return ensureSymbol(context, sourceFile, declaration, relativePath, symbolInfo);
+    return recorder.resolveSymbol(relativePath, symbolInfo, rangeFromNode(sourceFile, declaration));
   }
   return undefined;
 }
@@ -453,7 +448,7 @@ function symbolInfoForDeclaration(
   declaration: ts.Declaration,
   sourceFile: ts.SourceFile,
   fallbackName: string
-): { name: string; qualifiedName: string; kind: SymbolFact["kind"]; exported: boolean } | undefined {
+): SymbolInfo | undefined {
   if (ts.isFunctionDeclaration(declaration)) {
     const name = declaration.name?.text ?? (hasDefaultExport(declaration) ? "default" : fallbackName);
     return { name, qualifiedName: name === "default" ? "default export" : name, kind: "function", exported: isExportedDeclaration(declaration) };
@@ -508,224 +503,6 @@ function symbolInfoForDeclaration(
   return undefined;
 }
 
-function ensureSymbol(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  declaration: ts.Declaration,
-  relativePath: string,
-  symbolInfo: { name: string; qualifiedName: string; kind: SymbolFact["kind"]; exported: boolean }
-): SymbolFact {
-  const range = rangeFromNode(sourceFile, declaration);
-  const existing = findExistingSymbol(context, relativePath, symbolInfo, range);
-  if (existing) {
-    if (symbolInfo.exported && !existing.exported) {
-      existing.exported = true;
-    }
-    return existing;
-  }
-  const symbol: SymbolFact = {
-    ...baseFact("Symbol", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", "authoritative", range),
-    id: stableId("ts-semantic-symbol", relativePath, symbolInfo.qualifiedName, symbolInfo.kind, range.startByte),
-    type: "Symbol",
-    path: relativePath,
-    name: symbolInfo.name,
-    qualifiedName: symbolInfo.qualifiedName,
-    kind: symbolInfo.kind,
-    language: relativePath.endsWith(".js") || relativePath.endsWith(".jsx") ? "javascript" : "typescript",
-    exported: symbolInfo.exported,
-    decorators: []
-  };
-  context.symbols.push(symbol);
-  addSymbolToMaps(context, symbol);
-  return symbol;
-}
-
-function ensureSyntheticDefaultExport(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  node: ts.Node,
-  relativePath: string,
-  kind: SymbolFact["kind"]
-): SymbolFact {
-  const range = rangeFromNode(sourceFile, node);
-  const existing = findExistingSymbol(context, relativePath, { name: "default", qualifiedName: "default export", kind }, range);
-  if (existing) {
-    existing.exported = true;
-    return existing;
-  }
-  const symbol: SymbolFact = {
-    ...baseFact("Symbol", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", "authoritative", range),
-    id: stableId("ts-semantic-default", relativePath, range.startByte),
-    type: "Symbol",
-    path: relativePath,
-    name: "default",
-    qualifiedName: "default export",
-    kind,
-    language: relativePath.endsWith(".js") || relativePath.endsWith(".jsx") ? "javascript" : "typescript",
-    exported: true,
-    decorators: []
-  };
-  context.symbols.push(symbol);
-  addSymbolToMaps(context, symbol);
-  return symbol;
-}
-
-function findExistingSymbol(
-  context: SemanticContext,
-  relativePath: string,
-  symbolInfo: { name: string; qualifiedName: string; kind: SymbolFact["kind"] },
-  range: Range
-): SymbolFact | undefined {
-  const candidates = context.symbolsByPath.get(relativePath) ?? [];
-  const requiresQualifiedMatch = symbolInfo.qualifiedName.includes(".");
-  return (
-    candidates.find(
-      (symbol) =>
-        symbol.kind === symbolInfo.kind &&
-        (requiresQualifiedMatch ? symbol.qualifiedName === symbolInfo.qualifiedName : symbol.name === symbolInfo.name || symbol.qualifiedName === symbolInfo.qualifiedName) &&
-        Math.abs((symbol.range?.startByte ?? -1) - range.startByte) <= 4
-    ) ??
-    candidates.find(
-      (symbol) =>
-        symbol.kind === symbolInfo.kind &&
-        (requiresQualifiedMatch ? symbol.qualifiedName === symbolInfo.qualifiedName : symbol.name === symbolInfo.name || symbol.qualifiedName === symbolInfo.qualifiedName) &&
-        !symbol.parentSymbolId
-    )
-  );
-}
-
-function mergeUsage(context: SemanticContext, usage: UsageSiteFact): void {
-  const key = usageMergeKey(usage);
-  const bucket = context.usageSitesByMergeKey.get(key) ?? [];
-  const existing = bucket.find(
-    (candidate) =>
-      Math.abs((candidate.range?.startByte ?? -1) - (usage.range?.startByte ?? -2)) <= 4
-  );
-  if (existing) {
-    if (!existing.targetSymbolId && usage.targetSymbolId) {
-      existing.targetSymbolId = usage.targetSymbolId;
-      existing.source = usage.source;
-      existing.confidence = usage.confidence;
-      existing.text = usage.text;
-    }
-    return;
-  }
-  context.usageSites.push(usage);
-  bucket.push(usage);
-  context.usageSitesByMergeKey.set(key, bucket);
-}
-
-function mergeImport(context: SemanticContext, imp: ImportEdgeFact): void {
-  const key = importMergeKey(imp);
-  const existing = context.importsByMergeKey.get(key);
-  if (existing) {
-    if (!existing.resolvedPath && imp.resolvedPath) {
-      existing.resolvedPath = imp.resolvedPath;
-    }
-    return;
-  }
-  context.imports.push(imp);
-  context.importsByMergeKey.set(key, imp);
-}
-
-function rebuildSemanticMergeIndexes(context: SemanticContext): void {
-  for (const usage of context.usageSites) {
-    const key = usageMergeKey(usage);
-    const bucket = context.usageSitesByMergeKey.get(key) ?? [];
-    bucket.push(usage);
-    context.usageSitesByMergeKey.set(key, bucket);
-  }
-  for (const imp of context.imports) {
-    const key = importMergeKey(imp);
-    if (!context.importsByMergeKey.has(key)) {
-      context.importsByMergeKey.set(key, imp);
-    }
-  }
-}
-
-function usageMergeKey(usage: UsageSiteFact): string {
-  return JSON.stringify([usage.path, usage.name, usage.kind]);
-}
-
-function importMergeKey(imp: ImportEdgeFact): string {
-  return JSON.stringify([
-    imp.path,
-    imp.specifier,
-    optionalImportFieldKey(imp.importedName),
-    optionalImportFieldKey(imp.localName),
-    Boolean(imp.reExport),
-    Boolean(imp.typeOnly)
-  ]);
-}
-
-function optionalImportFieldKey(value: unknown): [present: boolean, value: unknown] {
-  return [value !== undefined, value ?? null];
-}
-
-function importFact(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  node: ts.Node,
-  relativePath: string,
-  specifier: string,
-  importedName?: string,
-  localName?: string,
-  reExport = false,
-  typeOnly = false,
-  resolvedPath?: string
-): ImportEdgeFact {
-  const range = rangeFromNode(sourceFile, node);
-  return {
-    ...baseFact("ImportEdge", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", "authoritative", range),
-    id: stableId("ts-semantic-import", relativePath, specifier, importedName, localName, reExport ? "re-export" : "import", typeOnly ? "type" : "value", range.startByte),
-    type: "ImportEdge",
-    path: relativePath,
-    specifier,
-    importedName,
-    localName,
-    reExport,
-    typeOnly,
-    resolvedPath
-  };
-}
-
-function usageFact(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  node: ts.Node,
-  relativePath: string,
-  name: string,
-  kind: UsageSiteFact["kind"],
-  text: string,
-  targetSymbolId?: string,
-  confidence: Confidence = "derived"
-): UsageSiteFact {
-  const range = rangeFromNode(sourceFile, node);
-  return {
-    ...baseFact("UsageSite", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", confidence, range),
-    id: stableId("ts-semantic-usage", relativePath, name, kind, range.startByte, targetSymbolId),
-    type: "UsageSite",
-    path: relativePath,
-    name,
-    kind,
-    targetSymbolId,
-    usedBySymbolId: enclosingSymbolId(context, sourceFile, node, relativePath),
-    text: text.replace(/\s+/g, " ").slice(0, 240)
-  };
-}
-
-function enclosingSymbolId(context: SemanticContext, sourceFile: ts.SourceFile, node: ts.Node, relativePath: string): string | undefined {
-  let current = node.parent;
-  while (current) {
-    const info = symbolInfoForDeclaration(current as ts.Declaration, sourceFile, "");
-    if (info) {
-      return findExistingSymbol(context, relativePath, info, rangeFromNode(sourceFile, current))?.id;
-    }
-    current = current.parent;
-  }
-  return undefined;
-}
-
 function resolveModulePath(specifier: string, containingFile: string, options: ts.CompilerOptions, context: SemanticContext): string | undefined {
   const resolved = ts.resolveModuleName(specifier, containingFile, options, ts.sys).resolvedModule?.resolvedFileName;
   if (!resolved) {
@@ -751,29 +528,22 @@ function repoRelativePath(repoRoot: string, fileName: string): string | undefine
   return relative;
 }
 
-function baseFact(
-  type: "Symbol" | "UsageSite" | "ImportEdge" | "ParserError",
-  filePath: string,
-  snapshotId: string,
-  indexedAt: string,
-  source: FactSource,
-  confidence: Confidence,
-  range?: Range
-) {
-  return {
-    type,
-    path: filePath,
-    source,
-    confidence,
-    snapshotId,
-    indexedAt,
-    range
-  };
+/** The nearest ancestor declaration; usages resolve it to a symbol when applied. */
+function enclosingDeclaration(sourceFile: ts.SourceFile, node: ts.Node): { info: SymbolInfo; range: Range } | undefined {
+  let current = node.parent;
+  while (current) {
+    const info = symbolInfoForDeclaration(current as ts.Declaration, sourceFile, "");
+    if (info) {
+      return { info, range: rangeFromNode(sourceFile, current) };
+    }
+    current = current.parent;
+  }
+  return undefined;
 }
 
 function semanticWarning(pathValue: string, snapshotId: string, indexedAt: string, message: string): ParserErrorFact {
   return {
-    ...baseFact("ParserError", pathValue, snapshotId, indexedAt, "typescript-compiler", "heuristic"),
+    ...semanticBaseFact("ParserError", pathValue, snapshotId, indexedAt, "typescript-compiler", "heuristic"),
     id: stableId("ts-semantic-warning", pathValue, message),
     type: "ParserError",
     path: pathValue,
@@ -807,21 +577,6 @@ function rangeFromOffsets(sourceText: string, start: number, end: number): Range
     startByte: start,
     endByte: end
   };
-}
-
-function rebuildSymbolMaps(context: SemanticContext): void {
-  context.symbolById = new Map();
-  context.symbolsByPath = new Map();
-  for (const symbol of context.symbols) {
-    addSymbolToMaps(context, symbol);
-  }
-}
-
-function addSymbolToMaps(context: SemanticContext, symbol: SymbolFact): void {
-  context.symbolById.set(symbol.id, symbol);
-  const inPath = context.symbolsByPath.get(symbol.path) ?? [];
-  inPath.push(symbol);
-  context.symbolsByPath.set(symbol.path, inPath);
 }
 
 function variableSymbolKind(declaration: ts.VariableDeclaration): SymbolFact["kind"] {
@@ -874,7 +629,7 @@ function propertyNameText(name: ts.PropertyName | undefined, sourceFile: ts.Sour
   return /^[A-Za-z_$][\w$]*$/u.test(text) ? text : undefined;
 }
 
-function typeUsageKind(symbol: SymbolFact): UsageSiteFact["kind"] {
+function typeUsageKind(symbol: Pick<SymbolFact, "kind">): UsageSiteFact["kind"] {
   return symbol.kind === "interface" || symbol.kind === "type" || symbol.kind === "enum" ? "type_reference" : "reference";
 }
 
