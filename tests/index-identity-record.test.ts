@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildIndex, persistIndex } from "../src/indexer.js";
+import type * as ManagedArtifacts from "../src/managed-artifacts.js";
 import { statusQuery } from "../src/queries.js";
 import type { CodexaIndex } from "../src/types.js";
 
 const indexReads = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock("../src/managed-artifacts.js", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../src/managed-artifacts.js")>();
+  const original = await importOriginal<typeof ManagedArtifacts>();
   return {
     ...original,
     readManagedArtifactText: async (...args: Parameters<typeof original.readManagedArtifactText>) => {
