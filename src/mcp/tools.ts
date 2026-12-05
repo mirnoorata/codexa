@@ -749,7 +749,7 @@ export function registerMcpTools(options: RegisterMcpToolsOptions): void {
             waivedChecks: input.waivedChecks,
             waivers: input.waivers,
             artifactIds: input.artifactIds
-          }),
+          }, session),
         { toolName: "proof_card", input }
       )
   );

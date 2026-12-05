@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readdir, readFile } from "node:fs/promises";
 
 export interface RunCommandOptions {
   cwd?: string;
@@ -242,6 +243,8 @@ async function waitForPosixProcessGroupExit(
   timeoutMs: number
 ): Promise<boolean> {
   const deadlineAt = Date.now() + timeoutMs;
+  // Most groups exit promptly; scan /proc only for one that outlives an interval.
+  let nextZombieScanAt = Date.now() + ZOMBIE_SCAN_INTERVAL_MS;
   while (Date.now() < deadlineAt) {
     try {
       process.kill(-processGroupId, 0);
@@ -249,9 +252,49 @@ async function waitForPosixProcessGroupExit(
       if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
       if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
     }
+    if (Date.now() >= nextZombieScanAt) {
+      if (await linuxProcessGroupHasOnlyZombies(processGroupId)) return true;
+      nextZombieScanAt = Date.now() + ZOMBIE_SCAN_INTERVAL_MS;
+    }
     await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadlineAt - Date.now()))));
   }
   return false;
+}
+
+const ZOMBIE_SCAN_INTERVAL_MS = 100;
+
+/**
+ * Orphaned group members are reparented to PID 1. Under an init that does not
+ * reap promptly (common in containers), members that already exited linger as
+ * zombies and keep `kill(-pgid, 0)` succeeding, which would otherwise stall
+ * every tree termination for the full grace period. Zombies hold nothing worth
+ * waiting for, so a group made only of zombies counts as exited.
+ */
+async function linuxProcessGroupHasOnlyZombies(processGroupId: number): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  let entries: string[];
+  try {
+    entries = await readdir("/proc");
+  } catch {
+    return false;
+  }
+  let sawMember = false;
+  // Asynchronous reads keep a long-running server responsive on busy hosts.
+  for (const entry of entries) {
+    if (!/^\d+$/u.test(entry)) continue;
+    let stat: string;
+    try {
+      stat = await readFile(`/proc/${entry}/stat`, "utf8");
+    } catch {
+      continue;
+    }
+    // `pid (comm) state ppid pgrp ...`; comm may itself contain spaces or parens.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (Number(fields[2]) !== processGroupId) continue;
+    if (fields[0] !== "Z" && fields[0] !== "X") return false;
+    sawMember = true;
+  }
+  return sawMember;
 }
 
 function terminateWindowsProcessTree(pid: number): Promise<Error | undefined> {

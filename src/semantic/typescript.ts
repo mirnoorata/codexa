@@ -13,6 +13,7 @@ import type {
   UsageSiteFact
 } from "../types.js";
 import { isSubpath, normalizePath, stableId } from "../util.js";
+import { resolvablePropertyAccessNames } from "./typescript-member-names.js";
 
 export interface TypeScriptSemanticSourceFile {
   path: string;
@@ -31,6 +32,7 @@ interface CompilerProject {
   program: ts.Program;
   checker: ts.TypeChecker;
   warnings: ParserErrorFact[];
+  propertyAccessNames?: ReadonlySet<string>;
 }
 
 interface SemanticContext {
@@ -248,6 +250,11 @@ async function compilerOptionsForProject(
 }
 
 function analyzeCompilerProject(project: CompilerProject, context: SemanticContext, projectPaths: Set<string>): void {
+  // Programs are cached by content, so the derived name set is cached with them.
+  project.propertyAccessNames ??= resolvablePropertyAccessNames(
+    project.program.getSourceFiles(),
+    (sourceFile) => repoRelativePath(context.repoRoot, sourceFile.fileName) !== undefined
+  );
   for (const sourceFile of project.program.getSourceFiles()) {
     const relativePath = repoRelativePath(context.repoRoot, sourceFile.fileName);
     if (!relativePath || !projectPaths.has(relativePath)) {
@@ -255,7 +262,7 @@ function analyzeCompilerProject(project: CompilerProject, context: SemanticConte
     }
     analyzeImports(sourceFile, project, context, relativePath);
     analyzeExports(sourceFile, project, context, relativePath);
-    analyzeReferences(sourceFile, project, context, relativePath);
+    analyzeReferences(sourceFile, project, context, relativePath, project.propertyAccessNames);
   }
 }
 
@@ -368,7 +375,13 @@ function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, con
   visit(sourceFile);
 }
 
-function analyzeReferences(sourceFile: ts.SourceFile, project: CompilerProject, context: SemanticContext, relativePath: string): void {
+function analyzeReferences(
+  sourceFile: ts.SourceFile,
+  project: CompilerProject,
+  context: SemanticContext,
+  relativePath: string,
+  propertyAccessNames: ReadonlySet<string>
+): void {
   const visit = (node: ts.Node) => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
       const target = symbolFromNode(node.tagName, project, context);
@@ -378,7 +391,9 @@ function analyzeReferences(sourceFile: ts.SourceFile, project: CompilerProject, 
       }
     }
 
-    if (ts.isPropertyAccessExpression(node)) {
+    // Resolving a member forces the checker to type its receiver; skip names
+    // that cannot resolve to a recorded declaration (see typescript-member-names).
+    if (ts.isPropertyAccessExpression(node) && propertyAccessNames.has(node.name.text)) {
       const target = symbolFromNode(node.name, project, context);
       if (target) {
         const name = compactTsName(node.getText(sourceFile));
