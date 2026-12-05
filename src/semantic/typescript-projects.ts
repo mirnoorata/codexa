@@ -16,7 +16,60 @@ export interface SemanticProject {
   key: string;
   tsconfigPath?: string;
   contextHash: string;
+  /** Contents of every source file and outside input a program can read. */
+  inputsHash: string;
   files: TypeScriptSemanticSourceFile[];
+}
+
+/** A file the compiler can read whose contents analysis does not track itself. */
+export interface TypeScriptOpaqueFile {
+  path: string;
+  contentHash: string;
+}
+
+// Where package managers record what is installed. Type declarations under
+// node_modules are not indexed, so these stand in for their contents.
+const DEPENDENCY_STATE_FILES = [
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+  "node_modules/.package-lock.json",
+  "node_modules/.yarn-state.yml",
+  "node_modules/.modules.yaml",
+  "node_modules/.yarn-integrity"
+];
+const COMPILER_READABLE_FILE = /\.(?:[cm]?[jt]sx?|json)$/iu;
+
+/**
+ * Inputs the compiler reads that are not analyzed files: indexed files over
+ * the source size cap, and the dependency state of every package directory.
+ * Dependency files contribute their size and modification time.
+ */
+export async function externalSemanticInputs(
+  repoRoot: string,
+  allFiles: readonly TypeScriptSemanticSourceFile[],
+  opaqueFiles: readonly TypeScriptOpaqueFile[]
+): Promise<string> {
+  const packageDirectories = new Set(["."]);
+  for (const file of allFiles) {
+    if (path.posix.basename(file.path) === "package.json") packageDirectories.add(path.posix.dirname(file.path));
+  }
+  const candidates = [...packageDirectories].flatMap((directory) => DEPENDENCY_STATE_FILES.map((name) => path.posix.join(directory, name)));
+  const dependencyState = await Promise.all(
+    candidates.map(async (relativePath) => {
+      try {
+        const stats = await fs.stat(path.join(repoRoot, relativePath));
+        return stats.isFile() ? `dependency:${relativePath}:${stats.size}:${stats.mtimeMs}` : undefined;
+      } catch {
+        return undefined;
+      }
+    })
+  );
+  const opaque = opaqueFiles.filter((file) => COMPILER_READABLE_FILE.test(file.path)).map((file) => `opaque:${file.path}:${file.contentHash}`);
+  return hashText([...opaque, ...dependencyState.filter((line): line is string => line !== undefined)].sort().join("\n"));
 }
 
 export interface ProjectCompilerConfig {
@@ -36,7 +89,12 @@ export interface CompilerProject {
 const MAX_COMPILER_PROJECT_CACHE_ENTRIES = 6;
 const compilerProjectCache = new Map<string, CompilerProject>();
 
-export function groupSemanticProjects(index: CodexaIndex, files: TypeScriptSemanticSourceFile[], allFiles: TypeScriptSemanticSourceFile[]): SemanticProject[] {
+export function groupSemanticProjects(
+  index: CodexaIndex,
+  files: TypeScriptSemanticSourceFile[],
+  allFiles: TypeScriptSemanticSourceFile[],
+  externalInputsHash: string
+): SemanticProject[] {
   const tsconfigs = new Set(index.files.filter((file) => path.posix.basename(file.path) === "tsconfig.json").map((file) => file.path));
   const contextHash = hashText(
     allFiles
@@ -45,11 +103,12 @@ export function groupSemanticProjects(index: CodexaIndex, files: TypeScriptSeman
       .sort()
       .join("\n")
   );
+  const inputsHash = hashText(`${externalInputsHash}\n${allFiles.map((file) => `${file.path}:${file.contentHash}`).sort().join("\n")}`);
   const groups = new Map<string, SemanticProject>();
   for (const file of files) {
     const tsconfigPath = nearestTsconfig(file.path, tsconfigs);
     const key = tsconfigPath ?? "<implicit>";
-    const existing = groups.get(key) ?? { key, tsconfigPath, contextHash, files: [] };
+    const existing = groups.get(key) ?? { key, tsconfigPath, contextHash, inputsHash, files: [] };
     existing.files.push(file);
     groups.set(key, existing);
   }
@@ -75,7 +134,8 @@ function nearestTsconfig(filePath: string, tsconfigs: Set<string>): string | und
 /**
  * A program rooted at `roots` (a project's files, or the subset an incremental
  * pass reanalyzes). Source files of `oldProgram` whose text is unchanged are
- * reused instead of parsed again.
+ * reused instead of parsed again. A program also reads files that are not
+ * roots, so a remembered program is reused only while every input matches.
  */
 export function loadCompilerProject(
   repoRoot: string,
@@ -84,8 +144,8 @@ export function loadCompilerProject(
   roots: readonly TypeScriptSemanticSourceFile[],
   oldProgram?: ts.Program
 ): CompilerProject {
-  const rootsHash = hashText(roots.map((file) => `${file.path}:${file.contentHash}`).join("\n"));
-  const cacheKey = `${repoRoot}:${project.key}:${config.configHash}:${project.contextHash}:${rootsHash}`;
+  const rootsHash = hashText(roots.map((file) => file.path).join("\n"));
+  const cacheKey = `${repoRoot}:${project.key}:${config.configHash}:${project.contextHash}:${project.inputsHash}:${rootsHash}`;
   const cached = compilerProjectCache.get(cacheKey);
   if (cached) {
     return cached;

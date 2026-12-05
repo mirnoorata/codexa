@@ -25,6 +25,7 @@ import {
 } from "./typescript-ops.js";
 import {
   compilerOptionsForProject,
+  externalSemanticInputs,
   groupSemanticProjects,
   hashText,
   loadCompilerProject,
@@ -32,6 +33,7 @@ import {
   type CompilerProject,
   type ProjectCompilerConfig,
   type SemanticProject,
+  type TypeScriptOpaqueFile,
   type TypeScriptSemanticSourceFile
 } from "./typescript-projects.js";
 import { affectsGlobalScope, declarationLocators, directDependencies, semanticSignature, type DeclarationLocators } from "./typescript-signature.js";
@@ -89,6 +91,8 @@ export async function applyTypeScriptSemanticAssist(
   options: {
     repoRoot: string;
     files: TypeScriptSemanticSourceFile[];
+    /** Indexed files that are not analyzed (over the size cap) but can be imported. */
+    opaqueFiles?: TypeScriptOpaqueFile[];
     /** Results of an earlier run; unchanged files reuse them. */
     cache?: TypeScriptSemanticCache;
     /** Also run a full pass and fall back to it if the incremental result differs. */
@@ -111,7 +115,8 @@ export async function applyTypeScriptSemanticAssist(
   }
 
   const context = semanticContext(index, repoRoot);
-  const projects = groupSemanticProjects(index, semanticFiles, options.files);
+  const externalInputsHash = await externalSemanticInputs(repoRoot, options.files, options.opaqueFiles ?? []);
+  const projects = groupSemanticProjects(index, semanticFiles, options.files, externalInputsHash);
   const configs = await Promise.all(
     projects.map((project) =>
       compilerOptionsForProject(repoRoot, project, context.snapshotId, context.indexedAt).catch((error: unknown) =>
@@ -120,7 +125,7 @@ export async function applyTypeScriptSemanticAssist(
     )
   );
   const input: PassInput = { repoRoot, context, projects, configs };
-  const environment = semanticEnvironment(projects, configs, context.indexedPaths);
+  const environment = semanticEnvironment(projects, configs, context.indexedPaths, externalInputsHash);
 
   let fallbackReason: string | undefined;
   let outcome: PassOutcome | undefined;
@@ -198,10 +203,17 @@ function semanticContext(index: CodexaIndex, repoRoot: string): SemanticContext 
 }
 
 /** Everything besides file contents that analysis results depend on. */
-function semanticEnvironment(projects: SemanticProject[], configs: (ProjectCompilerConfig | Error)[], indexedPaths: ReadonlySet<string>): string {
+function semanticEnvironment(
+  projects: SemanticProject[],
+  configs: (ProjectCompilerConfig | Error)[],
+  indexedPaths: ReadonlySet<string>,
+  externalInputsHash: string
+): string {
   return hashText(
     JSON.stringify({
       compiler: ts.version,
+      // Installed dependencies and over-size files are read but not tracked per file.
+      external: externalInputsHash,
       projects: projects.map((project, index) => {
         const config = configs[index];
         return [project.key, project.contextHash, config instanceof Error ? "error" : config.configHash, project.files.map((file) => file.path)];
