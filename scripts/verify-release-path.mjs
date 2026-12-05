@@ -113,7 +113,7 @@ requireText(".github/workflows/npm-publish.yml", ["Wait for the npm package to b
 requireText("action.yml", ["actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0"]);
 requireTextCount(".github/workflows/check.yml", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", 4);
 requireTextCount(".github/workflows/check.yml", "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0", 4);
-requireTextCount(".github/workflows/check.yml", "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1", 2);
+requireTextCount(".github/workflows/check.yml", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", 2);
 requireTextCount(".github/workflows/npm-publish.yml", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", 2);
 requireTextCount(".github/workflows/npm-publish.yml", "id-token: write", 1);
 requireTextCount(".github/workflows/npm-publish.yml", "ACTIONS_ID_TOKEN_REQUEST_URL: \"\"", 4);
