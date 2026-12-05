@@ -18,7 +18,6 @@ import { loadPythonSemanticSourceFiles, parseRepoSources, type ParsedRepoSources
 import { runIndexPipeline, type IndexPipelineStage } from "./indexer/pipeline.js";
 import { applyModules, applyRanking } from "./indexer/ranking.js";
 import { applyPythonSemanticAssist } from "./semantic/python.js";
-import { applyTypeScriptSemanticAssist } from "./semantic/typescript.js";
 import { loadTypeScriptSemanticCache, type TypeScriptSemanticCache, writeTypeScriptSemanticCache } from "./semantic/typescript-cache.js";
 import { externalSymbolReportSnapshot, loadExternalSymbolReportFacts } from "./symbol-report-ingest.js";
 import type {
@@ -209,6 +208,8 @@ function semanticAssistStage(): IndexPipelineStage<BuildIndexPipelineContext> {
     name: "semantic-assist",
     async run(context) {
       const { discovered, index } = requireIndexContext(context, "semantic-assist", ["discovered", "index"]);
+      // Loaded here so that commands which never build an index skip the compiler.
+      const { applyTypeScriptSemanticAssist } = await import("./semantic/typescript.js");
       const typeScript = await applyTypeScriptSemanticAssist(index, {
         repoRoot: context.repoRoot,
         files: discovered.files.map((file) => ({

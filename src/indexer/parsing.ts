@@ -3,7 +3,6 @@ import path from "node:path";
 import { isGeneratedPath, isTestPath, languageForPath } from "../language.js";
 import { isGitTrackedAsync } from "../init-portability.js";
 import { ensureManagedArtifactDirectory, readManagedArtifactText, writeManagedArtifactText } from "../managed-artifacts.js";
-import { parseFile } from "../parser.js";
 import { MAX_INDEXED_SOURCE_BYTES, type RepoSkippedFile, type RepoSourceFile } from "../repo-files.js";
 import type { ParseResult } from "../types.js";
 import { mapLimit, stableId } from "../util.js";
@@ -14,6 +13,12 @@ const PARSE_CACHE_PATH = ".codex/cache/codexa-parse-cache.json";
 // incremental parse benefit without accepting unbounded local cache input.
 const MAX_PARSE_CACHE_BYTES = 512 * 1024 * 1024;
 const PYTHON_SEMANTIC_SOURCE_TOTAL_BYTES = 16 * 1024 * 1024;
+
+// The parsers load tree-sitter grammars and the TypeScript compiler. Loading
+// them on the first cache miss keeps commands that never parse (hooks, queries,
+// a fully cached index) from paying for them at startup.
+let parserModule: Promise<typeof import("../parser.js")> | undefined;
+const loadParser = () => (parserModule ??= import("../parser.js"));
 
 interface ParseCache {
   version: string;
@@ -64,6 +69,7 @@ export async function parseRepoSources(input: {
       };
       return rebased;
     }
+    const { parseFile } = await loadParser();
     const result = await parseFile(parseInput);
     nextCache.entries[file.path] = {
       contentHash: file.contentHash,

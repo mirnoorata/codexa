@@ -11,7 +11,7 @@ import { initializeProject, renderSessionStartJson, renderSessionStartReceipt, s
 import { sessionStartReceiptForBootstrapIssue } from "./session-start.js";
 import { resolveImplicitGitRepoRoot } from "./init-portability.js";
 import { runLiveIndexer } from "./live-index.js";
-import { serveMcp, serveMcpHttp, type McpTransportKind } from "./mcp.js";
+import type { McpTransportKind } from "./mcp.js";
 import { buildSemanticIndex, type SemanticProviderKind } from "./semantic-retrieval.js";
 import { updateStaticAnalysisReports } from "./static-analysis.js";
 import { initializePolicyPack } from "./policy-pack.js";
@@ -22,7 +22,6 @@ import { validateArtifactIds } from "./lifecycle-contract.js";
 import { postEditReviewStateIsCurrent, runPostEditHook, runPreEditHook } from "./cli/hooks.js";
 import { readHookInput } from "./cli/hook-input.js";
 import type { ChangeType } from "./types.js";
-import { runEval } from "./eval.js";
 import { registerQueryCommands } from "./cli/query-commands.js";
 import {
   invokedCliName,
@@ -635,6 +634,7 @@ program
   .option("--workspace-session <id>", "active WORKING.md session row to prefer when <repo> is a workspace launch root")
   .description("Run a structured Codexa quality benchmark with randomized anti-cheat holdouts.")
   .action(async (repo: string, opts: { suite: "all" | "project" | "synthetic" | "historical-fixture" | "task-pack"; seed?: string; taskPack?: string; json?: boolean; autoRefresh: boolean; failOnRefresh: boolean; centralityExperiment: boolean } & CliQueryOptions) => {
+    const { runEval } = await import("./eval.js");
     const result = await runEval(
       await resolveQueryRepoRoot(repo, opts),
       { autoRefresh: opts.autoRefresh },
@@ -709,6 +709,8 @@ program
   .action(async (repo: string | undefined, opts: CliQueryOptions & { transport: McpTransportKind; host: string; port: number; endpoint: string; tools: "core" | "full" }) => {
     const resolved = resolveRequiredGitRepo(repo, "serve");
     const queryOptions = { ...queryOptionsFromCli(opts), toolProfile: opts.tools };
+    // The MCP SDK is only needed here; loading it lazily keeps hook commands fast.
+    const { serveMcp, serveMcpHttp } = await import("./mcp.js");
     if (opts.transport === "http") {
       await serveMcpHttp(resolved, queryOptions, { host: opts.host, port: opts.port, endpoint: opts.endpoint });
       return;
