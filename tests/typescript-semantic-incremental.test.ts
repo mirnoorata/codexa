@@ -253,6 +253,68 @@ describe("incremental analysis with a module augmentation", () => {
   });
 });
 
+describe("inputs outside the analyzed files", () => {
+  async function warmRepo(files: Record<string, string>): Promise<{ repo: string; warmCache: string }> {
+    const repo = await createRepo(files);
+    await buildIndex({ repoRoot: repo });
+    return { repo, warmCache: await readFile(path.join(repo, CACHE), "utf8") };
+  }
+
+  it("reanalyzes every file after dependencies are installed or the lockfile changes", async () => {
+    const { repo, warmCache } = await warmRepo(baseFiles);
+    await replay(repo, warmCache, {
+      name: "an install",
+      touched: [],
+      apply: async (repo) => {
+        await mkdir(path.join(repo, "node_modules"), { recursive: true });
+        await writeFile(path.join(repo, "node_modules/.package-lock.json"), '{ "lockfileVersion": 3 }\n', "utf8");
+      },
+      analyzed: "all"
+    });
+    const installed = await readFile(path.join(repo, CACHE), "utf8");
+    await replay(repo, installed, {
+      name: "a lockfile change",
+      touched: [],
+      apply: (repo) => writeFile(path.join(repo, "package-lock.json"), '{ "lockfileVersion": 3, "packages": {} }\n', "utf8"),
+      analyzed: "all"
+    });
+  });
+
+  it("follows an over-size file that analyzed files import", async () => {
+    const padding = `// ${"x".repeat(1020)}\n`.repeat(2100);
+    const { repo, warmCache } = await warmRepo({
+      ...baseFiles,
+      "src/big.ts": `${padding}export class Big {\n  run(): number {\n    return 1;\n  }\n}\n`,
+      "src/consumer.ts": 'import { Big } from "./big.js";\n\nexport const ran = new Big().run();\n'
+    });
+    await replay(repo, warmCache, {
+      name: "an over-size file edit",
+      touched: [],
+      apply: (repo) => edit(repo, "src/big.ts", (text) => `// regenerated\n${text}`),
+      analyzed: "all"
+    });
+  });
+
+  it("does not reuse a compiler program whose imported files changed since", async () => {
+    const repo = await createRepo(baseFiles);
+    await buildIndex({ repoRoot: repo });
+    const original = await readFile(path.join(repo, "src/service.ts"), "utf8");
+    const bodyEdit = (blankLines: number) => original.replace("  store.add(user);", `${"\n".repeat(blankLines)}  store.add(user);`);
+    await writeFile(path.join(repo, "src/service.ts"), bodyEdit(1), "utf8");
+    await buildIndex({ repoRoot: repo });
+    await writeFile(path.join(repo, "src/service.ts"), bodyEdit(2), "utf8");
+    await buildIndex({ repoRoot: repo });
+    await edit(repo, "src/model.ts", (text) => text.replace('  return { id, name: "user" };', '  const name = "user";\n\n\n  return { id, name };'));
+    await buildIndex({ repoRoot: repo });
+    // Back to a service text whose program was built while model.ts was older.
+    await writeFile(path.join(repo, "src/service.ts"), bodyEdit(1), "utf8");
+    const incremental = await buildIndex({ repoRoot: repo });
+
+    await rm(path.join(repo, CACHE));
+    expect(comparable(incremental)).toBe(comparable(await buildIndex({ repoRoot: repo })));
+  });
+});
+
 describe("TypeScript semantic cache trust", () => {
   async function poisonedRepo(): Promise<{ repo: string; poison: string }> {
     const repo = await createRepo(baseFiles);
@@ -299,6 +361,30 @@ describe("TypeScript semantic cache trust", () => {
     const loaded = await loadTypeScriptSemanticCache(repo);
     expect(Object.keys(loaded?.entries ?? {})).not.toContain("src/app.ts");
     expect(Object.keys(loaded?.entries ?? {})).toContain("src/model.ts");
+  });
+
+  it("drops entries with malformed operations instead of failing the index", async () => {
+    const repo = await createRepo(baseFiles);
+    const full = await buildIndex({ repoRoot: repo });
+    const cache = await readCache(repo);
+    const malformed: unknown[] = [
+      { op: "symbol", path: "src/model.ts" },
+      { op: "symbol", path: "src/model.ts", info: { name: "x", qualifiedName: "x", kind: "function", exported: true }, range: { startLine: 1 } },
+      { op: "default-export", range: null, symbolKind: "function" },
+      { op: "mark-exported", ref: "0" },
+      { op: "unknown" }
+    ];
+    for (const [index, op] of malformed.entries()) {
+      const broken = JSON.parse(JSON.stringify(cache)) as typeof cache;
+      (broken.entries["src/app.ts"].ops.symbols as unknown[]).unshift(op);
+      (broken.entries["src/service.ts"].ops.edges as unknown[]).unshift({ op: "usage", range: { startLine: 1, endLine: 1, startByte: 0, endByte: 1 }, target: index });
+      await writeFile(path.join(repo, CACHE), JSON.stringify(broken), "utf8");
+      const loaded = await loadTypeScriptSemanticCache(repo);
+      expect(Object.keys(loaded?.entries ?? {}), JSON.stringify(op)).not.toContain("src/app.ts");
+      expect(Object.keys(loaded?.entries ?? {})).not.toContain("src/service.ts");
+      expect(Object.keys(loaded?.entries ?? {})).toContain("src/model.ts");
+      expect(comparable(await buildIndex({ repoRoot: repo }))).toBe(comparable(full));
+    }
   });
 });
 

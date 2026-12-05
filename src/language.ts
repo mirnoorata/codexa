@@ -134,7 +134,10 @@ const TEST_SUPPORT_SEGMENTS = new Set([
   "utils"
 ]);
 const TEST_SUPPORT_NAME =
-  /(?:^|[-_.])(?:conftest|fakes?|factor(?:y|ies)|fixtures?|helpers?|mocks?|setup|stubs?|support|teardown|utils?)(?:$|[-_.])/u;
+  /(?:^|[-_.])(?:bootstrap|conftest|fakes?|factor(?:y|ies)|fixtures?|helpers?|mocks?|setup|stubs?|support|teardown|utils?)(?:$|[-_.])/u;
+// Code in test directories of languages without a naming rule below (Ruby
+// Minitest, PHPUnit, C#, C/C++ and other runners with their own discovery).
+const DIRECTORY_TEST_EXTENSION = /\.(?:rb|php|cs|c|cc|cpp|cxx|swift|scala|groovy|exs?|dart)$/u;
 
 /**
  * True when a test runner would execute the file as a test module, as opposed
@@ -145,11 +148,13 @@ const TEST_SUPPORT_NAME =
  *
  * Naming conventions follow runner defaults: Vitest/Jest/Mocha/Cypress
  * `*.test|spec|cy.*`, pytest `test_*.py` / `*_test.py`, Go `*_test.go`,
- * Maven/Gradle `Test*` / `*Test(s)` / `*TestCase` / `*IT`. Plain JavaScript,
- * TypeScript and shell files directly in a test directory are runnable for
- * directory-collecting runners (node --test, AVA, Jest `__tests__`, Bats),
- * except AVA-style support: helper/fixture directories, `_`-prefixed files and
- * support names. Cargo runs each top-level `tests/*.rs` as an integration test.
+ * Maven/Gradle `Test*` / `*Test(s)` / `*TestCase` / `*IT` (and Kotest
+ * `*Spec`). Cargo runs each top-level `tests/*.rs` and `tests/<name>/main.rs`
+ * as an integration test. Plain JavaScript, TypeScript and shell files in a
+ * test directory are runnable for directory-collecting runners (node --test,
+ * AVA, Jest `__tests__`, Bats), and so is code in languages whose runners
+ * have no rule here (Ruby, PHP, C#, C/C++, ...), except support material:
+ * helper/fixture directories, `_`-prefixed files and support names.
  */
 export function isRunnableTestPath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/gu, "/");
@@ -161,16 +166,17 @@ export function isRunnableTestPath(filePath: string): boolean {
     /\.(test|spec|cy)\.[cm]?[jt]sx?$/u.test(lower) ||
     /(^|\/)test_[^/]+\.py$/u.test(lower) ||
     /(^|\/)[^/]+_test\.(?:py|go)$/u.test(lower) ||
-    /(^|\/)tests\/[^/]+\.rs$/u.test(lower)
+    /(^|\/)tests\/[^/]+\.rs$/u.test(lower) ||
+    /(^|\/)tests\/[^/]+\/main\.rs$/u.test(lower)
   ) {
     return true;
   }
   const segments = normalized.split("/");
   const basename = segments[segments.length - 1] ?? "";
   if (/\.(?:java|kt)$/u.test(lower)) {
-    return /^(?:Test[A-Z0-9_]\w*|\w+(?:Tests?|TestCase|IT))\.(?:java|kt)$/u.test(basename);
+    return /^(?:Test[A-Z0-9_]\w*|\w+(?:Tests?|TestCase|IT|Spec))\.(?:java|kt)$/u.test(basename);
   }
-  if (!/\.(?:[cm]?[jt]sx?|sh|bats)$/u.test(lower) || /\.d\.[cm]?ts$/u.test(lower)) {
+  if (!(/\.(?:[cm]?[jt]sx?|sh|bats)$/u.test(lower) || DIRECTORY_TEST_EXTENSION.test(lower)) || /\.d\.[cm]?ts$/u.test(lower)) {
     return false;
   }
   const testRoot = segments.findIndex((segment) => /^(?:tests?|__tests__)$/iu.test(segment));

@@ -226,6 +226,7 @@ function semanticAssistStage(): IndexPipelineStage<BuildIndexPipelineContext> {
           absolutePath: file.absolutePath,
           contentHash: file.contentHash
         })),
+        opaqueFiles: discovered.skippedFiles.map((file) => ({ path: file.path, contentHash: file.contentHash })),
         cache: await loadTypeScriptSemanticCache(context.repoRoot),
         // Diagnostic: also run the full pass and keep it if the results differ.
         verify: process.env.CODEXA_INCREMENTAL_VERIFY === "1"

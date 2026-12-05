@@ -1,7 +1,7 @@
 import { isGitTrackedAsync } from "../init-portability.js";
 import { ensureManagedArtifactDirectory, readManagedArtifactText, writeManagedArtifactText } from "../managed-artifacts.js";
 import path from "node:path";
-import type { FileSemanticOps } from "./typescript-ops.js";
+import type { EdgePhaseOp, FileSemanticOps, SymbolInfo, SymbolPhaseOp } from "./typescript-ops.js";
 
 /**
  * Persisted per-file TypeScript semantic results. Each entry holds the file's
@@ -106,6 +106,61 @@ function isCacheEntry(value: unknown, filePath: string): value is TypeScriptSema
     Boolean(entry.ops) &&
     entry.ops?.path === filePath &&
     Array.isArray(entry.ops.symbols) &&
-    Array.isArray(entry.ops.edges)
+    Array.isArray(entry.ops.edges) &&
+    // Reused operations are applied without further checks, so a malformed
+    // one would fail the whole index instead of costing one reanalysis.
+    entry.ops.symbols.every(isSymbolPhaseOp) &&
+    entry.ops.edges.every(isEdgePhaseOp)
   );
+}
+
+function isSymbolPhaseOp(value: unknown): value is SymbolPhaseOp {
+  if (!isObject(value)) return false;
+  switch (value.op) {
+    case "symbol":
+      return isString(value.path) && isSymbolInfo(value.info) && isRange(value.range) && (value.locator === undefined || isString(value.locator));
+    case "default-export":
+      return isRange(value.range) && isString(value.symbolKind);
+    case "mark-exported":
+      return Number.isInteger(value.ref);
+    default:
+      return false;
+  }
+}
+
+function isEdgePhaseOp(value: unknown): value is EdgePhaseOp {
+  if (!isObject(value) || !isRange(value.range)) return false;
+  if (value.op === "import") {
+    return (
+      isString(value.specifier) &&
+      typeof value.reExport === "boolean" &&
+      typeof value.typeOnly === "boolean" &&
+      [value.importedName, value.localName, value.resolvedPath].every((field) => field === undefined || isString(field))
+    );
+  }
+  return (
+    value.op === "usage" &&
+    isString(value.name) &&
+    isString(value.kind) &&
+    isString(value.text) &&
+    Number.isInteger(value.target) &&
+    isString(value.confidence) &&
+    (value.enclosing === undefined || (isObject(value.enclosing) && isSymbolInfo(value.enclosing.info) && isRange(value.enclosing.range)))
+  );
+}
+
+function isSymbolInfo(value: unknown): value is SymbolInfo {
+  return isObject(value) && isString(value.name) && isString(value.qualifiedName) && isString(value.kind) && typeof value.exported === "boolean";
+}
+
+function isRange(value: unknown): boolean {
+  return isObject(value) && [value.startLine, value.endLine, value.startByte, value.endByte].every((field) => Number.isFinite(field));
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
 }
