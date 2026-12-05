@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 
 export interface RunCommandOptions {
   cwd?: string;
@@ -243,7 +243,8 @@ async function waitForPosixProcessGroupExit(
   timeoutMs: number
 ): Promise<boolean> {
   const deadlineAt = Date.now() + timeoutMs;
-  let nextZombieScanAt = 0;
+  // Most groups exit promptly; scan /proc only for one that outlives an interval.
+  let nextZombieScanAt = Date.now() + ZOMBIE_SCAN_INTERVAL_MS;
   while (Date.now() < deadlineAt) {
     try {
       process.kill(-processGroupId, 0);
@@ -252,7 +253,7 @@ async function waitForPosixProcessGroupExit(
       if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
     }
     if (Date.now() >= nextZombieScanAt) {
-      if (linuxProcessGroupHasOnlyZombies(processGroupId)) return true;
+      if (await linuxProcessGroupHasOnlyZombies(processGroupId)) return true;
       nextZombieScanAt = Date.now() + ZOMBIE_SCAN_INTERVAL_MS;
     }
     await new Promise((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadlineAt - Date.now()))));
@@ -269,20 +270,21 @@ const ZOMBIE_SCAN_INTERVAL_MS = 100;
  * every tree termination for the full grace period. Zombies hold nothing worth
  * waiting for, so a group made only of zombies counts as exited.
  */
-function linuxProcessGroupHasOnlyZombies(processGroupId: number): boolean {
+async function linuxProcessGroupHasOnlyZombies(processGroupId: number): Promise<boolean> {
   if (process.platform !== "linux") return false;
   let entries: string[];
   try {
-    entries = readdirSync("/proc");
+    entries = await readdir("/proc");
   } catch {
     return false;
   }
   let sawMember = false;
+  // Asynchronous reads keep a long-running server responsive on busy hosts.
   for (const entry of entries) {
     if (!/^\d+$/u.test(entry)) continue;
     let stat: string;
     try {
-      stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      stat = await readFile(`/proc/${entry}/stat`, "utf8");
     } catch {
       continue;
     }
