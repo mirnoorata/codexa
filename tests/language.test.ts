@@ -42,7 +42,14 @@ const RUNNABLE_TEST_PATHS = [
   "integrations/plugin/tests/cmd-smoke.sh",
   "src/test/java/com/example/OrderServiceTest.java",
   "src/test/java/com/example/TestOrders.java",
-  "src/test/kotlin/com/example/CheckoutIT.kt"
+  "src/test/kotlin/com/example/CheckoutIT.kt",
+  "src/test/kotlin/com/example/CheckoutSpec.kt",
+  "tests/cli/main.rs",
+  "test/models/user_test.rb",
+  "tests/Unit/UserTest.php",
+  "tests/Api/OrderTests.cs",
+  "tests/parser_test.cc",
+  "test/core/queue.c"
 ];
 
 const TEST_SUPPORT_PATHS = [
@@ -62,6 +69,13 @@ const TEST_SUPPORT_PATHS = [
   "tests/common/mod.rs",
   "tests/data/sample.sh",
   "src/test/java/com/example/OrderBuilder.java",
+  "test/test_helper.rb",
+  "tests/bootstrap.php",
+  "tests/Fixtures/OrderFactory.php",
+  "tests/support/factories.rb",
+  "test/include/queue.h",
+  "tests/CMakeLists.txt",
+  "tests/config.yaml",
   "src/auth.ts"
 ];
 
