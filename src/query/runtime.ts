@@ -1,5 +1,5 @@
 import path from "node:path";
-import { buildIndexLocked, getFreshness, loadIndex, loadIndexReadOnly } from "../indexer.js";
+import { buildIndexLocked, getFreshness, loadIndex, loadIndexIdentityReadOnly, loadIndexReadOnly } from "../indexer.js";
 import { assertIndexIdentity, findIndexIdentityIssue, IndexIdentityError } from "../index-identity.js";
 import { freshnessBlocksAuthority } from "../freshness-authority.js";
 import { workspaceStateDigest } from "../workspace-state.js";
@@ -46,7 +46,8 @@ export async function requireIndex(
 export async function statusQuery(repoRoot: string, options: { recover?: boolean } = {}): Promise<QueryResult> {
   void options;
   const repo = path.resolve(repoRoot);
-  const index = await loadIndexReadOnly(repo);
+  // Status needs the index's identity and freshness, not its facts.
+  const index = await loadIndexIdentityReadOnly(repo);
   const observedFreshness = await getFreshness(repo, index, { recover: false });
   const identityIssue = index ? findIndexIdentityIssue(repo, index, observedFreshness) : undefined;
   const freshness = identityIssue

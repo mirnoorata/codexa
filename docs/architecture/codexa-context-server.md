@@ -479,7 +479,14 @@ The index is stored as:
 .codex/codebase/index.json
 .codex/codebase/facts.ndjson
 .codex/codebase/freshness.json
+.codex/codebase/index-identity.json
 ```
+
+`index-identity.json` repeats the snapshot and freshness of `index.json` with the
+size, modification time and inode `index.json` had when it was written. Status
+checks (`codexa status`, SessionStart, the MCP status resource) read it instead of
+parsing the whole index, and read `index.json` whenever the fingerprint no longer
+matches or the record is missing or invalid.
 
 Minimum fact types:
 

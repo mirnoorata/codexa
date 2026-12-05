@@ -32,6 +32,39 @@ export async function writeManagedArtifactText(
   });
 }
 
+const MANAGED_WRITE_BUFFER_CHARS = 1024 * 1024;
+
+/** Writes the concatenated pieces in buffered chunks, without building one large string. */
+export async function writeManagedArtifactPieces(
+  boundary: ManagedArtifactDirectory,
+  name: string,
+  pieces: Iterable<string>
+): Promise<void> {
+  await writeManagedArtifact(boundary, name, async (handle) => {
+    let buffer = "";
+    for (const piece of pieces) {
+      if (buffer.length + piece.length > MANAGED_WRITE_BUFFER_CHARS && buffer.length > 0) {
+        await writeAllText(handle, buffer);
+        buffer = "";
+      }
+      buffer += piece;
+    }
+    if (buffer.length > 0) {
+      await writeAllText(handle, buffer);
+    }
+  });
+}
+
+async function writeAllText(handle: FileHandle, contents: string): Promise<void> {
+  const bytes = Buffer.from(contents, "utf8");
+  let offset = 0;
+  while (offset < bytes.length) {
+    const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
+    if (bytesWritten < 1) throw new Error("Codexa managed artifact write made no progress");
+    offset += bytesWritten;
+  }
+}
+
 export async function writeManagedArtifact(
   boundary: ManagedArtifactDirectory,
   name: string,
@@ -75,16 +108,7 @@ export async function readManagedArtifactText(
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new Error("Codexa managed artifact read limit must be a positive integer");
   }
-  if (segments.length === 0) {
-    throw new Error("Codexa managed artifact path must name a file");
-  }
-  for (const segment of segments) requireArtifactSegment(segment);
-  const repo = path.resolve(repoRoot);
-  const parentSegments = segments.slice(0, -1);
-  const parent = await requireManagedArtifactDirectory(repo, path.join(repo, ...parentSegments));
-  const filePath = path.join(parent.directory, segments.at(-1)!);
-  const beforeOpen = await fs.lstat(filePath);
-  assertRegularSingleLink(beforeOpen, filePath);
+  const { filePath, entry: beforeOpen } = await inspectManagedArtifactFile(repoRoot, segments);
   const handle = await fs.open(
     filePath,
     constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
@@ -114,6 +138,27 @@ export async function readManagedArtifactText(
   } finally {
     await handle.close();
   }
+}
+
+/** Stats of a managed artifact file, with the same containment and link checks as a read. */
+export async function statManagedArtifactFile(repoRoot: string, segments: readonly string[]): Promise<Stats> {
+  return (await inspectManagedArtifactFile(repoRoot, segments)).entry;
+}
+
+async function inspectManagedArtifactFile(
+  repoRoot: string,
+  segments: readonly string[]
+): Promise<{ filePath: string; entry: Stats }> {
+  if (segments.length === 0) {
+    throw new Error("Codexa managed artifact path must name a file");
+  }
+  for (const segment of segments) requireArtifactSegment(segment);
+  const repo = path.resolve(repoRoot);
+  const parent = await requireManagedArtifactDirectory(repo, path.join(repo, ...segments.slice(0, -1)));
+  const filePath = path.join(parent.directory, segments.at(-1)!);
+  const entry = await fs.lstat(filePath);
+  assertRegularSingleLink(entry, filePath);
+  return { filePath, entry };
 }
 
 async function resolveManagedArtifactDirectory(

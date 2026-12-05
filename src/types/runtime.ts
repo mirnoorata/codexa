@@ -42,6 +42,9 @@ export interface CodexaIndex {
   parserErrors: ParserErrorFact[];
 }
 
+/** The parts of an index that identity and freshness checks read. */
+export type CodexaIndexIdentity = Pick<CodexaIndex, "snapshot" | "freshness">;
+
 export interface ParseResult {
   file: Omit<FileFact, "rank" | "rankReasons" | "riskScore" | "symbolCount" | "usageCount" | "importCount">;
   symbols: SymbolFact[];
