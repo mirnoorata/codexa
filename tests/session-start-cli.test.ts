@@ -303,7 +303,8 @@ describe("Codexa SessionStart CLI receipt", () => {
         env: testEnv()
       }).status
     ).toBe(0);
-    const delayedIndex = path.join(repo, ".codex/codebase/index.json");
+    // Status reads the index identity record, or index.json without one.
+    const delayedIndexDir = path.join(repo, ".codex/codebase");
     const preload = path.join(repo, "delayed-index-read-preload.mjs");
     await writeFile(
       preload,
@@ -312,8 +313,9 @@ describe("Codexa SessionStart CLI receipt", () => {
         'import path from "node:path";',
         "const originalOpen = fs.open.bind(fs);",
         "let delayed = false;",
+        'const delayedFiles = ["index-identity.json", "index.json"].map((name) => path.resolve(process.env.CODEXA_DELAYED_INDEX_DIR, name));',
         "fs.open = async (file, ...args) => {",
-        "  if (!delayed && path.resolve(String(file)) === path.resolve(process.env.CODEXA_DELAYED_INDEX)) {",
+        "  if (!delayed && delayedFiles.includes(path.resolve(String(file)))) {",
         "    delayed = true;",
         "    await new Promise((resolve) => setTimeout(resolve, 1500));",
         "  }",
@@ -334,7 +336,7 @@ describe("Codexa SessionStart CLI receipt", () => {
         timeout: 3_000,
         env: {
           ...testEnv(),
-          CODEXA_DELAYED_INDEX: delayedIndex,
+          CODEXA_DELAYED_INDEX_DIR: delayedIndexDir,
           CODEXA_SESSION_START_BUDGET_MS: "1000"
         }
       }

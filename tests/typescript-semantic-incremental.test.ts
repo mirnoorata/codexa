@@ -219,6 +219,10 @@ describe("incremental TypeScript semantic analysis", () => {
   it("reuses every entry when nothing changed", async () => {
     await replay(repo, warmCache, { name: "no change", touched: [], apply: async () => {}, analyzed: [] });
   });
+
+  it("writes the cache exactly as the JSON serializer would", () => {
+    expect(warmCache).toBe(`${JSON.stringify(JSON.parse(warmCache))}\n`);
+  });
 });
 
 describe("incremental analysis with a module augmentation", () => {

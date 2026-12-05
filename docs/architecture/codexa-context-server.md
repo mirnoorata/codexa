@@ -315,7 +315,7 @@ does not claim first-party symbols, imports, calls, or test relationships for
 those languages. Richer relationships require an imported static-analysis or
 symbol report.
 
-Unchanged files are reused from a content-hash parse cache at `.codex/cache/codexa-parse-cache.json`. The cache stores pre-resolution parse results and rebases snapshot metadata on reuse. The resolver still runs over the full current index, so changed files can relink against cached unchanged files. Cache misses, corrupt caches, parser-version changes, missing entries, Git-inspection failures, and repository-tracked cache files fall back to normal parsing. Codexa does not overwrite a tracked parse cache: only its untracked local derived state is eligible for reuse or publication.
+Unchanged files are reused from a content-hash parse cache at `.codex/cache/codexa-parse-cache.ndjson`. The cache stores one line per file, sorted by path, holding the file's pre-resolution parse result with empty snapshot fields; snapshot metadata and the dirty flag are rebased on reuse. Lines of unchanged files are copied as they are, so a reindex serializes only the files it parsed, and a run that parsed nothing leaves the file untouched. An unreadable line drops only that entry, and a path listed twice is not trusted at all. The single-document cache that earlier versions wrote at `.codex/cache/codexa-parse-cache.json` is removed once the new cache is written, unless the repository tracks it. The resolver still runs over the full current index, so changed files can relink against cached unchanged files. Cache misses, corrupt caches, parser-version changes, missing entries, Git-inspection failures, and repository-tracked cache files fall back to normal parsing. Codexa does not overwrite a tracked parse cache: only its untracked local derived state is eligible for reuse or publication.
 
 TypeScript semantic assist results are cached per file at `.codex/cache/codexa-ts-semantic-cache.json`. Each entry records the file's compiler analysis as replayable operations, with the file's content hash, a semantic signature, a global-scope flag, and the repository files its analysis depends on. The signature hashes the file's tokens without comments, whitespace, and the bodies of functions, methods, arrows, and getters that declare a return type, and of setters; JavaScript files hash their full text because JSDoc defines types there. On the next run only changed files are reanalyzed, plus every file that transitively depends on a file whose signature changed. Cached results that point into a changed file are relocated to the declaration's new position. Programs for this partial analysis are rooted at the reanalyzed files and every global-scope file. A compiler, configuration, or indexed-file-set change; a dependency install or lockfile change (each package directory's lockfile and installed-state file, such as `node_modules/.package-lock.json`, by size and modification time); a change to an indexed TypeScript or JavaScript file over the source size cap, which is read but not analyzed; a change that reaches a global-scope file (scripts, `declare global` or `declare module` augmentations, UMD globals, triple-slash directives); reanalysis of more than 30% of the files; or any analysis error falls back to a full pass. Results are applied in path order, and a symbol merged across files resolves to its primary declaration, then the first in path order, so incremental and full passes produce the same facts. Setting `CODEXA_INCREMENTAL_VERIFY=1` also runs the full pass, keeps it if the two differ, and records a parser warning. An entry whose recorded operations are malformed is dropped on load and its file reanalyzed. The cache follows the parse cache's trust rules: a tracked or redirected copy is never read or overwritten.
 
@@ -479,7 +479,15 @@ The index is stored as:
 .codex/codebase/index.json
 .codex/codebase/facts.ndjson
 .codex/codebase/freshness.json
+.codex/codebase/index-identity.json
 ```
+
+`index-identity.json` repeats the snapshot and freshness of `index.json` with the
+size, modification time and inode `index.json` had when it was written, and the
+index's schema version. Status checks (`codexa status`, SessionStart, the MCP
+status resource) read it instead of parsing the whole index, and read
+`index.json` whenever the fingerprint no longer matches, the index schema is not
+one this build loads, or the record is missing or invalid.
 
 Minimum fact types:
 

@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { getGitStateAsync } from "../src/git.js";
 import { buildIndex, buildIndexLocked, getFreshness, loadIndex } from "../src/indexer.js";
+import { formatParseCacheFile, PARSE_CACHE_RELATIVE_PATH, readParseCacheFile } from "./helpers/parse-cache-file.js";
 import { MAX_INDEXED_SOURCE_BYTES } from "../src/repo-files.js";
 import { validateChangePlanTargetCandidate } from "../src/query/change-plan.js";
 import { postEditDecision } from "../src/query/post-edit/decision.js";
@@ -380,12 +381,10 @@ it("recovers from malformed cache, stale locks, backup bundles, relocated bundle
     const repo = await createFixtureRepo();
     await buildIndex({ repoRoot: repo });
 
-    const cachePath = path.join(repo, ".codex/cache/codexa-parse-cache.json");
-    const cache = JSON.parse(await readFile(cachePath, "utf8")) as {
-      entries: Record<string, { contentHash: string; sizeBytes: number; result: unknown }>;
-    };
-    cache.entries["src/api.ts"].result = {};
-    await writeFile(cachePath, `${JSON.stringify(cache)}\n`, "utf8");
+    const cachePath = path.join(repo, PARSE_CACHE_RELATIVE_PATH);
+    const cache = await readParseCacheFile(cachePath);
+    (cache.entries["src/api.ts"] as { result: unknown }).result = {};
+    await writeFile(cachePath, `${formatParseCacheFile(cache)}{ truncated line`, "utf8");
     await expect(buildIndex({ repoRoot: repo })).resolves.toBeTruthy();
 
     const lockDir = path.join(repo, ".codex/cache/codexa-index.lock");

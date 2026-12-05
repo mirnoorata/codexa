@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { acquireCacheLock } from "./cache-lock.js";
 import { ensureSafeManagedStateDirectory } from "./init-portability.js";
-import { isManagedArtifactSegment, readManagedArtifactText, requireManagedArtifactDirectory } from "./managed-artifacts.js";
+import { isManagedArtifactSegment, readManagedArtifactText, requireManagedArtifactDirectory, statManagedArtifactFile } from "./managed-artifacts.js";
 import { discoverRepoFreshness } from "./repo-files.js";
 import { relinkUsageIds, resolveIndexLinks } from "./resolver.js";
 import { externalRiskReportSnapshot, loadExternalRiskSignalReport } from "./risk-ingest.js";
@@ -13,16 +13,24 @@ import { writeIndexBundle as writeIndexBundleStage } from "./indexer/artifact-wr
 import { discoverIndexInputs } from "./indexer/discovery.js";
 import { applyExternalSymbolFacts, dedupeRiskSignals, riskReportParserError, symbolReportParserError } from "./indexer/external-facts.js";
 import { freshnessFromStored } from "./indexer/freshness.js";
+import {
+  INDEX_IDENTITY_ARTIFACT,
+  indexFileFingerprint,
+  type IndexIdentityRecord,
+  isIndexFileFingerprint,
+  isRepoSnapshotFact,
+  sameIndexFileFingerprint
+} from "./indexer/identity-record.js";
 import { applyGraphStages } from "./indexer/graph-stage.js";
 import { loadPythonSemanticSourceFiles, parseRepoSources, type ParsedRepoSources, writeParseCache } from "./indexer/parsing.js";
 import { runIndexPipeline, type IndexPipelineStage } from "./indexer/pipeline.js";
 import { applyModules, applyRanking } from "./indexer/ranking.js";
 import { applyPythonSemanticAssist } from "./semantic/python.js";
-import { applyTypeScriptSemanticAssist } from "./semantic/typescript.js";
 import { loadTypeScriptSemanticCache, type TypeScriptSemanticCache, writeTypeScriptSemanticCache } from "./semantic/typescript-cache.js";
 import { externalSymbolReportSnapshot, loadExternalSymbolReportFacts } from "./symbol-report-ingest.js";
 import type {
   CodexaIndex,
+  CodexaIndexIdentity,
   FreshnessInfo,
   IndexOptions,
   RepoSnapshotFact
@@ -209,6 +217,8 @@ function semanticAssistStage(): IndexPipelineStage<BuildIndexPipelineContext> {
     name: "semantic-assist",
     async run(context) {
       const { discovered, index } = requireIndexContext(context, "semantic-assist", ["discovered", "index"]);
+      // Loaded here so that commands which never build an index skip the compiler.
+      const { applyTypeScriptSemanticAssist } = await import("./semantic/typescript.js");
       const typeScript = await applyTypeScriptSemanticAssist(index, {
         repoRoot: context.repoRoot,
         files: discovered.files.map((file) => ({
@@ -286,7 +296,7 @@ function artifactWritingStage(): IndexPipelineStage<BuildIndexPipelineContext> {
       const { index, parsedSources } = requireIndexContext(context, "artifact-writing", ["index", "parsedSources"]);
       if (context.options.writeArtifacts ?? true) {
         await writeIndexBundleStage(index, context.options.outputDir ?? path.join(context.repoRoot, CODEBASE_DIR));
-        await writeParseCache(context.repoRoot, parsedSources.nextCache);
+        await writeParseCache(context.repoRoot, parsedSources.loadedCache, parsedSources.nextCache);
         await writeTypeScriptSemanticCache(context.repoRoot, context.typeScriptSemanticCache);
       }
       return context;
@@ -330,6 +340,40 @@ export async function loadIndex(repoRoot: string, options: { recover?: boolean }
 
 export async function loadIndexReadOnly(repoRoot: string): Promise<CodexaIndex | null> {
   return loadIndex(repoRoot, { recover: false });
+}
+
+/**
+ * The snapshot and freshness of the stored index, for identity and freshness
+ * checks that do not need its facts. The identity record written beside
+ * index.json answers while that file is unchanged since the record was
+ * written; otherwise this reads the whole index, as loadIndexReadOnly does.
+ */
+export async function loadIndexIdentityReadOnly(repoRoot: string): Promise<CodexaIndexIdentity | null> {
+  const repo = path.resolve(repoRoot);
+  const recorded = await readIndexIdentityRecord(repo).catch(() => null);
+  if (recorded) {
+    return recorded;
+  }
+  const index = await readIndexBundle(repo, path.join(repo, CODEBASE_DIR));
+  return index ? { snapshot: index.snapshot, freshness: index.freshness } : null;
+}
+
+async function readIndexIdentityRecord(repo: string): Promise<CodexaIndexIdentity | null> {
+  const directory = CODEBASE_DIR.split("/");
+  const record = JSON.parse(await readManagedArtifactText(repo, [...directory, INDEX_IDENTITY_ARTIFACT])) as Partial<IndexIdentityRecord>;
+  if (
+    record.schemaVersion !== 1 ||
+    // The same check normalizeLoadedIndex makes, so status never calls an index fresh that queries reject.
+    record.indexSchemaVersion !== 1 ||
+    !isIndexFileFingerprint(record.index) ||
+    record.index.bytes > MAX_INDEX_ARTIFACT_BYTES ||
+    !isRepoSnapshotFact(record.snapshot)
+  ) {
+    return null;
+  }
+  const freshness = normalizeLoadedFreshness(record.freshness ?? {});
+  const indexFile = indexFileFingerprint(await statManagedArtifactFile(repo, [...directory, "index.json"]));
+  return sameIndexFileFingerprint(indexFile, record.index) ? { snapshot: record.snapshot, freshness } : null;
 }
 
 export async function loadFreshnessReadOnly(repoRoot: string): Promise<FreshnessInfo | null> {
@@ -453,7 +497,11 @@ function normalizeLoadedFreshness(freshness: Partial<FreshnessInfo>): FreshnessI
   return freshness as FreshnessInfo;
 }
 
-export async function getFreshness(repoRoot: string, index?: CodexaIndex | null, options: { recover?: boolean } = {}): Promise<FreshnessInfo> {
+export async function getFreshness(
+  repoRoot: string,
+  index?: Pick<CodexaIndex, "freshness"> | null,
+  options: { recover?: boolean } = {}
+): Promise<FreshnessInfo> {
   const repo = path.resolve(repoRoot);
   if (index !== undefined) {
     const [current, riskReports, symbolReports] = await externalFreshnessInputs(repo, index?.freshness ?? null);

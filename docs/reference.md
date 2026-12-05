@@ -372,14 +372,17 @@ repo's `.codex/codebase/` directory:
 .codex/codebase/workflows.md
 .codex/codebase/freshness.json
 .codex/codebase/index.json
+.codex/codebase/index-identity.json
 .codex/codebase/facts.ndjson
 .codex/codebase/modules/
 .codex/codebase/playbooks/
 ```
 
 For lay readers, these are the maps and checklists Codex reads. For engineers,
-the durable machine-readable index is `index.json` plus `facts.ndjson`; the
-Markdown files are compact human/agent-facing projections of the same facts.
+the durable machine-readable index is `index.json` plus `facts.ndjson`;
+`index-identity.json` is a small copy of the index's snapshot and freshness that
+status checks read instead of the whole index. The Markdown files are compact
+human/agent-facing projections of the same facts.
 `relational-packets.md` is the read-first graph packet view for process traces
 and module clusters; the JSON companions are bounded machine-readable exports
 for tools and graph visualizers. `packet-summary-prompts.ndjson` contains

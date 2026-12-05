@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import type { CodexaIndex, FreshnessInfo } from "./types.js";
+import type { CodexaIndexIdentity, FreshnessInfo } from "./types.js";
 
 export type IndexIdentityReason =
   | "snapshot-repo-root-mismatch"
@@ -37,7 +37,7 @@ export class IndexIdentityError extends Error {
   }
 }
 
-export function findIndexIdentityIssue(repoRoot: string, index: CodexaIndex, freshness?: FreshnessInfo): IndexIdentityIssue | undefined {
+export function findIndexIdentityIssue(repoRoot: string, index: CodexaIndexIdentity, freshness?: FreshnessInfo): IndexIdentityIssue | undefined {
   const expectedRepoRoot = path.resolve(repoRoot);
   const expectedCheckout = canonicalPath(expectedRepoRoot);
   const snapshotRepoRoot = resolvedPath(index.snapshot.repoRoot);
@@ -69,7 +69,7 @@ export function findIndexIdentityIssue(repoRoot: string, index: CodexaIndex, fre
   return undefined;
 }
 
-export function assertIndexIdentity(repoRoot: string, index: CodexaIndex, freshness?: FreshnessInfo): void {
+export function assertIndexIdentity(repoRoot: string, index: CodexaIndexIdentity, freshness?: FreshnessInfo): void {
   const issue = findIndexIdentityIssue(repoRoot, index, freshness);
   if (issue) {
     throw new IndexIdentityError(issue);
