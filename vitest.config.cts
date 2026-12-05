@@ -3,6 +3,10 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   cacheDir: ".codex/cache/vite",
   test: {
+    // Vitest's module cache defaults to node_modules/.vitest-cache. Keep it
+    // beside the Vite cache: the worktree receipt seals node_modules, and a
+    // test run must not change the installed dependency tree.
+    fsModuleCachePath: ".codex/cache/vitest-modules",
     include: ["tests/**/*.test.ts"],
     setupFiles: ["tests/setup-env.ts"],
     // Several integration suites launch Git, Node, and MCP subprocess trees.
