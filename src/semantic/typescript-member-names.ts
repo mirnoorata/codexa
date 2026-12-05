@@ -121,7 +121,23 @@ function variableReachableByProperty(declaration: ts.VariableDeclaration, script
       return true;
     }
   }
-  return scriptScope && statement.parent === declaration.getSourceFile();
+  if (!scriptScope) {
+    return false;
+  }
+  if (statement.parent === declaration.getSourceFile()) {
+    return true;
+  }
+  // A script-scope `var` inside a block (`if (...) { var x }`) is still a global.
+  return (list.flags & ts.NodeFlags.BlockScoped) === 0 && !insideFunction(statement);
+}
+
+function insideFunction(node: ts.Node): boolean {
+  for (let ancestor = node.parent; ancestor && !ts.isSourceFile(ancestor); ancestor = ancestor.parent) {
+    if (ts.isFunctionLike(ancestor) || ts.isClassStaticBlockDeclaration(ancestor)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isCommonJsExportsTarget(expression: ts.Expression): boolean {
