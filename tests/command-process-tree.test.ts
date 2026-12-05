@@ -5,6 +5,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import { runCommand } from "../src/command.js";
 
 const fixtures: string[] = [];
+// Each fixture records its PIDs only after Node starts and spawns a child. The
+// timeout must outlast that on a loaded runner, or the kill lands first and no
+// PID file exists to check (an ENOENT, not a termination failure).
+const FIXTURE_START_MS = 1_000;
 
 afterAll(async () => {
   await Promise.all(fixtures.map((fixture) => rm(fixture, { recursive: true, force: true })));
@@ -31,16 +35,17 @@ describe("runCommand process-tree termination", () => {
     const startedAt = Date.now();
     const result = await runCommand(process.execPath, [script], {
       killProcessGroup: true,
-      timeoutMs: 150,
+      timeoutMs: FIXTURE_START_MS,
       maxBufferBytes: 16 * 1024
     });
     expect(result.ok).toBe(false);
     expect(result.timedOut).toBe(true);
-    expect(Date.now() - startedAt).toBeLessThan(1_500);
+    // A group that accepts SIGTERM settles well inside the 2 s escalation grace.
+    expect(Date.now() - startedAt).toBeLessThan(FIXTURE_START_MS + 1_500);
 
     const pids = (await readFile(pidPath, "utf8")).trim().split("\n").map(Number);
     await Promise.all(pids.map(expectProcessExit));
-  }, 5_000);
+  }, 10_000);
 
   it("forces a resistant descendant to exit after the direct child closes", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "codexa-command-tree-"));
@@ -62,16 +67,16 @@ describe("runCommand process-tree termination", () => {
     const startedAt = Date.now();
     const result = await runCommand(process.execPath, [script], {
       killProcessGroup: true,
-      timeoutMs: 150,
+      timeoutMs: FIXTURE_START_MS,
       maxBufferBytes: 16 * 1024
     });
     expect(result.ok).toBe(false);
     expect(result.timedOut).toBe(true);
-    expect(Date.now() - startedAt).toBeLessThan(12_000);
+    expect(Date.now() - startedAt).toBeLessThan(FIXTURE_START_MS + 12_000);
 
     const pids = (await readFile(pidPath, "utf8")).trim().split("\n").map(Number);
     await Promise.all(pids.map(expectProcessExit));
-  }, 15_000);
+  }, 20_000);
 
   it("settles a direct timeout when an escaped descendant retains its pipes", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "codexa-command-pipe-"));
@@ -93,9 +98,8 @@ describe("runCommand process-tree termination", () => {
     const startedAt = Date.now();
     const result = await runCommand(process.execPath, [script], {
       // This case validates post-timeout settlement when a detached descendant
-      // retains inherited pipes. Leave enough time for the fixture's nested
-      // Node process to start even while other integration workers are active.
-      timeoutMs: 1_000,
+      // retains inherited pipes.
+      timeoutMs: FIXTURE_START_MS,
       maxBufferBytes: 16 * 1024
     });
     expect(result.ok).toBe(false);
