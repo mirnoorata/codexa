@@ -550,6 +550,7 @@ async function checkArtifacts(repoRoot: string): Promise<DoctorResult["data"]["a
     ".codex/codebase/repo-map.md",
     ".codex/codebase/test-map.md",
     ".codex/cache/codexa-parse-cache.json",
+    ".codex/cache/codexa-ts-semantic-cache.json",
     ".codex/cache/codexa-outcomes/latest.json",
     ".codex/cache/codexa-hooks/events.ndjson"
   ];

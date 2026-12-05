@@ -19,6 +19,7 @@ import { runIndexPipeline, type IndexPipelineStage } from "./indexer/pipeline.js
 import { applyModules, applyRanking } from "./indexer/ranking.js";
 import { applyPythonSemanticAssist } from "./semantic/python.js";
 import { applyTypeScriptSemanticAssist } from "./semantic/typescript.js";
+import { loadTypeScriptSemanticCache, type TypeScriptSemanticCache, writeTypeScriptSemanticCache } from "./semantic/typescript-cache.js";
 import { externalSymbolReportSnapshot, loadExternalSymbolReportFacts } from "./symbol-report-ingest.js";
 import type {
   CodexaIndex,
@@ -49,6 +50,7 @@ interface BuildIndexPipelineContext {
   aliases?: Awaited<ReturnType<typeof loadImportAliases>>;
   externalSymbols?: Awaited<ReturnType<typeof loadExternalSymbolReportFacts>>;
   index?: CodexaIndex;
+  typeScriptSemanticCache?: TypeScriptSemanticCache;
 }
 
 export async function buildIndex(options: IndexOptions): Promise<CodexaIndex> {
@@ -207,18 +209,22 @@ function semanticAssistStage(): IndexPipelineStage<BuildIndexPipelineContext> {
     name: "semantic-assist",
     async run(context) {
       const { discovered, index } = requireIndexContext(context, "semantic-assist", ["discovered", "index"]);
-      const withTypeScriptSemanticAssist = await applyTypeScriptSemanticAssist(index, {
+      const typeScript = await applyTypeScriptSemanticAssist(index, {
         repoRoot: context.repoRoot,
         files: discovered.files.map((file) => ({
           path: file.path,
           absolutePath: file.absolutePath,
           contentHash: file.contentHash
-        }))
+        })),
+        opaqueFiles: discovered.skippedFiles.map((file) => ({ path: file.path, contentHash: file.contentHash })),
+        cache: await loadTypeScriptSemanticCache(context.repoRoot),
+        // Diagnostic: also run the full pass and keep it if the results differ.
+        verify: process.env.CODEXA_INCREMENTAL_VERIFY === "1"
       });
-      const withPythonSemanticAssist = applyPythonSemanticAssist(withTypeScriptSemanticAssist, {
+      const withPythonSemanticAssist = applyPythonSemanticAssist(typeScript.index, {
         files: await loadPythonSemanticSourceFiles(discovered.files)
       });
-      return { ...context, index: withPythonSemanticAssist };
+      return { ...context, index: withPythonSemanticAssist, typeScriptSemanticCache: typeScript.cache };
     }
   };
 }
@@ -281,6 +287,7 @@ function artifactWritingStage(): IndexPipelineStage<BuildIndexPipelineContext> {
       if (context.options.writeArtifacts ?? true) {
         await writeIndexBundleStage(index, context.options.outputDir ?? path.join(context.repoRoot, CODEBASE_DIR));
         await writeParseCache(context.repoRoot, parsedSources.nextCache);
+        await writeTypeScriptSemanticCache(context.repoRoot, context.typeScriptSemanticCache);
       }
       return context;
     }

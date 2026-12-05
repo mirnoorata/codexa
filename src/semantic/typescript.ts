@@ -1,65 +1,104 @@
-import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import type {
   CodexaIndex,
-  Confidence,
-  FactSource,
   ImportEdgeFact,
   ParserErrorFact,
   Range,
   SymbolFact,
   UsageSiteFact
 } from "../types.js";
-import { isSubpath, normalizePath, stableId } from "../util.js";
+import { isSubpath, normalizePath } from "../util.js";
+import { dependentFiles, MAX_INCREMENTAL_SHARE, TS_SEMANTIC_CACHE_VERSION, type TypeScriptSemanticCache, type TypeScriptSemanticCacheEntry } from "./typescript-cache.js";
 import { resolvablePropertyAccessNames } from "./typescript-member-names.js";
+import {
+  applySemanticOps,
+  rebuildSemanticMergeIndexes,
+  rebuildSymbolMaps,
+  SemanticOpRecorder,
+  type FileSemanticOps,
+  type ResolveSymbolOp,
+  type SemanticContext,
+  type SymbolHandle,
+  type SymbolInfo,
+  type SymbolPhaseOp
+} from "./typescript-ops.js";
+import {
+  compilerOptionsForProject,
+  externalSemanticInputs,
+  groupSemanticProjects,
+  hashText,
+  loadCompilerProject,
+  semanticWarning,
+  type CompilerProject,
+  type ProjectCompilerConfig,
+  type SemanticProject,
+  type TypeScriptOpaqueFile,
+  type TypeScriptSemanticSourceFile
+} from "./typescript-projects.js";
+import { affectsGlobalScope, declarationLocators, directDependencies, semanticSignature, type DeclarationLocators } from "./typescript-signature.js";
 
-export interface TypeScriptSemanticSourceFile {
-  path: string;
-  absolutePath: string;
-  contentHash: string;
+export type { TypeScriptSemanticSourceFile } from "./typescript-projects.js";
+
+export interface SemanticAssistStats {
+  /** `incremental` reused cached results for at least the unchanged files. */
+  mode: "none" | "full" | "incremental";
+  analyzedFiles: number;
+  reusedFiles: number;
+  /** Why a supplied cache could not be used. */
+  fallbackReason?: string;
 }
 
-interface SemanticProject {
-  key: string;
-  tsconfigPath?: string;
-  contextHash: string;
-  files: TypeScriptSemanticSourceFile[];
+export interface TypeScriptSemanticAssistResult {
+  index: CodexaIndex;
+  /** Cache to persist for the next run; absent when a project failed to analyze. */
+  cache?: TypeScriptSemanticCache;
+  stats: SemanticAssistStats;
 }
 
-interface CompilerProject {
-  program: ts.Program;
-  checker: ts.TypeChecker;
+interface AnalyzedFile {
+  ops: FileSemanticOps;
+  signature: string;
+  global: boolean;
+  dependencies: string[];
+}
+
+interface PassOutcome {
+  entries: Record<string, TypeScriptSemanticCacheEntry>;
   warnings: ParserErrorFact[];
-  propertyAccessNames?: ReadonlySet<string>;
+  cacheable: boolean;
+  analyzedFiles: number;
+  reusedFiles: number;
 }
 
-interface SemanticContext {
+interface PassInput {
   repoRoot: string;
-  snapshotId: string;
-  indexedAt: string;
-  indexedPaths: Set<string>;
-  symbols: SymbolFact[];
-  usageSites: UsageSiteFact[];
-  imports: ImportEdgeFact[];
-  parserErrors: ParserErrorFact[];
-  symbolById: Map<string, SymbolFact>;
-  symbolsByPath: Map<string, SymbolFact[]>;
-  usageSitesByMergeKey: Map<string, UsageSiteFact[]>;
-  importsByMergeKey: Map<string, ImportEdgeFact>;
+  context: SemanticContext;
+  projects: SemanticProject[];
+  /** Per project; an error skips the project, as a failed analysis does. */
+  configs: (ProjectCompilerConfig | Error)[];
 }
 
-const MAX_COMPILER_PROJECT_CACHE_ENTRIES = 6;
-const compilerProjectCache = new Map<string, CompilerProject>();
+function loadedConfig(config: ProjectCompilerConfig | Error): ProjectCompilerConfig {
+  if (config instanceof Error) {
+    throw config;
+  }
+  return config;
+}
 
 export async function applyTypeScriptSemanticAssist(
   index: CodexaIndex,
   options: {
     repoRoot: string;
     files: TypeScriptSemanticSourceFile[];
+    /** Indexed files that are not analyzed (over the size cap) but can be imported. */
+    opaqueFiles?: TypeScriptOpaqueFile[];
+    /** Results of an earlier run; unchanged files reuse them. */
+    cache?: TypeScriptSemanticCache;
+    /** Also run a full pass and fall back to it if the incremental result differs. */
+    verify?: boolean;
   }
-): Promise<CodexaIndex> {
+): Promise<TypeScriptSemanticAssistResult> {
   const repoRoot = path.resolve(options.repoRoot);
   const sourceFilesByPath = new Map(options.files.map((file) => [file.path, file.absolutePath]));
   const contentHashesByPath = new Map(options.files.map((file) => [file.path, file.contentHash]));
@@ -72,9 +111,78 @@ export async function applyTypeScriptSemanticAssist(
     }));
 
   if (semanticFiles.length === 0) {
-    return index;
+    return { index, stats: { mode: "none", analyzedFiles: 0, reusedFiles: 0 } };
   }
 
+  const context = semanticContext(index, repoRoot);
+  const externalInputsHash = await externalSemanticInputs(repoRoot, options.files, options.opaqueFiles ?? []);
+  const projects = groupSemanticProjects(index, semanticFiles, options.files, externalInputsHash);
+  const configs = await Promise.all(
+    projects.map((project) =>
+      compilerOptionsForProject(repoRoot, project, context.snapshotId, context.indexedAt).catch((error: unknown) =>
+        error instanceof Error ? error : new Error(String(error))
+      )
+    )
+  );
+  const input: PassInput = { repoRoot, context, projects, configs };
+  const environment = semanticEnvironment(projects, configs, context.indexedPaths, externalInputsHash);
+
+  let fallbackReason: string | undefined;
+  let outcome: PassOutcome | undefined;
+  if (options.cache) {
+    const incremental = incrementalSemanticPass(input, options.cache, environment);
+    if ("fallbackReason" in incremental) {
+      fallbackReason = incremental.fallbackReason;
+    } else {
+      outcome = incremental;
+    }
+  }
+  const mode = outcome ? "incremental" : "full";
+  if (outcome && options.verify) {
+    const full = fullSemanticPass(input);
+    if (stableOpsJson(full.entries) !== stableOpsJson(outcome.entries)) {
+      fallbackReason = "incremental semantic results differed from a full pass";
+      const warningPath = projects[0].tsconfigPath ?? projects[0].files[0].path;
+      context.parserErrors.push(semanticWarning(warningPath, context.snapshotId, context.indexedAt, `TypeScript semantic assist: ${fallbackReason}; used the full pass`));
+      return finishSemanticAssist(index, context, full, environment, { mode: "full", analyzedFiles: full.analyzedFiles, reusedFiles: 0, fallbackReason });
+    }
+  }
+  outcome ??= fullSemanticPass(input);
+  return finishSemanticAssist(index, context, outcome, environment, { mode, analyzedFiles: outcome.analyzedFiles, reusedFiles: outcome.reusedFiles, fallbackReason });
+}
+
+function finishSemanticAssist(
+  index: CodexaIndex,
+  context: SemanticContext,
+  outcome: PassOutcome,
+  environment: string,
+  stats: SemanticAssistStats
+): TypeScriptSemanticAssistResult {
+
+  context.parserErrors.push(...outcome.warnings);
+  // Path order, not the compiler's source-file order: results then depend only
+  // on file contents, which is what lets per-file results be cached.
+  applySemanticOps(
+    context,
+    Object.values(outcome.entries)
+      .map((entry) => entry.ops)
+      .sort((a, b) => a.path.localeCompare(b.path))
+  );
+
+  return {
+    index: {
+      ...index,
+      symbols: sortSymbols(dedupeSymbols(context.symbols)),
+      usageSites: sortUsages(dedupeUsages(context.usageSites)),
+      imports: sortImports(dedupeImports(context.imports)),
+      parserErrors: sortParserErrors(dedupeParserErrors(context.parserErrors))
+    },
+    cache: outcome.cacheable ? { version: TS_SEMANTIC_CACHE_VERSION, environment, entries: outcome.entries } : undefined,
+    stats
+  };
+}
+
+function semanticContext(index: CodexaIndex, repoRoot: string): SemanticContext {
   const context: SemanticContext = {
     repoRoot,
     snapshotId: index.snapshot.snapshotId,
@@ -91,242 +199,313 @@ export async function applyTypeScriptSemanticAssist(
   };
   rebuildSymbolMaps(context);
   rebuildSemanticMergeIndexes(context);
-
-  const projects = groupSemanticProjects(index, semanticFiles, options.files);
-  for (const project of projects) {
-    try {
-      const compilerProject = await loadCompilerProject(repoRoot, project, context.snapshotId, context.indexedAt);
-      context.parserErrors.push(...compilerProject.warnings);
-      analyzeCompilerProject(compilerProject, context, new Set(project.files.map((file) => file.path)));
-    } catch (error) {
-      context.parserErrors.push(
-        semanticWarning(
-          project.tsconfigPath ?? project.files[0]?.path ?? "tsconfig.json",
-          context.snapshotId,
-          context.indexedAt,
-          `TypeScript semantic assist skipped: ${error instanceof Error ? error.message : String(error)}`
-        )
-      );
-    }
-  }
-
-  return {
-    ...index,
-    symbols: sortSymbols(dedupeSymbols(context.symbols)),
-    usageSites: sortUsages(dedupeUsages(context.usageSites)),
-    imports: sortImports(dedupeImports(context.imports)),
-    parserErrors: sortParserErrors(dedupeParserErrors(context.parserErrors))
-  };
+  return context;
 }
 
-function groupSemanticProjects(index: CodexaIndex, files: TypeScriptSemanticSourceFile[], allFiles: TypeScriptSemanticSourceFile[]): SemanticProject[] {
-  const tsconfigs = new Set(index.files.filter((file) => path.posix.basename(file.path) === "tsconfig.json").map((file) => file.path));
-  const contextHash = hashText(
-    allFiles
-      .filter((file) => path.posix.basename(file.path) === "tsconfig.json" || path.posix.basename(file.path) === "package.json")
-      .map((file) => `${file.path}:${file.contentHash}`)
-      .sort()
-      .join("\n")
+/** Everything besides file contents that analysis results depend on. */
+function semanticEnvironment(
+  projects: SemanticProject[],
+  configs: (ProjectCompilerConfig | Error)[],
+  indexedPaths: ReadonlySet<string>,
+  externalInputsHash: string
+): string {
+  return hashText(
+    JSON.stringify({
+      compiler: ts.version,
+      // Installed dependencies and over-size files are read but not tracked per file.
+      external: externalInputsHash,
+      projects: projects.map((project, index) => {
+        const config = configs[index];
+        return [project.key, project.contextHash, config instanceof Error ? "error" : config.configHash, project.files.map((file) => file.path)];
+      }),
+      // Module resolution only accepts indexed targets, so the indexed file set matters.
+      indexedPaths: [...indexedPaths].sort()
+    })
   );
-  const groups = new Map<string, SemanticProject>();
-  for (const file of files) {
-    const tsconfigPath = nearestTsconfig(file.path, tsconfigs);
-    const key = tsconfigPath ?? "<implicit>";
-    const existing = groups.get(key) ?? { key, tsconfigPath, contextHash, files: [] };
-    existing.files.push(file);
-    groups.set(key, existing);
-  }
-  return [...groups.values()]
-    .map((project) => ({ ...project, files: project.files.sort((a, b) => a.path.localeCompare(b.path)) }))
-    .sort((a, b) => a.key.localeCompare(b.key));
 }
 
-function nearestTsconfig(filePath: string, tsconfigs: Set<string>): string | undefined {
-  let dir = path.posix.dirname(filePath);
-  while (true) {
-    const candidate = dir === "." ? "tsconfig.json" : `${dir}/tsconfig.json`;
-    if (tsconfigs.has(candidate)) {
-      return candidate;
-    }
-    if (dir === ".") {
-      return undefined;
-    }
-    dir = path.posix.dirname(dir);
-  }
-}
-
-async function loadCompilerProject(
-  repoRoot: string,
-  project: SemanticProject,
-  snapshotId: string,
-  indexedAt: string
-): Promise<CompilerProject> {
-  const config = await compilerOptionsForProject(repoRoot, project, snapshotId, indexedAt);
-  const rootsHash = hashText(project.files.map((file) => `${file.path}:${file.contentHash}`).join("\n"));
-  const cacheKey = `${repoRoot}:${project.key}:${config.configHash}:${project.contextHash}:${rootsHash}`;
-  const cached = compilerProjectCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-
-  const rootNames = project.files.map((file) => file.absolutePath);
-  const program = ts.createProgram({
-    rootNames,
-    options: config.options
-  });
-  const compilerProject = {
-    program,
-    checker: program.getTypeChecker(),
-    warnings: config.warnings
-  };
-  rememberCompilerProject(cacheKey, compilerProject);
-  return compilerProject;
-}
-
-function rememberCompilerProject(cacheKey: string, project: CompilerProject): void {
-  compilerProjectCache.set(cacheKey, project);
-  while (compilerProjectCache.size > MAX_COMPILER_PROJECT_CACHE_ENTRIES) {
-    const oldestKey = compilerProjectCache.keys().next().value;
-    if (!oldestKey) {
-      break;
-    }
-    compilerProjectCache.delete(oldestKey);
-  }
-}
-
-async function compilerOptionsForProject(
-  repoRoot: string,
-  project: SemanticProject,
-  snapshotId: string,
-  indexedAt: string
-): Promise<{ options: ts.CompilerOptions; configHash: string; warnings: ParserErrorFact[] }> {
-  const defaults: ts.CompilerOptions = {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    jsx: ts.JsxEmit.ReactJSX,
-    allowJs: true,
-    checkJs: false,
-    noEmit: true,
-    skipLibCheck: true,
-    esModuleInterop: true,
-    allowSyntheticDefaultImports: true
-  };
+function fullSemanticPass({ repoRoot, context, projects, configs }: PassInput): PassOutcome {
+  const entries: Record<string, TypeScriptSemanticCacheEntry> = {};
   const warnings: ParserErrorFact[] = [];
-  if (!project.tsconfigPath) {
-    return { options: defaults, configHash: "implicit", warnings };
+  let cacheable = true;
+  projects.forEach((project, index) => {
+    try {
+      const compilerProject = loadCompilerProject(repoRoot, project, loadedConfig(configs[index]), project.files);
+      const analyzed = analyzeCompilerProject(compilerProject, context, new Set(project.files.map((file) => file.path)));
+      warnings.push(...compilerProject.warnings);
+      addEntries(entries, analyzed, project.files);
+    } catch (error) {
+      cacheable = false;
+      warnings.push(skippedProjectWarning(project, context, error));
+    }
+  });
+  return { entries, warnings, cacheable, analyzedFiles: Object.keys(entries).length, reusedFiles: 0 };
+}
+
+/**
+ * Reuse cached results for unchanged files. A changed file is reanalyzed;
+ * so is every file that transitively depends on a file whose signature
+ * changed. Reused operations that point into a changed file are relocated by
+ * declaration key. Anything that cannot be decided from imports alone falls
+ * back to a full pass: a change that reaches a global-scope file, a missing
+ * or unhashed entry, or too many invalidated files.
+ */
+function incrementalSemanticPass(input: PassInput, cache: TypeScriptSemanticCache, environment: string): PassOutcome | { fallbackReason: string } {
+  const { repoRoot, context, projects } = input;
+  if (cache.version !== TS_SEMANTIC_CACHE_VERSION || cache.environment !== environment) {
+    return { fallbackReason: "compiler configuration or file set changed" };
+  }
+  if (input.configs.some((config) => config instanceof Error)) {
+    return { fallbackReason: "a project configuration failed to load" };
+  }
+  const configs = input.configs.map(loadedConfig);
+  const files = projects.flatMap((project) => project.files);
+  if (files.some((file) => !cache.entries[file.path] || !file.contentHash)) {
+    return { fallbackReason: "semantic cache is incomplete" };
+  }
+  const isGlobal = (filePath: string) => cache.entries[filePath].global;
+  const changed = new Set(files.filter((file) => cache.entries[file.path].contentHash !== file.contentHash).map((file) => file.path));
+  const warnings = configs.flatMap((config) => config.warnings);
+  if (changed.size === 0) {
+    const entries = Object.fromEntries(files.map((file) => [file.path, cache.entries[file.path]]));
+    return { entries, warnings, cacheable: true, analyzedFiles: 0, reusedFiles: files.length };
   }
 
-  const configPath = path.join(repoRoot, project.tsconfigPath);
-  let configText = "";
   try {
-    configText = await fs.readFile(configPath, "utf8");
-  } catch (error) {
-    warnings.push(semanticWarning(project.tsconfigPath, snapshotId, indexedAt, `Unable to read tsconfig: ${String(error)}`));
-    return { options: defaults, configHash: "missing", warnings };
-  }
+    // Programs over the changed files, plus every global-scope file, give the
+    // changed files' new signatures; the reanalysis program below reuses them.
+    const programs = new Map<string, CompilerProject>();
+    const changedSources = new Map<string, ts.SourceFile>();
+    projects.forEach((project, index) => {
+      if (!project.files.some((file) => changed.has(file.path))) return;
+      const roots = project.files.filter((file) => changed.has(file.path) || isGlobal(file.path));
+      const compilerProject = loadCompilerProject(repoRoot, project, configs[index], roots);
+      programs.set(project.key, compilerProject);
+      for (const file of roots) {
+        const sourceFile = compilerProject.program.getSourceFile(file.absolutePath);
+        if (changed.has(file.path) && sourceFile) changedSources.set(file.path, sourceFile);
+      }
+    });
+    const signatureChanged = new Set<string>();
+    for (const filePath of changed) {
+      const sourceFile = changedSources.get(filePath);
+      if (!sourceFile) return { fallbackReason: `changed file ${filePath} is missing from its program` };
+      const previous = cache.entries[filePath];
+      const global = affectsGlobalScope(sourceFile);
+      const signature = semanticSignature(sourceFile);
+      if (global !== previous.global) return { fallbackReason: `${filePath} changed whether it affects global scope` };
+      if (signature !== previous.signature) signatureChanged.add(filePath);
+    }
+    // Files can observe a global-scope file without importing it, so a
+    // signature change that reaches one cannot be followed through imports.
+    const dependents = dependentFiles(cache.entries, signatureChanged);
+    const reachedGlobal = [...signatureChanged, ...dependents].find(isGlobal);
+    if (reachedGlobal) return { fallbackReason: `global-scope file ${reachedGlobal} is affected by a signature change` };
+    const invalid = new Set([...changed, ...dependents]);
+    if (invalid.size > files.length * MAX_INCREMENTAL_SHARE) {
+      return { fallbackReason: `${invalid.size} of ${files.length} files need reanalysis` };
+    }
 
-  const parsedJson = ts.parseConfigFileTextToJson(configPath, configText);
-  if (parsedJson.error) {
-    warnings.push(semanticWarning(project.tsconfigPath, snapshotId, indexedAt, flattenDiagnostic(parsedJson.error)));
-    return { options: defaults, configHash: hashText(configText), warnings };
+    const locate = changedDeclarationLocator(changedSources);
+    const reused = new Map<string, FileSemanticOps>();
+    for (const file of files) {
+      if (invalid.has(file.path)) continue;
+      const cachedOps = cache.entries[file.path].ops;
+      // Only an indexed target can come from analysis; anything else is reanalyzed.
+      const relocated = cachedOps.symbols.every((op) => op.op !== "symbol" || context.indexedPaths.has(op.path))
+        ? relocateOps(cachedOps, changed, locate)
+        : undefined;
+      if (relocated) reused.set(file.path, relocated);
+      else invalid.add(file.path);
+    }
+
+    const entries: Record<string, TypeScriptSemanticCacheEntry> = {};
+    for (const [filePath, ops] of reused) entries[filePath] = { ...cache.entries[filePath], ops };
+    projects.forEach((project, index) => {
+      const targets = project.files.filter((file) => invalid.has(file.path));
+      if (targets.length === 0) return;
+      const roots = project.files.filter((file) => invalid.has(file.path) || isGlobal(file.path));
+      const compilerProject = loadCompilerProject(repoRoot, project, configs[index], roots, programs.get(project.key)?.program);
+      addEntries(entries, analyzeCompilerProject(compilerProject, context, new Set(targets.map((file) => file.path))), project.files);
+    });
+    const missing = files.find((file) => !entries[file.path]);
+    if (missing) return { fallbackReason: `reanalysis produced no result for ${missing.path}` };
+    return { entries, warnings, cacheable: true, analyzedFiles: invalid.size, reusedFiles: reused.size };
+  } catch (error) {
+    return { fallbackReason: `incremental analysis failed: ${error instanceof Error ? error.message : String(error)}` };
   }
-  const parsed = ts.parseJsonConfigFileContent(parsedJson.config, ts.sys, path.dirname(configPath), defaults, configPath);
-  for (const diagnostic of parsed.errors.slice(0, 5)) {
-    warnings.push(semanticWarning(project.tsconfigPath, snapshotId, indexedAt, flattenDiagnostic(diagnostic)));
+}
+
+function addEntries(entries: Record<string, TypeScriptSemanticCacheEntry>, analyzed: AnalyzedFile[], projectFiles: TypeScriptSemanticSourceFile[]): void {
+  const contentHashes = new Map(projectFiles.map((file) => [file.path, file.contentHash]));
+  for (const file of analyzed) {
+    entries[file.ops.path] = {
+      contentHash: contentHashes.get(file.ops.path) ?? "",
+      signature: file.signature,
+      global: file.global,
+      dependencies: file.dependencies,
+      ops: file.ops
+    };
   }
-  return {
-    options: {
-      ...defaults,
-      ...parsed.options,
-      noEmit: true,
-      allowJs: true,
-      checkJs: false,
-      skipLibCheck: true
-    },
-    configHash: hashText(configText),
-    warnings
+}
+
+function skippedProjectWarning(project: SemanticProject, context: SemanticContext, error: unknown): ParserErrorFact {
+  return semanticWarning(
+    project.tsconfigPath ?? project.files[0]?.path ?? "tsconfig.json",
+    context.snapshotId,
+    context.indexedAt,
+    `TypeScript semantic assist skipped: ${error instanceof Error ? error.message : String(error)}`
+  );
+}
+
+type DeclarationLocate = (op: ResolveSymbolOp) => ResolveSymbolOp | undefined;
+
+function changedDeclarationLocator(changedSources: ReadonlyMap<string, ts.SourceFile>): DeclarationLocate {
+  const tables = new Map<string, DeclarationLocators>();
+  return (op) => {
+    const sourceFile = changedSources.get(op.path);
+    if (!sourceFile || op.locator === undefined) return undefined;
+    let table = tables.get(op.path);
+    if (!table) {
+      table = locatorsFor(sourceFile);
+      tables.set(op.path, table);
+    }
+    const declaration = table.byLocator.get(op.locator);
+    const info = declaration ? symbolInfoForDeclaration(declaration as ts.Declaration, sourceFile, op.info.name) : undefined;
+    return declaration && info ? { ...op, info, range: rangeFromNode(sourceFile, declaration) } : undefined;
   };
 }
 
-function analyzeCompilerProject(project: CompilerProject, context: SemanticContext, projectPaths: Set<string>): void {
+/** Cached operations with targets in changed files moved to their new location, or undefined. */
+function relocateOps(ops: FileSemanticOps, changed: ReadonlySet<string>, locate: DeclarationLocate): FileSemanticOps | undefined {
+  if (!ops.symbols.some((op) => op.op === "symbol" && changed.has(op.path))) {
+    return ops;
+  }
+  const symbols: SymbolPhaseOp[] = [];
+  for (const op of ops.symbols) {
+    if (op.op !== "symbol" || !changed.has(op.path)) {
+      symbols.push(op);
+      continue;
+    }
+    const relocated = locate(op);
+    if (!relocated) return undefined;
+    symbols.push(relocated);
+  }
+  return { ...ops, symbols };
+}
+
+const locatorTables = new WeakMap<ts.SourceFile, DeclarationLocators>();
+
+function locatorsFor(sourceFile: ts.SourceFile): DeclarationLocators {
+  let table = locatorTables.get(sourceFile);
+  if (!table) {
+    table = declarationLocators(sourceFile, (node) => {
+      const info = symbolInfoForDeclaration(node as ts.Declaration, sourceFile, "");
+      return info ? `${info.qualifiedName}\0${info.kind}` : undefined;
+    });
+    locatorTables.set(sourceFile, table);
+  }
+  return table;
+}
+
+function stableOpsJson(entries: Record<string, TypeScriptSemanticCacheEntry>): string {
+  return JSON.stringify(Object.keys(entries).sort().map((filePath) => entries[filePath].ops));
+}
+
+function analyzeCompilerProject(project: CompilerProject, context: SemanticContext, projectPaths: Set<string>): AnalyzedFile[] {
   // Programs are cached by content, so the derived name set is cached with them.
   project.propertyAccessNames ??= resolvablePropertyAccessNames(
     project.program.getSourceFiles(),
     (sourceFile) => repoRelativePath(context.repoRoot, sourceFile.fileName) !== undefined
   );
+  const options = project.program.getCompilerOptions();
+  // Resolution depends only on the specifier and the containing directory.
+  const resolutions = new Map<string, string | undefined>();
+  const resolveModule = (specifier: string, containingFile: string): string | undefined => {
+    const key = `${path.dirname(containingFile)}\0${specifier}`;
+    if (!resolutions.has(key)) {
+      resolutions.set(key, resolveModulePath(specifier, containingFile, options, context));
+    }
+    return resolutions.get(key);
+  };
+  const indexedRepoPath = (absolutePath: string): string | undefined => {
+    const relativePath = repoRelativePath(context.repoRoot, absolutePath);
+    return relativePath && context.indexedPaths.has(relativePath) ? relativePath : undefined;
+  };
+  const analyzed: AnalyzedFile[] = [];
   for (const sourceFile of project.program.getSourceFiles()) {
     const relativePath = repoRelativePath(context.repoRoot, sourceFile.fileName);
     if (!relativePath || !projectPaths.has(relativePath)) {
       continue;
     }
-    analyzeImports(sourceFile, project, context, relativePath);
-    analyzeExports(sourceFile, project, context, relativePath);
-    analyzeReferences(sourceFile, project, context, relativePath, project.propertyAccessNames);
+    const analysis: FileAnalysis = { sourceFile, relativePath, project, context, recorder: new SemanticOpRecorder(relativePath), resolveModule };
+    analyzeImports(analysis);
+    analyzeExports(analysis);
+    analyzeReferences(analysis, project.propertyAccessNames);
+    const ops = analysis.recorder.ops;
+    const dependencies = new Set(directDependencies(sourceFile, resolveModule, indexedRepoPath));
+    for (const op of ops.symbols) {
+      if (op.op === "symbol") dependencies.add(op.path);
+    }
+    for (const op of ops.edges) {
+      if (op.op === "import" && op.resolvedPath) dependencies.add(op.resolvedPath);
+    }
+    dependencies.delete(relativePath);
+    analyzed.push({
+      ops,
+      signature: semanticSignature(sourceFile),
+      global: affectsGlobalScope(sourceFile),
+      dependencies: [...dependencies].sort()
+    });
   }
+  return analyzed;
 }
 
-function analyzeImports(sourceFile: ts.SourceFile, project: CompilerProject, context: SemanticContext, relativePath: string): void {
+interface FileAnalysis {
+  sourceFile: ts.SourceFile;
+  relativePath: string;
+  project: CompilerProject;
+  context: SemanticContext;
+  recorder: SemanticOpRecorder;
+  resolveModule: (specifier: string, containingFile: string) => string | undefined;
+}
+
+function analyzeImports({ sourceFile, recorder, resolveModule }: FileAnalysis): void {
+  const record = (node: ts.Node, specifier: string, importedName: string | undefined, localName: string | undefined, reExport: boolean, typeOnly: boolean, resolvedPath: string | undefined) => {
+    recorder.importEdge({ range: rangeFromNode(sourceFile, node), specifier, importedName, localName, reExport, typeOnly, resolvedPath });
+  };
   const visit = (node: ts.Node) => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
-      const resolvedPath = resolveModulePath(specifier, sourceFile.fileName, project.program.getCompilerOptions(), context);
+      const resolvedPath = resolveModule(specifier, sourceFile.fileName);
       const clause = node.importClause;
       if (!clause) {
-        mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, undefined, undefined, false, false, resolvedPath));
+        record(node, specifier, undefined, undefined, false, false, resolvedPath);
       } else {
         if (clause.name) {
-          mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "default", clause.name.text, false, Boolean(clause.isTypeOnly), resolvedPath));
+          record(node, specifier, "default", clause.name.text, false, Boolean(clause.isTypeOnly), resolvedPath);
         }
         if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-          mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "*", clause.namedBindings.name.text, false, Boolean(clause.isTypeOnly), resolvedPath));
+          record(node, specifier, "*", clause.namedBindings.name.text, false, Boolean(clause.isTypeOnly), resolvedPath);
         }
         if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
           for (const spec of clause.namedBindings.elements) {
-            mergeImport(
-              context,
-              importFact(
-                context,
-                sourceFile,
-                spec,
-                relativePath,
-                specifier,
-                (spec.propertyName ?? spec.name).text,
-                spec.name.text,
-                false,
-                Boolean(clause.isTypeOnly || spec.isTypeOnly),
-                resolvedPath
-              )
-            );
+            record(spec, specifier, (spec.propertyName ?? spec.name).text, spec.name.text, false, Boolean(clause.isTypeOnly || spec.isTypeOnly), resolvedPath);
           }
         }
       }
     }
     if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
-      const resolvedPath = resolveModulePath(specifier, sourceFile.fileName, project.program.getCompilerOptions(), context);
+      const resolvedPath = resolveModule(specifier, sourceFile.fileName);
       const typeOnly = Boolean(node.isTypeOnly);
       if (!node.exportClause) {
-        mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "*", "*", true, typeOnly, resolvedPath));
+        record(node, specifier, "*", "*", true, typeOnly, resolvedPath);
       } else if (ts.isNamespaceExport(node.exportClause)) {
-        mergeImport(context, importFact(context, sourceFile, node, relativePath, specifier, "*", node.exportClause.name.text, true, typeOnly, resolvedPath));
+        record(node, specifier, "*", node.exportClause.name.text, true, typeOnly, resolvedPath);
       } else if (ts.isNamedExports(node.exportClause)) {
         for (const spec of node.exportClause.elements) {
-          mergeImport(
-            context,
-            importFact(
-              context,
-              sourceFile,
-              spec,
-              relativePath,
-              specifier,
-              (spec.propertyName ?? spec.name).text,
-              spec.name.text,
-              true,
-              Boolean(typeOnly || spec.isTypeOnly),
-              resolvedPath
-            )
-          );
+          record(spec, specifier, (spec.propertyName ?? spec.name).text, spec.name.text, true, Boolean(typeOnly || spec.isTypeOnly), resolvedPath);
         }
       }
     }
@@ -335,21 +514,19 @@ function analyzeImports(sourceFile: ts.SourceFile, project: CompilerProject, con
   visit(sourceFile);
 }
 
-function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, context: SemanticContext, relativePath: string): void {
+function analyzeExports(analysis: FileAnalysis): void {
+  const { sourceFile, project, context, relativePath, recorder } = analysis;
   const moduleSymbol = project.checker.getSymbolAtLocation(sourceFile);
   if (moduleSymbol) {
     for (const exportSymbol of project.checker.getExportsOfModule(moduleSymbol)) {
-      const targetSymbol = symbolFromTsSymbol(exportSymbol, project, context);
+      const targetSymbol = symbolFromTsSymbol(exportSymbol, analysis);
       if (targetSymbol) {
         if (targetSymbol.path === relativePath) {
-          targetSymbol.exported = true;
+          recorder.markExported(targetSymbol);
         }
         const exportDeclaration = exportSymbol.declarations?.find((declaration) => repoRelativePath(context.repoRoot, declaration.getSourceFile().fileName) === relativePath);
         if (exportDeclaration && targetSymbol.path !== relativePath) {
-          mergeUsage(
-            context,
-            usageFact(context, sourceFile, exportDeclaration, relativePath, exportSymbol.name, typeUsageKind(targetSymbol), `re-export ${exportSymbol.name}`, targetSymbol.id, "authoritative")
-          );
+          recordUsage(analysis, exportDeclaration, exportSymbol.name, typeUsageKind(targetSymbol), `re-export ${exportSymbol.name}`, targetSymbol);
         }
       }
     }
@@ -361,13 +538,11 @@ function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, con
         if (spec.name.text !== "default") {
           continue;
         }
-        const target = symbolFromNode(spec.propertyName ?? spec.name, project, context);
-        const targetKind = target?.kind ?? "unknown";
-        const defaultSymbol = ensureSyntheticDefaultExport(context, sourceFile, spec.name, relativePath, targetKind);
+        const target = symbolFromNode(spec.propertyName ?? spec.name, analysis);
+        recorder.defaultExport(rangeFromNode(sourceFile, spec.name), target?.kind ?? "unknown");
         if (target) {
-          mergeUsage(context, usageFact(context, sourceFile, spec, relativePath, (spec.propertyName ?? spec.name).text, typeUsageKind(target), "local default export alias", target.id, "authoritative"));
+          recordUsage(analysis, spec, (spec.propertyName ?? spec.name).text, typeUsageKind(target), "local default export alias", target);
         }
-        defaultSymbol.exported = true;
       }
     }
     ts.forEachChild(node, visit);
@@ -375,38 +550,33 @@ function analyzeExports(sourceFile: ts.SourceFile, project: CompilerProject, con
   visit(sourceFile);
 }
 
-function analyzeReferences(
-  sourceFile: ts.SourceFile,
-  project: CompilerProject,
-  context: SemanticContext,
-  relativePath: string,
-  propertyAccessNames: ReadonlySet<string>
-): void {
+function analyzeReferences(analysis: FileAnalysis, propertyAccessNames: ReadonlySet<string>): void {
+  const { sourceFile } = analysis;
   const visit = (node: ts.Node) => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      const target = symbolFromNode(node.tagName, project, context);
+      const target = symbolFromNode(node.tagName, analysis);
       const name = node.tagName.getText(sourceFile);
       if (target && /^[A-Z]/.test(name)) {
-        mergeUsage(context, usageFact(context, sourceFile, node.tagName, relativePath, name, "reference", `jsx component ${name}`, target.id, "authoritative"));
+        recordUsage(analysis, node.tagName, name, "reference", `jsx component ${name}`, target);
       }
     }
 
     // Resolving a member forces the checker to type its receiver; skip names
     // that cannot resolve to a recorded declaration (see typescript-member-names).
     if (ts.isPropertyAccessExpression(node) && propertyAccessNames.has(node.name.text)) {
-      const target = symbolFromNode(node.name, project, context);
+      const target = symbolFromNode(node.name, analysis);
       if (target) {
         const name = compactTsName(node.getText(sourceFile));
         const isCall = ts.isCallExpression(node.parent) && node.parent.expression === node;
-        mergeUsage(context, usageFact(context, sourceFile, node, relativePath, name, isCall ? "call" : "reference", isCall ? `method call ${name}` : `property reference ${name}`, target.id, "authoritative"));
+        recordUsage(analysis, node, name, isCall ? "call" : "reference", isCall ? `method call ${name}` : `property reference ${name}`, target);
       }
     }
 
     if (ts.isTypeReferenceNode(node)) {
-      const target = symbolFromNode(node.typeName, project, context);
+      const target = symbolFromNode(node.typeName, analysis);
       if (target) {
         const name = compactTsName(node.typeName.getText(sourceFile));
-        mergeUsage(context, usageFact(context, sourceFile, node.typeName, relativePath, name, "type_reference", `type reference ${name}`, target.id, "authoritative"));
+        recordUsage(analysis, node.typeName, name, "type_reference", `type reference ${name}`, target);
       }
     }
 
@@ -415,27 +585,67 @@ function analyzeReferences(
   visit(sourceFile);
 }
 
-function symbolFromNode(node: ts.Node, project: CompilerProject, context: SemanticContext): SymbolFact | undefined {
-  const symbol = project.checker.getSymbolAtLocation(node);
-  return symbol ? symbolFromTsSymbol(symbol, project, context) : undefined;
+function recordUsage(
+  { sourceFile, recorder }: FileAnalysis,
+  node: ts.Node,
+  name: string,
+  kind: UsageSiteFact["kind"],
+  text: string,
+  target: SymbolHandle
+): void {
+  recorder.usage({
+    range: rangeFromNode(sourceFile, node),
+    name,
+    kind,
+    text: text.replace(/\s+/g, " ").slice(0, 240),
+    target: target.ref,
+    confidence: "authoritative",
+    enclosing: enclosingDeclaration(sourceFile, node)
+  });
 }
 
-function symbolFromTsSymbol(symbol: ts.Symbol, project: CompilerProject, context: SemanticContext): SymbolFact | undefined {
+function symbolFromNode(node: ts.Node, analysis: FileAnalysis): SymbolHandle | undefined {
+  const symbol = analysis.project.checker.getSymbolAtLocation(node);
+  return symbol ? symbolFromTsSymbol(symbol, analysis) : undefined;
+}
+
+function symbolFromTsSymbol(symbol: ts.Symbol, { project, context, recorder }: FileAnalysis): SymbolHandle | undefined {
   const target = safeAliasedSymbol(project.checker, symbol);
   const declarations = target.declarations ?? symbol.declarations ?? [];
+  let chosen: { relativePath: string; augmentation: boolean; sourceFile: ts.SourceFile; declaration: ts.Declaration; info: SymbolInfo } | undefined;
   for (const declaration of declarations) {
     const sourceFile = declaration.getSourceFile();
     const relativePath = repoRelativePath(context.repoRoot, sourceFile.fileName);
     if (!relativePath || !context.indexedPaths.has(relativePath)) {
       continue;
     }
-    const symbolInfo = symbolInfoForDeclaration(declaration, sourceFile, target.name);
-    if (!symbolInfo) {
+    // A symbol merged across files lists its declarations in program file
+    // order, which differs between full and partial programs. Prefer the
+    // primary declaration over module and global augmentations, then path
+    // order, so the choice does not depend on that order.
+    const augmentation = isInsideAugmentation(declaration);
+    if (chosen && (Number(chosen.augmentation) - Number(augmentation) || chosen.relativePath.localeCompare(relativePath)) <= 0) {
       continue;
     }
-    return ensureSymbol(context, sourceFile, declaration, relativePath, symbolInfo);
+    const info = symbolInfoForDeclaration(declaration, sourceFile, target.name);
+    if (info) {
+      chosen = { relativePath, augmentation, sourceFile, declaration, info };
+    }
   }
-  return undefined;
+  if (!chosen) {
+    return undefined;
+  }
+  const { relativePath, sourceFile, declaration, info } = chosen;
+  return recorder.resolveSymbol(relativePath, info, rangeFromNode(sourceFile, declaration), locatorsFor(sourceFile).byNode.get(declaration));
+}
+
+function isInsideAugmentation(declaration: ts.Node): boolean {
+  for (let node = declaration.parent; node; node = node.parent) {
+    if (ts.isModuleDeclaration(node) && (ts.isStringLiteral(node.name) || (node.flags & ts.NodeFlags.GlobalAugmentation) !== 0)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function safeAliasedSymbol(checker: ts.TypeChecker, symbol: ts.Symbol): ts.Symbol {
@@ -453,7 +663,7 @@ function symbolInfoForDeclaration(
   declaration: ts.Declaration,
   sourceFile: ts.SourceFile,
   fallbackName: string
-): { name: string; qualifiedName: string; kind: SymbolFact["kind"]; exported: boolean } | undefined {
+): SymbolInfo | undefined {
   if (ts.isFunctionDeclaration(declaration)) {
     const name = declaration.name?.text ?? (hasDefaultExport(declaration) ? "default" : fallbackName);
     return { name, qualifiedName: name === "default" ? "default export" : name, kind: "function", exported: isExportedDeclaration(declaration) };
@@ -508,224 +718,6 @@ function symbolInfoForDeclaration(
   return undefined;
 }
 
-function ensureSymbol(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  declaration: ts.Declaration,
-  relativePath: string,
-  symbolInfo: { name: string; qualifiedName: string; kind: SymbolFact["kind"]; exported: boolean }
-): SymbolFact {
-  const range = rangeFromNode(sourceFile, declaration);
-  const existing = findExistingSymbol(context, relativePath, symbolInfo, range);
-  if (existing) {
-    if (symbolInfo.exported && !existing.exported) {
-      existing.exported = true;
-    }
-    return existing;
-  }
-  const symbol: SymbolFact = {
-    ...baseFact("Symbol", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", "authoritative", range),
-    id: stableId("ts-semantic-symbol", relativePath, symbolInfo.qualifiedName, symbolInfo.kind, range.startByte),
-    type: "Symbol",
-    path: relativePath,
-    name: symbolInfo.name,
-    qualifiedName: symbolInfo.qualifiedName,
-    kind: symbolInfo.kind,
-    language: relativePath.endsWith(".js") || relativePath.endsWith(".jsx") ? "javascript" : "typescript",
-    exported: symbolInfo.exported,
-    decorators: []
-  };
-  context.symbols.push(symbol);
-  addSymbolToMaps(context, symbol);
-  return symbol;
-}
-
-function ensureSyntheticDefaultExport(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  node: ts.Node,
-  relativePath: string,
-  kind: SymbolFact["kind"]
-): SymbolFact {
-  const range = rangeFromNode(sourceFile, node);
-  const existing = findExistingSymbol(context, relativePath, { name: "default", qualifiedName: "default export", kind }, range);
-  if (existing) {
-    existing.exported = true;
-    return existing;
-  }
-  const symbol: SymbolFact = {
-    ...baseFact("Symbol", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", "authoritative", range),
-    id: stableId("ts-semantic-default", relativePath, range.startByte),
-    type: "Symbol",
-    path: relativePath,
-    name: "default",
-    qualifiedName: "default export",
-    kind,
-    language: relativePath.endsWith(".js") || relativePath.endsWith(".jsx") ? "javascript" : "typescript",
-    exported: true,
-    decorators: []
-  };
-  context.symbols.push(symbol);
-  addSymbolToMaps(context, symbol);
-  return symbol;
-}
-
-function findExistingSymbol(
-  context: SemanticContext,
-  relativePath: string,
-  symbolInfo: { name: string; qualifiedName: string; kind: SymbolFact["kind"] },
-  range: Range
-): SymbolFact | undefined {
-  const candidates = context.symbolsByPath.get(relativePath) ?? [];
-  const requiresQualifiedMatch = symbolInfo.qualifiedName.includes(".");
-  return (
-    candidates.find(
-      (symbol) =>
-        symbol.kind === symbolInfo.kind &&
-        (requiresQualifiedMatch ? symbol.qualifiedName === symbolInfo.qualifiedName : symbol.name === symbolInfo.name || symbol.qualifiedName === symbolInfo.qualifiedName) &&
-        Math.abs((symbol.range?.startByte ?? -1) - range.startByte) <= 4
-    ) ??
-    candidates.find(
-      (symbol) =>
-        symbol.kind === symbolInfo.kind &&
-        (requiresQualifiedMatch ? symbol.qualifiedName === symbolInfo.qualifiedName : symbol.name === symbolInfo.name || symbol.qualifiedName === symbolInfo.qualifiedName) &&
-        !symbol.parentSymbolId
-    )
-  );
-}
-
-function mergeUsage(context: SemanticContext, usage: UsageSiteFact): void {
-  const key = usageMergeKey(usage);
-  const bucket = context.usageSitesByMergeKey.get(key) ?? [];
-  const existing = bucket.find(
-    (candidate) =>
-      Math.abs((candidate.range?.startByte ?? -1) - (usage.range?.startByte ?? -2)) <= 4
-  );
-  if (existing) {
-    if (!existing.targetSymbolId && usage.targetSymbolId) {
-      existing.targetSymbolId = usage.targetSymbolId;
-      existing.source = usage.source;
-      existing.confidence = usage.confidence;
-      existing.text = usage.text;
-    }
-    return;
-  }
-  context.usageSites.push(usage);
-  bucket.push(usage);
-  context.usageSitesByMergeKey.set(key, bucket);
-}
-
-function mergeImport(context: SemanticContext, imp: ImportEdgeFact): void {
-  const key = importMergeKey(imp);
-  const existing = context.importsByMergeKey.get(key);
-  if (existing) {
-    if (!existing.resolvedPath && imp.resolvedPath) {
-      existing.resolvedPath = imp.resolvedPath;
-    }
-    return;
-  }
-  context.imports.push(imp);
-  context.importsByMergeKey.set(key, imp);
-}
-
-function rebuildSemanticMergeIndexes(context: SemanticContext): void {
-  for (const usage of context.usageSites) {
-    const key = usageMergeKey(usage);
-    const bucket = context.usageSitesByMergeKey.get(key) ?? [];
-    bucket.push(usage);
-    context.usageSitesByMergeKey.set(key, bucket);
-  }
-  for (const imp of context.imports) {
-    const key = importMergeKey(imp);
-    if (!context.importsByMergeKey.has(key)) {
-      context.importsByMergeKey.set(key, imp);
-    }
-  }
-}
-
-function usageMergeKey(usage: UsageSiteFact): string {
-  return JSON.stringify([usage.path, usage.name, usage.kind]);
-}
-
-function importMergeKey(imp: ImportEdgeFact): string {
-  return JSON.stringify([
-    imp.path,
-    imp.specifier,
-    optionalImportFieldKey(imp.importedName),
-    optionalImportFieldKey(imp.localName),
-    Boolean(imp.reExport),
-    Boolean(imp.typeOnly)
-  ]);
-}
-
-function optionalImportFieldKey(value: unknown): [present: boolean, value: unknown] {
-  return [value !== undefined, value ?? null];
-}
-
-function importFact(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  node: ts.Node,
-  relativePath: string,
-  specifier: string,
-  importedName?: string,
-  localName?: string,
-  reExport = false,
-  typeOnly = false,
-  resolvedPath?: string
-): ImportEdgeFact {
-  const range = rangeFromNode(sourceFile, node);
-  return {
-    ...baseFact("ImportEdge", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", "authoritative", range),
-    id: stableId("ts-semantic-import", relativePath, specifier, importedName, localName, reExport ? "re-export" : "import", typeOnly ? "type" : "value", range.startByte),
-    type: "ImportEdge",
-    path: relativePath,
-    specifier,
-    importedName,
-    localName,
-    reExport,
-    typeOnly,
-    resolvedPath
-  };
-}
-
-function usageFact(
-  context: SemanticContext,
-  sourceFile: ts.SourceFile,
-  node: ts.Node,
-  relativePath: string,
-  name: string,
-  kind: UsageSiteFact["kind"],
-  text: string,
-  targetSymbolId?: string,
-  confidence: Confidence = "derived"
-): UsageSiteFact {
-  const range = rangeFromNode(sourceFile, node);
-  return {
-    ...baseFact("UsageSite", relativePath, context.snapshotId, context.indexedAt, "typescript-compiler", confidence, range),
-    id: stableId("ts-semantic-usage", relativePath, name, kind, range.startByte, targetSymbolId),
-    type: "UsageSite",
-    path: relativePath,
-    name,
-    kind,
-    targetSymbolId,
-    usedBySymbolId: enclosingSymbolId(context, sourceFile, node, relativePath),
-    text: text.replace(/\s+/g, " ").slice(0, 240)
-  };
-}
-
-function enclosingSymbolId(context: SemanticContext, sourceFile: ts.SourceFile, node: ts.Node, relativePath: string): string | undefined {
-  let current = node.parent;
-  while (current) {
-    const info = symbolInfoForDeclaration(current as ts.Declaration, sourceFile, "");
-    if (info) {
-      return findExistingSymbol(context, relativePath, info, rangeFromNode(sourceFile, current))?.id;
-    }
-    current = current.parent;
-  }
-  return undefined;
-}
-
 function resolveModulePath(specifier: string, containingFile: string, options: ts.CompilerOptions, context: SemanticContext): string | undefined {
   const resolved = ts.resolveModuleName(specifier, containingFile, options, ts.sys).resolvedModule?.resolvedFileName;
   if (!resolved) {
@@ -751,34 +743,17 @@ function repoRelativePath(repoRoot: string, fileName: string): string | undefine
   return relative;
 }
 
-function baseFact(
-  type: "Symbol" | "UsageSite" | "ImportEdge" | "ParserError",
-  filePath: string,
-  snapshotId: string,
-  indexedAt: string,
-  source: FactSource,
-  confidence: Confidence,
-  range?: Range
-) {
-  return {
-    type,
-    path: filePath,
-    source,
-    confidence,
-    snapshotId,
-    indexedAt,
-    range
-  };
-}
-
-function semanticWarning(pathValue: string, snapshotId: string, indexedAt: string, message: string): ParserErrorFact {
-  return {
-    ...baseFact("ParserError", pathValue, snapshotId, indexedAt, "typescript-compiler", "heuristic"),
-    id: stableId("ts-semantic-warning", pathValue, message),
-    type: "ParserError",
-    path: pathValue,
-    message
-  };
+/** The nearest ancestor declaration; usages resolve it to a symbol when applied. */
+function enclosingDeclaration(sourceFile: ts.SourceFile, node: ts.Node): { info: SymbolInfo; range: Range } | undefined {
+  let current = node.parent;
+  while (current) {
+    const info = symbolInfoForDeclaration(current as ts.Declaration, sourceFile, "");
+    if (info) {
+      return { info, range: rangeFromNode(sourceFile, current) };
+    }
+    current = current.parent;
+  }
+  return undefined;
 }
 
 function rangeFromNode(sourceFile: ts.SourceFile, node: ts.Node): Range {
@@ -807,21 +782,6 @@ function rangeFromOffsets(sourceText: string, start: number, end: number): Range
     startByte: start,
     endByte: end
   };
-}
-
-function rebuildSymbolMaps(context: SemanticContext): void {
-  context.symbolById = new Map();
-  context.symbolsByPath = new Map();
-  for (const symbol of context.symbols) {
-    addSymbolToMaps(context, symbol);
-  }
-}
-
-function addSymbolToMaps(context: SemanticContext, symbol: SymbolFact): void {
-  context.symbolById.set(symbol.id, symbol);
-  const inPath = context.symbolsByPath.get(symbol.path) ?? [];
-  inPath.push(symbol);
-  context.symbolsByPath.set(symbol.path, inPath);
 }
 
 function variableSymbolKind(declaration: ts.VariableDeclaration): SymbolFact["kind"] {
@@ -874,21 +834,13 @@ function propertyNameText(name: ts.PropertyName | undefined, sourceFile: ts.Sour
   return /^[A-Za-z_$][\w$]*$/u.test(text) ? text : undefined;
 }
 
-function typeUsageKind(symbol: SymbolFact): UsageSiteFact["kind"] {
+function typeUsageKind(symbol: Pick<SymbolFact, "kind">): UsageSiteFact["kind"] {
   return symbol.kind === "interface" || symbol.kind === "type" || symbol.kind === "enum" ? "type_reference" : "reference";
 }
 
 function compactTsName(value: string): string {
   const compact = value.replace(/\s+/gu, " ").trim();
   return compact.length <= 120 ? compact : `${compact.slice(0, 117)}...`;
-}
-
-function flattenDiagnostic(diagnostic: ts.Diagnostic): string {
-  return ts.flattenDiagnosticMessageText(diagnostic.messageText, " ").slice(0, 500);
-}
-
-function hashText(value: string): string {
-  return createHash("sha1").update(value).digest("hex");
 }
 
 function dedupeSymbols(symbols: SymbolFact[]): SymbolFact[] {
