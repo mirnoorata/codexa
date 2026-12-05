@@ -74,22 +74,25 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@typesafe-ai/sdk": "0.6.0",
-    "commander": "15.0.0",
+    "@typesafe-ai/sdk": "0.7.0",
+    "commander": "15.1.0",
     "smol-toml": "1.9.1",
-    "tree-sitter": "0.21.1",
-    "tree-sitter-python": "0.21.0",
+    "tree-sitter": "0.25.1",
+    "tree-sitter-python": "0.25.0",
     "tree-sitter-typescript": "0.23.2",
     "typescript": "6.0.3",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "22.20.0",
-    "tsx": "4.23.0",
-    "vitest": "4.1.12"
+    "@types/node": "22.20.7",
+    "tsx": "4.23.15",
+    "vitest": "5.1.2"
   },
   "overrides": {
-    "@hono/node-server": "2.1.11"
+    "@hono/node-server": "2.1.11",
+    "tree-sitter-typescript": {
+      "tree-sitter": "$tree-sitter"
+    }
   },
   "engines": {
     "node": ">=22"
