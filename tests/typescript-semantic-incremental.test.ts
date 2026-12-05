@@ -257,6 +257,34 @@ describe("incremental analysis with a module augmentation", () => {
   });
 });
 
+describe("an edit that only moves a line break", () => {
+  it("reanalyzes dependents when the line break changes the parse", async () => {
+    const repo = await createRepo({
+      ...baseFiles,
+      "src/factory.ts": [
+        "export class Widget {",
+        "  run(): string {",
+        '    return "run";',
+        "  }",
+        "}",
+        "export function make() {",
+        "  return new Widget();",
+        "}",
+        ""
+      ].join("\n"),
+      "src/use.ts": 'import { make } from "./factory.js";\n\nexport const result = make().run();\n'
+    });
+    await buildIndex({ repoRoot: repo });
+    const warmCache = await readFile(path.join(repo, CACHE), "utf8");
+    await replay(repo, warmCache, {
+      name: "a return split from its value",
+      touched: ["src/factory.ts"],
+      apply: (repo) => edit(repo, "src/factory.ts", (text) => text.replace("  return new Widget();", "  return\n    new Widget();")),
+      analyzed: ["src/factory.ts", "src/use.ts"]
+    });
+  });
+});
+
 describe("inputs outside the analyzed files", () => {
   async function warmRepo(files: Record<string, string>): Promise<{ repo: string; warmCache: string }> {
     const repo = await createRepo(files);
