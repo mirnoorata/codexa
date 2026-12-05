@@ -43,12 +43,21 @@ describe("resolvablePropertyAccessNames", () => {
         "for (const loopValue of []) {}",
         "function scoped() { const nested = 5 }"
       ].join("\n"),
-      "src/script.js": ["var scriptGlobal = 1", "let scriptLet = 2", "for (var loopGlobal in {}) {}", "function f() { var notGlobal = 3 }"].join("\n")
+      "src/script.js": [
+        "var scriptGlobal = 1",
+        "let scriptLet = 2",
+        "for (var loopGlobal in {}) {}",
+        "function f() { var notGlobal = 3 }",
+        "if (typeof window !== 'undefined') { var blockGlobal = {}; let blockLet = 4 }",
+        "try { var tryGlobal = 5 } catch {}",
+        "const g = () => { { var arrowLocal = 6 } }",
+        "class Holder { static { var staticLocal = 7 } }"
+      ].join("\n")
     });
-    for (const name of ["exportedValue", "ambientValue", "member", "inner", "scriptGlobal", "scriptLet", "loopGlobal"]) {
+    for (const name of ["exportedValue", "ambientValue", "member", "inner", "scriptGlobal", "scriptLet", "loopGlobal", "blockGlobal", "tryGlobal"]) {
       expect(names.has(name), name).toBe(true);
     }
-    for (const name of ["moduleLocal", "loopValue", "nested", "notGlobal"]) {
+    for (const name of ["moduleLocal", "loopValue", "nested", "notGlobal", "blockLet", "arrowLocal", "staticLocal"]) {
       expect(names.has(name), name).toBe(false);
     }
   });
