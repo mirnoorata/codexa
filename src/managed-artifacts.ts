@@ -55,6 +55,26 @@ export async function writeManagedArtifactPieces(
   });
 }
 
+/**
+ * Removes a file or symbolic link inside a managed directory. A link is
+ * removed itself, never its target, and a directory is refused.
+ */
+export async function removeManagedArtifactFile(boundary: ManagedArtifactDirectory, name: string): Promise<boolean> {
+  requireArtifactSegment(name);
+  await validateManagedArtifactDirectory(boundary);
+  const targetPath = path.join(boundary.directory, name);
+  const entry = await fs.lstat(targetPath).catch((error: unknown) => {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!entry) return false;
+  if (entry.isDirectory()) {
+    throw new Error(`Codexa refuses to remove non-file managed artifact entry: ${targetPath}`);
+  }
+  await fs.unlink(targetPath);
+  return true;
+}
+
 async function writeAllText(handle: FileHandle, contents: string): Promise<void> {
   const bytes = Buffer.from(contents, "utf8");
   let offset = 0;

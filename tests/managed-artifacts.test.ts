@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildIndex } from "../src/indexer.js";
 import { readManagedArtifactText } from "../src/managed-artifacts.js";
+import { formatParseCacheFile, PARSE_CACHE_RELATIVE_PATH, readParseCacheFile } from "./helpers/parse-cache-file.js";
 
 const temporaryRoots: string[] = [];
 const itPosix = process.platform === "win32" ? it.skip : it;
@@ -87,7 +88,7 @@ describe("managed index artifact boundaries", () => {
     const repo = await createRepo("codexa-index-boundary-cache-leaf-");
     const outside = await temporaryRoot("codexa-index-boundary-cache-leaf-target-");
     await buildIndex({ repoRoot: repo });
-    const cachePath = path.join(repo, ".codex", "cache", "codexa-parse-cache.json");
+    const cachePath = path.join(repo, PARSE_CACHE_RELATIVE_PATH);
     const sentinel = path.join(outside, "sentinel.json");
     await writeFile(sentinel, "external sentinel\n", "utf8");
     await rm(cachePath);
@@ -97,7 +98,7 @@ describe("managed index artifact boundaries", () => {
 
     expect(await readFile(sentinel, "utf8")).toBe("external sentinel\n");
     expect((await lstat(cachePath)).isSymbolicLink()).toBe(false);
-    expect(JSON.parse(await readFile(cachePath, "utf8"))).toMatchObject({ version: expect.any(String) });
+    expect(JSON.parse((await readParseCacheFile(cachePath)).header)).toMatchObject({ version: expect.any(String) });
   });
 
   itPosix("does not import parse facts through a symlinked cache during read-only indexing", async () => {
@@ -105,14 +106,12 @@ describe("managed index artifact boundaries", () => {
     const outside = await temporaryRoot("codexa-index-boundary-cache-poison-target-");
     await buildIndex({ repoRoot: repo });
     const cacheDir = path.join(repo, ".codex", "cache");
-    const cache = JSON.parse(await readFile(path.join(cacheDir, "codexa-parse-cache.json"), "utf8")) as {
-      entries: Record<string, { result: { symbols: Array<{ name: string; qualifiedName: string }> } }>;
-    };
+    const cache = await readParseCacheFile(path.join(repo, PARSE_CACHE_RELATIVE_PATH));
     const cachedSymbol = cache.entries["src/index.ts"]?.result.symbols[0];
     expect(cachedSymbol).toBeDefined();
     cachedSymbol!.name = "EXTERNAL_POISON";
     cachedSymbol!.qualifiedName = "EXTERNAL_POISON";
-    await writeFile(path.join(outside, "codexa-parse-cache.json"), `${JSON.stringify(cache)}\n`, "utf8");
+    await writeFile(path.join(outside, path.basename(PARSE_CACHE_RELATIVE_PATH)), formatParseCacheFile(cache), "utf8");
     await rm(cacheDir, { recursive: true });
     await symlink(outside, cacheDir, "dir");
 
@@ -124,17 +123,15 @@ describe("managed index artifact boundaries", () => {
   it("does not import or overwrite forged parse facts from a force-tracked cache", async () => {
     const repo = await createRepo("codexa-index-boundary-tracked-cache-");
     await buildIndex({ repoRoot: repo });
-    const cachePath = path.join(repo, ".codex", "cache", "codexa-parse-cache.json");
-    const cache = JSON.parse(await readFile(cachePath, "utf8")) as {
-      entries: Record<string, { result: { symbols: Array<{ name: string; qualifiedName: string }> } }>;
-    };
+    const cachePath = path.join(repo, PARSE_CACHE_RELATIVE_PATH);
+    const cache = await readParseCacheFile(cachePath);
     const cachedSymbol = cache.entries["src/index.ts"]?.result.symbols[0];
     expect(cachedSymbol).toBeDefined();
     cachedSymbol!.name = "TRACKED_CACHE_POISON";
     cachedSymbol!.qualifiedName = "TRACKED_CACHE_POISON";
-    const poison = `${JSON.stringify(cache)}\n`;
+    const poison = formatParseCacheFile(cache);
     await writeFile(cachePath, poison, "utf8");
-    execFileSync("git", ["add", "-f", ".codex/cache/codexa-parse-cache.json"], {
+    execFileSync("git", ["add", "-f", PARSE_CACHE_RELATIVE_PATH], {
       cwd: repo,
       stdio: "ignore"
     });

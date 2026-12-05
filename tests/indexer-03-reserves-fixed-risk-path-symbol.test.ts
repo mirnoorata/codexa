@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildIndex, buildIndexLocked, getFreshness, loadIndex } from "../src/indexer.js";
+import { formatParseCacheFile, PARSE_CACHE_RELATIVE_PATH, readParseCacheFile } from "./helpers/parse-cache-file.js";
 import { MAX_INDEXED_SOURCE_BYTES } from "../src/repo-files.js";
 import { loadOutcomeRankSignals } from "../src/outcome-ranking.js";
 import { validateChangePlanTargetCandidate } from "../src/query/change-plan.js";
@@ -503,24 +504,23 @@ it("keeps high-severity placeholder findings in the bounded placeholder map", as
 it("writes and reuses a parse cache for unchanged files", async () => {
     const repo = await createFixtureRepo();
     await buildIndex({ repoRoot: repo });
-    const cachePath = path.join(repo, ".codex/cache/codexa-parse-cache.json");
-    const firstCache = JSON.parse(await readFile(cachePath, "utf8")) as { entries: Record<string, unknown> };
+    const cachePath = path.join(repo, PARSE_CACHE_RELATIVE_PATH);
+    const firstCache = await readParseCacheFile(cachePath);
     expect(Object.keys(firstCache.entries)).toContain("src/api.ts");
 
-    const poisoned = firstCache as {
-      entries: Record<string, { result?: { symbols?: Array<{ path?: string }> } }>;
-    };
-    const firstApiSymbol = poisoned.entries["src/api.ts"]?.result?.symbols?.[0];
+    const poisoned = await readParseCacheFile(cachePath);
+    const firstApiSymbol = poisoned.entries["src/api.ts"]?.result.symbols[0];
     if (firstApiSymbol) {
       firstApiSymbol.path = "src/poisoned.ts";
     }
-    await writeFile(cachePath, `${JSON.stringify(poisoned)}\n`, "utf8");
+    await writeFile(cachePath, formatParseCacheFile(poisoned), "utf8");
     const rebuilt = await buildIndex({ repoRoot: repo });
     expect(rebuilt.symbols.some((symbol) => symbol.path === "src/poisoned.ts")).toBe(false);
 
     await buildIndex({ repoRoot: repo });
-    const secondCache = JSON.parse(await readFile(cachePath, "utf8")) as { entries: Record<string, unknown> };
+    const secondCache = await readParseCacheFile(cachePath);
     expect(Object.keys(secondCache.entries).sort()).toEqual(Object.keys(firstCache.entries).sort());
+    expect(secondCache.entries["src/api.ts"]).toEqual(firstCache.entries["src/api.ts"]);
   });
 
 it("imports Semgrep and CodeQL reports without vendoring scanner code", async () => {

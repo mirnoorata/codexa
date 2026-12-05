@@ -295,7 +295,7 @@ function artifactWritingStage(): IndexPipelineStage<BuildIndexPipelineContext> {
       const { index, parsedSources } = requireIndexContext(context, "artifact-writing", ["index", "parsedSources"]);
       if (context.options.writeArtifacts ?? true) {
         await writeIndexBundleStage(index, context.options.outputDir ?? path.join(context.repoRoot, CODEBASE_DIR));
-        await writeParseCache(context.repoRoot, parsedSources.nextCache);
+        await writeParseCache(context.repoRoot, parsedSources.loadedCache, parsedSources.nextCache);
         await writeTypeScriptSemanticCache(context.repoRoot, context.typeScriptSemanticCache);
       }
       return context;
