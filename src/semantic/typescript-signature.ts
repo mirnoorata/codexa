@@ -9,11 +9,15 @@ import ts from "typescript";
  * texts with equal signatures must resolve every external reference the same
  * way.
  *
- * The signature is the file's token sequence, without comments and
- * whitespace, with function bodies blanked where the body cannot influence a
- * type: functions, methods, arrows and getters with an explicit return type,
- * plus setters (TypeScript only). An edit inside such a body, or to comments
- * and formatting, leaves the signature unchanged. Constructors stay, because
+ * The signature is the file's syntax tree: each node's kind and tokens,
+ * without whitespace and comments, with function bodies blanked where the
+ * body cannot influence a type: functions, methods, arrows and getters with
+ * an explicit return type, plus setters (TypeScript only). An edit inside
+ * such a body, or to comments and formatting, leaves the signature unchanged.
+ * Node kinds keep line breaks that change the parse, such as one after
+ * `return` or before `++`, which the tokens alone would hide. Comments before
+ * the first token stay when they hold directives or pragmas (`/// <reference>`,
+ * `@jsxImportSource`), which the compiler reads. Constructors stay, because
  * under `noImplicitAny` their assignments infer property types. JavaScript
  * files keep their full text, because JSDoc comments and constructor
  * assignments define types there.
@@ -23,7 +27,9 @@ export function semanticSignature(sourceFile: ts.SourceFile): string {
     return hash(sourceFile.text);
   }
   const text = sourceFile.text;
-  const tokens: string[] = [];
+  const tokens: string[] = (ts.getLeadingCommentRanges(text, 0) ?? [])
+    .map((range) => text.slice(range.pos, range.end))
+    .filter((comment) => /^\/\/\/\s*<|@[A-Za-z]/u.test(comment));
   const scanner = ts.createScanner(sourceFile.languageVersion, true, sourceFile.languageVariant, text);
   // Between a node's children lie only punctuation, keywords and trivia:
   // literals, template pieces, regular expressions and JSX text are nodes, so
@@ -36,6 +42,7 @@ export function semanticSignature(sourceFile: ts.SourceFile): string {
     }
   };
   const visit = (node: ts.Node): void => {
+    tokens.push(`\u0001${node.kind}`);
     let cursor = node.pos;
     let leaf = true;
     ts.forEachChild(node, (child) => {
@@ -53,6 +60,7 @@ export function semanticSignature(sourceFile: ts.SourceFile): string {
     } else {
       scanGap(cursor, node.end);
     }
+    tokens.push("\u0002");
   };
   visit(sourceFile);
   return hash(tokens.join(" "));

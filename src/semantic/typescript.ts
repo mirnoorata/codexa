@@ -125,12 +125,15 @@ export async function applyTypeScriptSemanticAssist(
     )
   );
   const input: PassInput = { repoRoot, context, projects, configs };
-  const environment = semanticEnvironment(projects, configs, context.indexedPaths, externalInputsHash);
+  const baseEnvironment = semanticEnvironment(projects, configs, context.indexedPaths, externalInputsHash);
+  const analyzedPaths = new Set(semanticFiles.map((file) => file.path));
+  const environmentFor = (entries: Record<string, TypeScriptSemanticCacheEntry>) =>
+    withImportedInputs(baseEnvironment, entries, analyzedPaths, contentHashesByPath);
 
   let fallbackReason: string | undefined;
   let outcome: PassOutcome | undefined;
   if (options.cache) {
-    const incremental = incrementalSemanticPass(input, options.cache, environment);
+    const incremental = incrementalSemanticPass(input, options.cache, environmentFor(options.cache.entries));
     if ("fallbackReason" in incremental) {
       fallbackReason = incremental.fallbackReason;
     } else {
@@ -144,11 +147,11 @@ export async function applyTypeScriptSemanticAssist(
       fallbackReason = "incremental semantic results differed from a full pass";
       const warningPath = projects[0].tsconfigPath ?? projects[0].files[0].path;
       context.parserErrors.push(semanticWarning(warningPath, context.snapshotId, context.indexedAt, `TypeScript semantic assist: ${fallbackReason}; used the full pass`));
-      return finishSemanticAssist(index, context, full, environment, { mode: "full", analyzedFiles: full.analyzedFiles, reusedFiles: 0, fallbackReason });
+      return finishSemanticAssist(index, context, full, environmentFor(full.entries), { mode: "full", analyzedFiles: full.analyzedFiles, reusedFiles: 0, fallbackReason });
     }
   }
   outcome ??= fullSemanticPass(input);
-  return finishSemanticAssist(index, context, outcome, environment, { mode, analyzedFiles: outcome.analyzedFiles, reusedFiles: outcome.reusedFiles, fallbackReason });
+  return finishSemanticAssist(index, context, outcome, environmentFor(outcome.entries), { mode, analyzedFiles: outcome.analyzedFiles, reusedFiles: outcome.reusedFiles, fallbackReason });
 }
 
 function finishSemanticAssist(
@@ -222,6 +225,30 @@ function semanticEnvironment(
       indexedPaths: [...indexedPaths].sort()
     })
   );
+}
+
+/**
+ * The environment plus the contents of the indexed files that analyzed files
+ * import without analyzing them, such as JSON modules: the compiler reads
+ * them, but they have no cache entries whose changes could be followed. An
+ * edit to one of them changes the environment and forces a full pass; an edit
+ * to a file nothing imports does not.
+ */
+function withImportedInputs(
+  environment: string,
+  entries: Record<string, TypeScriptSemanticCacheEntry>,
+  analyzedPaths: ReadonlySet<string>,
+  contentHashes: ReadonlyMap<string, string>
+): string {
+  const inputs = new Set<string>();
+  for (const entry of Object.values(entries)) {
+    for (const dependency of entry.dependencies) {
+      if (!analyzedPaths.has(dependency)) inputs.add(dependency);
+    }
+  }
+  if (inputs.size === 0) return environment;
+  const contents = [...inputs].sort().map((filePath) => `${filePath}:${contentHashes.get(filePath) ?? ""}`);
+  return hashText(`${environment}\n${contents.join("\n")}`);
 }
 
 function fullSemanticPass({ repoRoot, context, projects, configs }: PassInput): PassOutcome {

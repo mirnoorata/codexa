@@ -45,6 +45,23 @@ describe("semanticSignature", () => {
     }
   });
 
+  it("changes when a line break changes the parse, though the tokens stay the same", () => {
+    const factory = "export function make(flag: boolean) {\n  if (flag) return new A();\n  return new B();\n}\n";
+    expect(signature(factory.replace("return new A();", "return\n    new A();"))).not.toBe(signature(factory));
+    expect(signature("export function step() { a\n++b; }")).not.toBe(signature("export function step() { a++\nb; }"));
+    expect(signature(factory.replace("return new B();", "return new B(\n  );"))).toBe(signature(factory));
+  });
+
+  it("changes with the file's directives and pragmas, which are comments", () => {
+    const module = "export const value = 1;\n";
+    expect(signature(`/// <reference types="jest" />\n${module}`)).not.toBe(signature(`/// <reference types="node" />\n${module}`));
+    const element = "export const node = <p>text</p>;\n";
+    expect(signature(`/** @jsxImportSource solid-js */\n${element}`, "/repo/src/a.tsx")).not.toBe(
+      signature(`/** @jsxImportSource preact */\n${element}`, "/repo/src/a.tsx")
+    );
+    expect(signature(`/** The license header. */\n${module}`)).toBe(signature(module));
+  });
+
   it("keeps the full text of JavaScript files, where JSDoc defines types", () => {
     const js = "/** @returns {number} */\nexport function one() { return 1; }\n";
     expect(signature(js.replace("{number}", "{string}"), "/repo/src/a.js")).not.toBe(signature(js, "/repo/src/a.js"));

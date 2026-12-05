@@ -9,7 +9,7 @@ import type { EdgePhaseOp, FileSemanticOps, SymbolInfo, SymbolPhaseOp } from "./
  * still valid: the file's content hash, its semantic signature, whether it
  * affects global scope, and the repository files it depends on.
  */
-export const TS_SEMANTIC_CACHE_VERSION = "ts-semantic-cache-v1";
+export const TS_SEMANTIC_CACHE_VERSION = "ts-semantic-cache-v2";
 const TS_SEMANTIC_CACHE_SEGMENTS = [".codex", "cache", "codexa-ts-semantic-cache.json"];
 const MAX_TS_SEMANTIC_CACHE_BYTES = 512 * 1024 * 1024;
 

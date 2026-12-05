@@ -147,7 +147,8 @@ const DIRECTORY_TEST_EXTENSION = /\.(?:rb|php|cs|c|cc|cpp|cxx|swift|scala|groovy
  * this narrower answer, or they ask for checks no runner can perform.
  *
  * Naming conventions follow runner defaults: Vitest/Jest/Mocha/Cypress
- * `*.test|spec|cy.*`, pytest `test_*.py` / `*_test.py`, Go `*_test.go`,
+ * `*.test|spec|cy.*`, pytest `test_*.py` / `*_test.py`, unittest `test*.py`
+ * (except helper names such as `testUtils.py`), Go `*_test.go`,
  * Maven/Gradle `Test*` / `*Test(s)` / `*TestCase` / `*IT` (and Kotest
  * `*Spec`). Cargo runs each top-level `tests/*.rs` and `tests/<name>/main.rs`
  * as an integration test. Plain JavaScript, TypeScript and shell files in a
@@ -176,6 +177,11 @@ export function isRunnableTestPath(filePath: string): boolean {
   if (/\.(?:java|kt)$/u.test(lower)) {
     return /^(?:Test[A-Z0-9_]\w*|\w+(?:Tests?|TestCase|IT|Spec))\.(?:java|kt)$/u.test(basename);
   }
+  if (lower.endsWith(".py")) {
+    // unittest discovery imports every test*.py module (case-sensitively).
+    const rest = /^test(.*)\.py$/u.exec(basename)?.[1];
+    return rest !== undefined && !TEST_SUPPORT_NAME.test(kebabCase(rest).replace(/^[-_.]+/u, ""));
+  }
   if (!(/\.(?:[cm]?[jt]sx?|sh|bats)$/u.test(lower) || DIRECTORY_TEST_EXTENSION.test(lower)) || /\.d\.[cm]?ts$/u.test(lower)) {
     return false;
   }
@@ -184,11 +190,12 @@ export function isRunnableTestPath(filePath: string): boolean {
   if (belowTestRoot.some((segment) => TEST_SUPPORT_SEGMENTS.has(segment.toLowerCase()))) {
     return false;
   }
-  const stem = basename
-    .replace(/\.[^.]+$/u, "")
-    .replace(/([a-z0-9])([A-Z])/gu, "$1-$2")
-    .toLowerCase();
+  const stem = kebabCase(basename.replace(/\.[^.]+$/u, ""));
   return !basename.startsWith("_") && !TEST_SUPPORT_NAME.test(stem);
+}
+
+function kebabCase(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/gu, "$1-$2").toLowerCase();
 }
 
 export function isCypressTestPath(filePath: string): boolean {

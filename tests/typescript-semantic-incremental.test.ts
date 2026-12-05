@@ -257,6 +257,34 @@ describe("incremental analysis with a module augmentation", () => {
   });
 });
 
+describe("an edit that only moves a line break", () => {
+  it("reanalyzes dependents when the line break changes the parse", async () => {
+    const repo = await createRepo({
+      ...baseFiles,
+      "src/factory.ts": [
+        "export class Widget {",
+        "  run(): string {",
+        '    return "run";',
+        "  }",
+        "}",
+        "export function make() {",
+        "  return new Widget();",
+        "}",
+        ""
+      ].join("\n"),
+      "src/use.ts": 'import { make } from "./factory.js";\n\nexport const result = make().run();\n'
+    });
+    await buildIndex({ repoRoot: repo });
+    const warmCache = await readFile(path.join(repo, CACHE), "utf8");
+    await replay(repo, warmCache, {
+      name: "a return split from its value",
+      touched: ["src/factory.ts"],
+      apply: (repo) => edit(repo, "src/factory.ts", (text) => text.replace("  return new Widget();", "  return\n    new Widget();")),
+      analyzed: ["src/factory.ts", "src/use.ts"]
+    });
+  });
+});
+
 describe("inputs outside the analyzed files", () => {
   async function warmRepo(files: Record<string, string>): Promise<{ repo: string; warmCache: string }> {
     const repo = await createRepo(files);
@@ -296,6 +324,49 @@ describe("inputs outside the analyzed files", () => {
       touched: [],
       apply: (repo) => edit(repo, "src/big.ts", (text) => `// regenerated\n${text}`),
       analyzed: "all"
+    });
+  });
+
+  it("follows JSON modules that analyzed files import, and only those", async () => {
+    const runner = [
+      'import settings from "./settings.json";',
+      "",
+      "export class A {",
+      "  run(): string {",
+      '    return "a";',
+      "  }",
+      "}",
+      "export class B {",
+      "  run(): string {",
+      '    return "b";',
+      "  }",
+      "}",
+      "export function pick(config: { mode: string }): A;",
+      "export function pick(config: { count: number }): B;",
+      "export function pick(config: object): A | B {",
+      '  return "mode" in config ? new A() : new B();',
+      "}",
+      "export const ran = pick(settings).run();",
+      ""
+    ].join("\n");
+    const { repo, warmCache } = await warmRepo({
+      ...baseFiles,
+      "tsconfig.json": '{ "compilerOptions": { "strict": true, "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler", "resolveJsonModule": true } }\n',
+      "src/settings.json": '{ "mode": "a" }\n',
+      "src/fixture.json": '{ "unused": true }\n',
+      "src/runner.ts": runner
+    });
+    await replay(repo, warmCache, {
+      name: "an edit to an imported JSON module",
+      touched: [],
+      apply: (repo) => writeFile(path.join(repo, "src/settings.json"), '{ "count": 1 }\n', "utf8"),
+      analyzed: "all"
+    });
+    await replay(repo, warmCache, {
+      name: "an edit to JSON that nothing imports",
+      touched: [],
+      apply: (repo) => writeFile(path.join(repo, "src/fixture.json"), '{ "unused": false }\n', "utf8"),
+      analyzed: []
     });
   });
 

@@ -143,7 +143,8 @@ export async function rerankWithTypeSafe(
     }, { signal: controller.signal, timeout: Math.max(1, deadline - Date.now()) }).withResponse();
     metadata = {
       model: data.model, requestId, cacheHit: false, requestAttempted: true, orderChanged: false,
-      inputTokens: data.usage?.input_tokens, outputTokens: data.usage?.output_tokens
+      // The API may not report usage; null and absent both mean unknown.
+      inputTokens: data.usage?.input_tokens ?? undefined, outputTokens: data.usage?.output_tokens ?? undefined
     };
     const assessed = candidates.map((match, position) => {
       const answer = data.answers[`candidate_${position}`];
