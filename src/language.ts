@@ -135,6 +135,9 @@ const TEST_SUPPORT_SEGMENTS = new Set([
 ]);
 const TEST_SUPPORT_NAME =
   /(?:^|[-_.])(?:bootstrap|conftest|fakes?|factor(?:y|ies)|fixtures?|helpers?|mocks?|setup|stubs?|support|teardown|utils?)(?:$|[-_.])/u;
+// Shared modules that unittest's test*.py pattern also matches, after "test":
+// testcase(s).py, testbase.py, testdata.py, testing.py, testlib.py.
+const UNITTEST_SUPPORT_MODULE = /^(?:base|cases?|data|ing|lib)(?:$|[-_.])/u;
 // Code in test directories of languages without a naming rule below (Ruby
 // Minitest, PHPUnit, C#, C/C++ and other runners with their own discovery).
 const DIRECTORY_TEST_EXTENSION = /\.(?:rb|php|cs|c|cc|cpp|cxx|swift|scala|groovy|exs?|dart)$/u;
@@ -148,7 +151,8 @@ const DIRECTORY_TEST_EXTENSION = /\.(?:rb|php|cs|c|cc|cpp|cxx|swift|scala|groovy
  *
  * Naming conventions follow runner defaults: Vitest/Jest/Mocha/Cypress
  * `*.test|spec|cy.*`, pytest `test_*.py` / `*_test.py`, unittest `test*.py`
- * (except helper names such as `testUtils.py`), Go `*_test.go`,
+ * (except helper names such as `testUtils.py` or `testcase.py`, and modules
+ * in support directories), Go `*_test.go`,
  * Maven/Gradle `Test*` / `*Test(s)` / `*TestCase` / `*IT` (and Kotest
  * `*Spec`). Cargo runs each top-level `tests/*.rs` and `tests/<name>/main.rs`
  * as an integration test. Plain JavaScript, TypeScript and shell files in a
@@ -178,20 +182,26 @@ export function isRunnableTestPath(filePath: string): boolean {
     return /^(?:Test[A-Z0-9_]\w*|\w+(?:Tests?|TestCase|IT|Spec))\.(?:java|kt)$/u.test(basename);
   }
   if (lower.endsWith(".py")) {
-    // unittest discovery imports every test*.py module (case-sensitively).
+    // unittest discovery imports every test*.py module (case-sensitively),
+    // which also matches shared base classes and helpers such as testcase.py.
     const rest = /^test(.*)\.py$/u.exec(basename)?.[1];
-    return rest !== undefined && !TEST_SUPPORT_NAME.test(kebabCase(rest).replace(/^[-_.]+/u, ""));
+    if (rest === undefined || inTestSupportDirectory(segments)) return false;
+    const name = kebabCase(rest).replace(/^[-_.]+/u, "");
+    return !TEST_SUPPORT_NAME.test(name) && !UNITTEST_SUPPORT_MODULE.test(name);
   }
   if (!(/\.(?:[cm]?[jt]sx?|sh|bats)$/u.test(lower) || DIRECTORY_TEST_EXTENSION.test(lower)) || /\.d\.[cm]?ts$/u.test(lower)) {
     return false;
   }
-  const testRoot = segments.findIndex((segment) => /^(?:tests?|__tests__)$/iu.test(segment));
-  const belowTestRoot = testRoot >= 0 ? segments.slice(testRoot + 1, -1) : [];
-  if (belowTestRoot.some((segment) => TEST_SUPPORT_SEGMENTS.has(segment.toLowerCase()))) {
+  if (inTestSupportDirectory(segments)) {
     return false;
   }
   const stem = kebabCase(basename.replace(/\.[^.]+$/u, ""));
   return !basename.startsWith("_") && !TEST_SUPPORT_NAME.test(stem);
+}
+
+function inTestSupportDirectory(segments: string[]): boolean {
+  const testRoot = segments.findIndex((segment) => /^(?:tests?|__tests__)$/iu.test(segment));
+  return testRoot >= 0 && segments.slice(testRoot + 1, -1).some((segment) => TEST_SUPPORT_SEGMENTS.has(segment.toLowerCase()));
 }
 
 function kebabCase(name: string): string {
