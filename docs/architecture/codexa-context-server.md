@@ -483,10 +483,11 @@ The index is stored as:
 ```
 
 `index-identity.json` repeats the snapshot and freshness of `index.json` with the
-size, modification time and inode `index.json` had when it was written. Status
-checks (`codexa status`, SessionStart, the MCP status resource) read it instead of
-parsing the whole index, and read `index.json` whenever the fingerprint no longer
-matches or the record is missing or invalid.
+size, modification time and inode `index.json` had when it was written, and the
+index's schema version. Status checks (`codexa status`, SessionStart, the MCP
+status resource) read it instead of parsing the whole index, and read
+`index.json` whenever the fingerprint no longer matches, the index schema is not
+one this build loads, or the record is missing or invalid.
 
 Minimum fact types:
 

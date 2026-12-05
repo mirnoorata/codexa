@@ -1,3 +1,4 @@
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { isGitTrackedAsync } from "../init-portability.js";
 import {
@@ -133,6 +134,8 @@ function sameEntries(loaded: LoadedParseCache, next: NextParseCache): boolean {
 async function removeLegacyParseCache(repoRoot: string, cacheDirectory: ManagedArtifactDirectory): Promise<void> {
   const legacyPath = [...PARSE_CACHE_DIR, LEGACY_PARSE_CACHE_NAME].join("/");
   try {
+    // Usually long gone: look before spending a git process on it.
+    await fs.lstat(path.join(cacheDirectory.directory, LEGACY_PARSE_CACHE_NAME));
     // Never delete a cache file that the repository tracks.
     if (await isGitTrackedAsync(repoRoot, legacyPath)) return;
     await removeManagedArtifactFile(cacheDirectory, LEGACY_PARSE_CACHE_NAME);

@@ -2,10 +2,24 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildIndex } from "../src/indexer.js";
+import type * as InitPortability from "../src/init-portability.js";
 import type { CodexaIndex } from "../src/types.js";
 import { formatParseCacheFile, PARSE_CACHE_RELATIVE_PATH, readParseCacheFile } from "./helpers/parse-cache-file.js";
+
+const legacyChecks = vi.hoisted(() => ({ count: 0 }));
+
+vi.mock("../src/init-portability.js", async (importOriginal) => {
+  const original = await importOriginal<typeof InitPortability>();
+  return {
+    ...original,
+    isGitTrackedAsync: async (...args: Parameters<typeof original.isGitTrackedAsync>) => {
+      if (args[1].endsWith("codexa-parse-cache.json")) legacyChecks.count += 1;
+      return original.isGitTrackedAsync(...args);
+    }
+  };
+});
 
 const cleanupPaths: string[] = [];
 
@@ -70,6 +84,12 @@ describe("parse cache", () => {
 
   it("removes an untracked cache from earlier versions but keeps a tracked one", async () => {
     const untracked = await createRepo("codexa-parse-cache-legacy-");
+    legacyChecks.count = 0;
+    await buildIndex({ repoRoot: untracked });
+    // No legacy file, so no git process is spent asking whether it is tracked.
+    expect(legacyChecks.count).toBe(0);
+    await writeFile(path.join(untracked, "src/a.ts"), "export function alpha(): number {\n  return 3;\n}\n", "utf8");
+
     const legacyPath = path.join(untracked, ".codex/cache/codexa-parse-cache.json");
     await mkdir(path.dirname(legacyPath), { recursive: true });
     await writeFile(legacyPath, "{\"version\":\"parse-cache-v1\",\"entries\":{}}\n", "utf8");

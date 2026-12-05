@@ -55,6 +55,7 @@ describe("index artifact serialization", () => {
     const indexStat = await stat(path.join(outputDir, "index.json"));
     expect(record).toEqual({
       schemaVersion: 1,
+      indexSchemaVersion: 1,
       index: { bytes: indexStat.size, mtimeMs: indexStat.mtimeMs, ino: indexStat.ino },
       snapshot: JSON.parse(JSON.stringify(index.snapshot)),
       freshness: JSON.parse(JSON.stringify(index.freshness))
@@ -97,7 +98,16 @@ describe("index identity record", () => {
     const recordPath = path.join(repo, ".codex/codebase/index-identity.json");
     const record = JSON.parse(await readFile(recordPath, "utf8"));
 
-    for (const contents of [undefined, "{ corrupt", JSON.stringify({ ...record, schemaVersion: 2 }), JSON.stringify({ ...record, index: { bytes: 0 } })]) {
+    const variants = [
+      undefined,
+      "{ corrupt",
+      JSON.stringify({ ...record, schemaVersion: 2 }),
+      JSON.stringify({ ...record, index: { bytes: 0 } }),
+      // An index.json this build cannot load must not be reported fresh from the record.
+      JSON.stringify({ ...record, indexSchemaVersion: 2 }),
+      JSON.stringify({ ...record, indexSchemaVersion: undefined })
+    ];
+    for (const contents of variants) {
       await rm(recordPath, { force: true });
       if (contents !== undefined) await writeFile(recordPath, contents, "utf8");
       indexReads.count = 0;

@@ -363,6 +363,8 @@ async function readIndexIdentityRecord(repo: string): Promise<CodexaIndexIdentit
   const record = JSON.parse(await readManagedArtifactText(repo, [...directory, INDEX_IDENTITY_ARTIFACT])) as Partial<IndexIdentityRecord>;
   if (
     record.schemaVersion !== 1 ||
+    // The same check normalizeLoadedIndex makes, so status never calls an index fresh that queries reject.
+    record.indexSchemaVersion !== 1 ||
     !isIndexFileFingerprint(record.index) ||
     record.index.bytes > MAX_INDEX_ARTIFACT_BYTES ||
     !isRepoSnapshotFact(record.snapshot)

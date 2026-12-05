@@ -16,6 +16,8 @@ export interface IndexFileFingerprint {
 
 export interface IndexIdentityRecord extends CodexaIndexIdentity {
   schemaVersion: 1;
+  /** `schemaVersion` of the index.json it describes; readers trust only one they can load. */
+  indexSchemaVersion: number;
   index: IndexFileFingerprint;
 }
 

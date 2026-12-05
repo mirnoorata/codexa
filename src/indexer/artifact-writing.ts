@@ -40,6 +40,7 @@ export async function persistIndex(index: CodexaIndex, outputDir: string): Promi
   await writeManagedArtifactText(output, "freshness.json", `${JSON.stringify(index.freshness, null, 2)}\n`);
   const identity: IndexIdentityRecord = {
     schemaVersion: 1,
+    indexSchemaVersion: index.schemaVersion,
     index: indexFileFingerprint(await fs.lstat(path.join(output.directory, "index.json"))),
     snapshot: index.snapshot,
     freshness: index.freshness

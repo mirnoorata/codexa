@@ -1,5 +1,5 @@
 import { isGitTrackedAsync } from "../init-portability.js";
-import { ensureManagedArtifactDirectory, readManagedArtifactText, writeManagedArtifactText } from "../managed-artifacts.js";
+import { ensureManagedArtifactDirectory, readManagedArtifactText, writeManagedArtifactPieces } from "../managed-artifacts.js";
 import path from "node:path";
 import type { EdgePhaseOp, FileSemanticOps, SymbolInfo, SymbolPhaseOp } from "./typescript-ops.js";
 
@@ -54,7 +54,21 @@ export async function loadTypeScriptSemanticCache(repoRoot: string): Promise<Typ
 export async function writeTypeScriptSemanticCache(repoRoot: string, cache: TypeScriptSemanticCache | undefined): Promise<void> {
   if (!cache || !(await canUseTypeScriptSemanticCache(repoRoot))) return;
   const cacheDirectory = await ensureManagedArtifactDirectory(repoRoot, path.join(repoRoot, ".codex", "cache"));
-  await writeManagedArtifactText(cacheDirectory, TS_SEMANTIC_CACHE_SEGMENTS[TS_SEMANTIC_CACHE_SEGMENTS.length - 1], `${JSON.stringify(cache)}\n`);
+  await writeManagedArtifactPieces(cacheDirectory, TS_SEMANTIC_CACHE_SEGMENTS[TS_SEMANTIC_CACHE_SEGMENTS.length - 1], cacheJsonPieces(cache));
+}
+
+/**
+ * `JSON.stringify(cache)` and a newline, one entry at a time: on a large
+ * repository the whole document can exceed the longest string V8 can build.
+ */
+function* cacheJsonPieces(cache: TypeScriptSemanticCache): Generator<string> {
+  yield `{"version":${JSON.stringify(cache.version)},"environment":${JSON.stringify(cache.environment)},"entries":{`;
+  let separator = "";
+  for (const [filePath, entry] of Object.entries(cache.entries)) {
+    yield `${separator}${JSON.stringify(filePath)}:${JSON.stringify(entry)}`;
+    separator = ",";
+  }
+  yield "}}\n";
 }
 
 /**
