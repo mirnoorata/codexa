@@ -118,6 +118,12 @@ jobs:
         working-directory: ../codexa-linked-worktree
         run: powershell -NoProfile -ExecutionPolicy Bypass -File ./.codex/worktree-bootstrap.ps1
 
+      - name: Show bootstrap log after a failed bootstrap
+        if: failure()
+        shell: bash
+        working-directory: ../codexa-linked-worktree
+        run: tail -n 120 .codex/tmp/worktree-bootstrap.log || true
+
       - name: Run post-bootstrap test smoke
         working-directory: ../codexa-linked-worktree
         run: >-
@@ -156,6 +162,10 @@ jobs:
 
       - name: Run hot-path benchmark
         run: npm run benchmark:ci -- --threshold-scale 1.5
+
+      - name: Show bootstrap log after a failed benchmark setup
+        if: failure()
+        run: tail -n 120 .codex/tmp/worktree-bootstrap.log || true
 
       - name: Run pinned transport benchmark
         run: npm run benchmark:transport -- --output .codex/cache/codexa-benchmarks/transport.json
