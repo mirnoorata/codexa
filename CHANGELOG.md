@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.20.2](https://github.com/mirnoorata/codexa/compare/v0.20.1...v0.20.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **release:** recover npm publication diagnostics and visibility retries ([#139](https://github.com/mirnoorata/codexa/issues/139)) ([7332011](https://github.com/mirnoorata/codexa/commit/733201179ddda23c8e5b015081e4df2d3005b786))
+* **tests:** stop recommending Python test-support modules as tests ([#146](https://github.com/mirnoorata/codexa/issues/146)) ([64590e8](https://github.com/mirnoorata/codexa/commit/64590e866cc96ee766906797430cd2651dc457c4))
+* update all dependencies and close semantic cache and test detection gaps ([#145](https://github.com/mirnoorata/codexa/issues/145)) ([233dd81](https://github.com/mirnoorata/codexa/commit/233dd81a040a1a3c3caf686403804e5b87544d9f))
+
+
+### Performance Improvements
+
+* faster hooks, status checks and index writes ([#144](https://github.com/mirnoorata/codexa/issues/144)) ([6294fe7](https://github.com/mirnoorata/codexa/commit/6294fe713c8bd4672488ccbb5776645129a05564))
+* faster semantic indexing, runnable-only test recommendations, container-safe process teardown ([#142](https://github.com/mirnoorata/codexa/issues/142)) ([68499b2](https://github.com/mirnoorata/codexa/commit/68499b265cbb8015ea0b36a4c1e70047f9bc2106))
+* **semantic:** reanalyze only changed TypeScript files and their dependents ([#143](https://github.com/mirnoorata/codexa/issues/143)) ([3a0415e](https://github.com/mirnoorata/codexa/commit/3a0415ee5a93faf54c253f4d8f45390f235d7e99))
+
 ## [0.20.1](https://github.com/mirnoorata/codexa/compare/v0.20.0...v0.20.1) (2026-10-01)
 
 
