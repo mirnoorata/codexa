@@ -25,10 +25,10 @@
     "automaticPolicySnapshot": {
       "hostKernelBytes": 2678,
       "workspaceKernelBytes": 5955,
-      "projectKernelBytes": 2860,
-      "totalBytes": 11493,
-      "fourBytesPerTokenEstimate": 2874,
-      "reductionPercent": 62.7,
+      "projectKernelBytes": 1494,
+      "totalBytes": 10127,
+      "fourBytesPerTokenEstimate": 2532,
+      "reductionPercent": 67.1,
       "externalSnapshotsReproducibleInRepository": false,
       "projectKernelMaximumBytes": 3072
     },
