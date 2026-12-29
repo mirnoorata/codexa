@@ -20,7 +20,8 @@ VERSION, PATH_BENEATH, NO_NEW_PRIVS = 1, 1, 38
 EXECUTE, READ_FILE = 1, 4
 FS_RIGHTS = (1 << 15) - 1  # All filesystem rights through ABI 3, including truncate.
 EXTERNAL = {"test_hosted_batch", "test_github_wrong_certificate", "test_github_https", "test_lsp", "test_hosted", "test_codeql_adapter", "test_local_embeddings",
-            "test_scanner_commands", "test_targeted_verification"}
+            "test_scanner_commands", "test_scanner_stdout_budget_is_independent_of_artifacts",
+            "test_targeted_verification"}
 commands = set()
 
 

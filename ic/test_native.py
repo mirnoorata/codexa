@@ -946,6 +946,20 @@ raise SystemExit(1)
         self.run_cli("static-analysis","--run-shellcheck",ok=False)
         self.assertEqual(self.query("prove")["analysisFindings"],report["findings"])
 
+    def test_scanner_stdout_budget_is_independent_of_artifacts(self):
+        scanner = self.root.parent/"semgrep"
+        self.env["PATH"] = str(scanner.parent)
+        args = ("static-analysis","--run-semgrep","--timeout-ms","2000")
+        for size in (65535, 65536, 131072):
+            scanner.write_text("""#!/usr/bin/python3
+from pathlib import Path
+Path("../cache.bin").write_bytes(b"x" * 131072)
+print('{"results":[]}'.ljust(%d), end="")
+""" % size)
+            scanner.chmod(0o700)
+            self.run_cli(*args, ok=size < 65536)
+            self.assertEqual((scanner.parent/"cache.bin").stat().st_size, 131072)
+
     def test_targeted_verification(self):
         worker = self.root.parent/"verify"
         marker = self.root.parent/"ran"
@@ -955,7 +969,8 @@ from pathlib import Path
 assert sys.argv[1:]==["./tests/main.test.ts"]
 assert "SECRET" not in os.environ
 assert Path("src/token.ts").is_file()
-Path("../ran").touch()
+Path("../ran").write_bytes(b"x" * (5 * 1024 * 1024))
+print("x" * 262144)
 """)
         worker.chmod(0o700)
         self.query("change-plan","--file","src/token.ts","--save-snapshot")
@@ -969,7 +984,7 @@ Path("../ran").touch()
         review = self.query("hook-post-edit")
         self.assertTrue(review["testsRun"])
         self.assertEqual(review["autoVerifyStatus"],"covered")
-        self.assertTrue(marker.exists())
+        self.assertEqual(marker.stat().st_size, 5 * 1024 * 1024)
         self.assertEqual(self.run_cli("hook-review-state",".").strip(),"current")
         worker.write_text("#!/usr/bin/python3\nraise SystemExit(1)\n")
         self.assertEqual(self.query("hook-post-edit")["autoVerifyStatus"],"failed")

@@ -1,8 +1,8 @@
 // Opt-in local tools only. The caller supplies the executable and argv.
-// Anonymous files avoid pipe deadlocks and a process group bounds the timeout.
+// Stage stdin before launching the child. Drain stdout while the tool runs.
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <math.h>
 static char scan_dir[64];
@@ -20,17 +20,18 @@ static int32_t ic_process_run(IcStr input,uint8_t *output,int32_t cap,int32_t ti
   char dir[4096];
   if(cwd.len && host_path(cwd,dir,sizeof dir)) return -1;
   if(!command_count || command_buf[0]!='/' || timeout<1 || cap<0) return -1;
-  int in=memfd_create("stdin",MFD_CLOEXEC), out=memfd_create("stdout",MFD_CLOEXEC);
+  int in=memfd_create("stdin",MFD_CLOEXEC), out[2]={-1,-1};
   int n=-1,status=0;
-  if(in<3 || out<3 || write(in,input.data,input.len)!=input.len || lseek(in,0,SEEK_SET)) goto finish;
+  if(in<3 || write(in,input.data,input.len)!=input.len || lseek(in,0,SEEK_SET)) goto finish;
+  // Only the reader is nonblocking. A normal tool can write more than a pipeful.
+  if(cap && (pipe2(out,O_CLOEXEC) || out[0]<3 || fcntl(out[0],F_SETFL,O_NONBLOCK)<0)) goto finish;
   pid_t child=fork();
   if(child<0) goto finish;
   if(!child) {
     if(cwd.len && chdir(dir)) _exit(126);
-    struct rlimit limit={cap,cap};
     int nullfd=open("/dev/null",O_WRONLY|O_CLOEXEC);
-    if(setpgid(0,0) || (cap && setrlimit(RLIMIT_FSIZE,&limit)) || dup2(in,0)<0 ||
-       dup2(cap ? out : nullfd,1)<0 || dup2(nullfd,2)<0) _exit(126);
+    if(setpgid(0,0) || dup2(in,0)<0 ||
+       dup2(cap ? out[1] : nullfd,1)<0 || dup2(nullfd,2)<0) _exit(126);
     close_range(3,~0U,0);
     const char *allowed[]={"PATH=","LANG=","LC_ALL=","TMPDIR=","TEMP=","TMP="};
     char *env[8]={0};
@@ -49,25 +50,46 @@ static int32_t ic_process_run(IcStr input,uint8_t *output,int32_t cap,int32_t ti
     _exit(127);
   }
   setpgid(child,child);
+  if(cap) { close(out[1]); out[1]=-1; }
+  int used=0, eof=!cap;
   int64_t end=monotonic_millis()+timeout;
-  for(;;) {
+  while(monotonic_millis()<end) {
+    // Keep the PID reserved until group cleanup. Drain queued bytes even
+    // after exit, without waiting for descendants to close inherited stdout.
     siginfo_t info={0};
-    if(waitid(P_PID,child,&info,WEXITED|WNOHANG)<0 && errno!=EINTR) break;
-    if(info.si_pid==child) {
-      if(info.si_code==CLD_EXITED && info.si_status<=allowed) n=0;
+    if(waitid(P_PID,child,&info,WEXITED|WNOHANG|WNOWAIT)<0) {
+      if(errno==EINTR) continue;
       break;
     }
-    if(monotonic_millis()>=end) break;
-    usleep(1000);
+    if(!eof) {
+      ssize_t got=read(out[0],output+used,cap-used);
+      if(got>0) {
+        used+=got;
+        if(used>=cap) break;
+        continue;
+      }
+      if(!got) eof=1;
+      else if(errno==EINTR) continue;
+      else if(errno!=EAGAIN) break;
+    }
+    if(info.si_pid==child) {
+      if(info.si_code==CLD_EXITED && info.si_status<=allowed) n=used;
+      break;
+    }
+    if(eof) usleep(1000);
+    else {
+      struct pollfd fd={.fd=out[0],.events=POLLIN};
+      if(poll(&fd,1,1)<0 && errno!=EINTR) break;
+    }
   }
   kill(-child,SIGKILL);
   kill(child,SIGKILL);
   while(waitpid(child,&status,0)<0 && errno==EINTR) {}
-  if(!n && cap) n=(int)pread(out,output,cap,0);
 finish:
   if(in>=0) close(in);
-  if(out>=0) close(out);
-  return cap && n>=cap ? -1 : n;
+  if(out[0]>=0) close(out[0]);
+  if(out[1]>=0) close(out[1]);
+  return n;
 }
 static int32_t ic_decimal(IcStr s,double *v,int32_t index) {
   char buf[80],*end;
