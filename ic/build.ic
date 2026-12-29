@@ -96,7 +96,8 @@ compile_ic(work: str,sdk: str,unit: str) -> i32 = {
   add(join(sdk,"/libexec/syntax")); add("ic/codexa.ic")
   if (invalid[0] || ic_spawn_to_file(args,length[0],count[0],path,ic_str_copy(src,path,4096))) { return 1 }
   count[0] = 0; length[0] = 0
-  add(join(sdk,"/libexec/c99")); add("--emit-c"); add(src); add("--ext"); add(api); add("-o"); add(unit)
+  // Direct backend calls bypass the SDK launcher's checked default.
+  add(join(sdk,"/libexec/c99")); add("--emit-c"); add(src); add("--bounds-check"); add("--ext"); add(api); add("-o"); add(unit)
   run()
 }
 link_native(sdk: str,git: str,http: str,unit: str,exe: str) -> i32 = {

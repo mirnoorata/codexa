@@ -30,6 +30,10 @@ class Native(unittest.TestCase):
                 server.stdin.close()
                 self.assertEqual(server.wait(timeout=5), 0)
 
+    def test_binary_retains_ic_bounds_checks(self):
+        # Guard the direct backend invocation as well as the SDK launcher.
+        self.assertIn(b"ic bounds trap (line ", self.binary.read_bytes())
+
     def test_release_version(self):
         package = Path(__file__).resolve().parents[1] / "package.json"
         expected = json.loads(package.read_text())["version"] + "-alpha"

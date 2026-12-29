@@ -1363,8 +1363,9 @@ notice. Use a fresh build directory for caches created before packaging
 support. The curl build root must contain COPYING.
 
 Build tools include Instacalc
-SDK v0.1.2-alpha, CMake and a C compiler with static glibc, libm, zlib and OpenSSL.
-The IC driver invokes the SDK syntax and ic2 backends directly. It checks
+SDK v0.1.4-alpha, CMake and a C compiler with static glibc, libm, zlib and OpenSSL.
+The IC driver invokes the SDK syntax and ic2 backends directly and passes
+`--bounds-check` to ic2 to match the SDK default. It checks
 the generated unit and gives static string array elements independent
 storage. This prevents slot reuse on v0.1.1-alpha
 ([issue 148](https://github.com/Instacalc/ic-alpha/issues/148)) and bounds
