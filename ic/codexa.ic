@@ -80,7 +80,7 @@
 @use "ic/ops.ic"
 @use "ic/advanced.ic"
 
-native_version() -> str = { "0.20.2" } // x-release-please-version
+native_version() -> str = { "0.21.0" } // x-release-please-version
 
 @static let cmd_arg: u8[4096] = {0}
 fail(code: i32) -> i32 = {
