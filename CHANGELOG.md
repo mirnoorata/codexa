@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/mirnoorata/codexa/compare/v0.20.2...v0.21.0) (2026-12-29)
+
+
+### Features
+
+* ship standalone Codexa IC for Linux x64 with selective dependency hints ([#149](https://github.com/mirnoorata/codexa/issues/149)) ([701e4d3](https://github.com/mirnoorata/codexa/commit/701e4d3fd1bc308119195ab8da0eecec73cc84bf)), closes [#148](https://github.com/mirnoorata/codexa/issues/148)
+
 ## [0.20.2](https://github.com/mirnoorata/codexa/compare/v0.20.1...v0.20.2) (2026-12-06)
 
 
