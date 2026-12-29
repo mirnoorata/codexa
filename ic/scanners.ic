@@ -1,0 +1,116 @@
+// No scanners run during discovery or MCP. A failed batch never replaces
+// the previously published findings.
+scanner_result(shell: i32,timeout: i32) -> i32 = {
+  let n: i32 = ic_process_run("",request,65536,timeout,repo(),shell)
+  if (n < 1) { return 22 }
+  let doc: i32 = document(ic_str_view(request,n))
+  if (shell) { return analysis_items(doc,2) }
+  if (field(doc,"errors") && (kind_of[field(doc,"errors")] != 91 || after[field(doc,"errors")] > field(doc,"errors")+1)) { return 22 }
+  analysis_items(field(doc,"results"),0)
+}
+run_scanners() -> i32 = {
+  if (has("--run-semgrep") == 0 && has("--run-codeql") == 0 && has("--run-shellcheck") == 0) {
+    if (has("--codeql-suite") || has("--codeql-language") || has("--semgrep-config") || has("--timeout-ms")) { return 1 }
+    return 0
+  }
+  let temp: u8[64] = {0}
+  let n: i32 = ic_scan_temp(temp)
+  if (n < 1) { return 22 }
+  let rc: i32 = scan_tools(ic_str_view(temp,n))
+  if (ic_scan_close()) { return 22 }
+  if (rc) { return rc }
+  // A scanner that mutates included sources cannot certify the old digest.
+  if (inventory_unchanged(state()) == 0) { return 19 }
+  0
+}
+scan_tools(folder: str) -> i32 = {
+  let timeout: i32 = integer(opt("--timeout-ms","600000"))
+  if (timeout < 1 || timeout > 3600000 || (has("--semgrep-config") && has("--run-semgrep") == 0)) { return 1 }
+  if (has("--run-codeql")) {
+    let status: i32 = codeql_scan(folder,timeout)
+    if (status) { return status }
+  } else if (has("--codeql-language") || has("--codeql-suite")) { return 1 }
+  if (has("--run-semgrep")) {
+    if (ic_process_tool("semgrep") || ic_process_arg("scan",0)) { return 22 }
+    if (has("--semgrep-config") == 0) {
+      if (ic_process_arg("--config",0) || ic_process_arg("p/default",0)) { return 22 }
+    }
+    for i in 0..nargs[0] {
+      if (same(keys[i],"--semgrep-config")) {
+        if (begins(args[i],"-") || ic_process_arg("--config",0) || ic_process_arg(args[i],0)) { return 1 }
+      }
+    }
+    if (ic_process_arg("--json",0) || ic_process_arg("--metrics=off",0) || ic_process_arg("--disable-version-check",0) || ic_process_arg("--no-rewrite-rule-ids",0) || ic_process_arg(".",0)) { return 22 }
+    let rc: i32 = scanner_result(0,timeout)
+    if (rc) { return rc }
+  }
+  if (has("--run-shellcheck")) {
+    let pending: i32 = 0
+    for i in 0..file_count[0] {
+      if (ends(paths[i],".sh") == 0) { continue }
+      if (pending == 0 && (ic_process_tool("shellcheck") || ic_process_arg("--format=json",0))) { return 22 }
+      let b: u8[4096] = {0}
+      let p: i32[1] = {0}
+      ic_buf_str(b,p,4096,"./"); ic_buf_str(b,p,4096,paths[i])
+      if (ic_process_arg(ic_str_view(b,p[0]),0)) { return 22 }
+      pending += 1
+      if (pending >= 15) {
+        let rc: i32 = scanner_result(1,timeout)
+        if (rc) { return rc }
+        pending = 0
+      }
+    }
+    if (pending) { return scanner_result(1,timeout) }
+  }
+  0
+}
+@static let scan_path: u8[1024] = {0}
+scan_join(a: str,b: str,c: str,d: str,e: str) -> str = {
+  let p: i32[1] = {0}
+  ic_buf_str(scan_path,p,1024,a); ic_buf_str(scan_path,p,1024,b); ic_buf_str(scan_path,p,1024,c)
+  ic_buf_str(scan_path,p,1024,d); ic_buf_str(scan_path,p,1024,e)
+  ic_str_view(scan_path,p[0])
+}
+codeql_scan(folder: str,timeout: i32) -> i32 = {
+  let js: i32 = has("--codeql-language") == 0
+  let py: i32 = js
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--codeql-language") == 0) { continue }
+    let lang: str = args[i]
+    if (same(lang,"javascript-typescript") || same(lang,"ts") || same(lang,"js") || same(lang,"typescript") || same(lang,"javascript")) { js = 1 }
+    else if (same(lang,"python") || same(lang,"py")) { py = 1 }
+    else { return 1 }
+  }
+  let suite: str = opt("--codeql-suite","code-scanning")
+  if (valid_id(suite) == 0) { return 1 }
+  let langs: str = js ? (py ? "--language=javascript-typescript,python" : "--language=javascript-typescript") : "--language=python"
+  if (ic_process_tool("codeql") || ic_process_arg("database",0) || ic_process_arg("create",0)) { return 22 }
+  if (ic_process_arg(scan_join(folder,"/db","","",""),0) || ic_process_arg("--db-cluster",0) || ic_process_arg(langs,0)) { return 22 }
+  if (ic_process_arg("--source-root",0) || ic_process_arg(".",0) || ic_process_arg("--no-run-unnecessary-builds",0)) { return 22 }
+  if (ic_process_run("",request,0,timeout,repo(),0)) { return 22 }
+  let imported: i32 = 0
+  for i in 0..2 {
+    if ((i == 0 && js == 0) || (i == 1 && py == 0)) { continue }
+    let language: str = i ? "python" : "javascript"
+    let db: str = scan_join(folder,"/db/",language,"","")
+    if (i == 0 && ic_is_dir(db) == 0) { db = scan_join(folder,"/db/javascript-typescript","","","") }
+    if (i == 0 && ic_is_dir(db) == 0) { db = scan_join(folder,"/db/typescript","","","") }
+    if (ic_is_dir(db) == 0) { continue }
+    if (ic_process_tool("codeql") || ic_process_arg("database",0) || ic_process_arg("analyze",0) || ic_process_arg(db,0)) { return 22 }
+    let prefix: str = i ? "codeql/python-queries:codeql-suites/python-" : "codeql/javascript-queries:codeql-suites/javascript-"
+    if (ic_process_arg(scan_join(prefix,suite,".qls","",""),0) || ic_process_arg("--format=sarif-latest",0)) { return 22 }
+    if (ic_process_arg(scan_join("--output=",folder,"/",language,".sarif"),0) || ic_process_arg(i ? "--sarif-category=python" : "--sarif-category=javascript-typescript",0)) { return 22 }
+    if (ic_process_run("",request,0,timeout,repo(),0)) { return 22 }
+    let doc: i32 = load_doc(scan_join(folder,"/",language,".sarif",""))
+    let runs: i32 = field(doc,"runs")
+    if (kind_of[runs] != 91 || after[runs] == runs+1) { return 17 }
+    let j: i32 = runs+1
+    while (j < after[runs]) {
+      let rc: i32 = analysis_items(field(j,"results"),1)
+      if (rc) { return rc }
+      j = after[j]
+    }
+    imported += 1
+  }
+  imported ? 0 : 22
+}

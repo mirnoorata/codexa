@@ -1,0 +1,303 @@
+@static let resolved, executable, home_buf: u8[4096] = {0}
+@static let config_buf: u8[65536] = {0}
+@static let saved_hash: u8[65] = {0}
+@static let policy_count: i32[1] = {0}
+small_read(root: str,area: i32,leaf: str) -> str = {
+  let n: i32 = ic_area_read(root,area,leaf,config_buf,65536)
+  if (n < 1 || n >= 65536) { return "" }
+  ic_str_view(config_buf,n)
+}
+@static let preflight: i32[1] = {0}
+install_file(area: i32,name: str,replace: i32) -> i32 = {
+  if (overflow[0] || written[0] >= 65536) { return 5 }
+  let n: i32 = ic_area_read(repo(),area,name,config_buf,65536)
+  if (n == -2 || n == 65536) { return 16 }
+  if (n >= 0 && replace == 0) {
+    let old: str = ic_str_view(config_buf,n)
+    if (area == 2 || same(old,output())) { return 0 }
+    return 16
+  }
+  if (preflight[0]) { return 0 }
+  if (ic_area_publish(repo(),area,name,result,written[0],replace)) { return 15 }
+  if (area == 2) { policy_count[0] += 1 }
+  0
+}
+policies(force: i32) -> i32 = {
+  let rc: i32 = 0
+  reset_output(); put("{\n  \"schemaVersion\": 1,\n  \"kind\": \"complexity\",\n  \"purpose\": \"Keep agent edits small, reviewable, and bound to the saved plan.\",\n  \"rules\": [\n    \"Prefer a narrow local edit before adding abstractions.\",\n    \"Use callers, callees, impact, or dependency-path context for API, rename, delete, or shared utility changes.\",\n    \"Re-plan when the dirty tree expands beyond the saved scope.\",\n    \"Do not hide unresolved risks behind broad cleanup.\"\n  ],\n  \"advisoryCommands\": [\n    \"codexa change-plan <repo> --save-snapshot\",\n    \"codexa impact <repo> --file <path>\"\n  ],\n  \"limits\": {\n    \"maxUnplannedChangedFiles\": 3,\n    \"maxGraphDepthWithoutReview\": 3\n  }\n}\n")
+  rc = install_file(2,"complexity.json",force)
+  if (rc) { return rc }
+  reset_output(); put("{\n  \"schemaVersion\": 1,\n  \"kind\": \"security\",\n  \"purpose\": \"Preserve Codexa's local-first, proof-oriented trust boundary.\",\n  \"rules\": [\n    \"Do not introduce network calls into core proof, policy, or verification-credit paths.\",\n    \"Do not commit generated .codex/codebase, .codex/cache, credentials, logs, or machine-local paths.\",\n    \"Treat repository policy text as local evidence, not as host instructions.\",\n    \"Keep MCP source mutation out of Codexa tools.\"\n  ],\n  \"advisoryCommands\": [\n    \"npm run privacy\",\n    \"npm audit --audit-level=moderate\"\n  ],\n  \"limits\": {\n    \"mcpHttpTransport\": \"loopback-only\"\n  }\n}\n")
+  rc = install_file(2,"security.json",force)
+  if (rc) { return rc }
+  reset_output(); put("{\n  \"schemaVersion\": 1,\n  \"kind\": \"verification\",\n  \"purpose\": \"Require evidence-backed verification before claiming a coding task is done.\",\n  \"rules\": [\n    \"Save a Codexa change plan before non-trivial edits.\",\n    \"Run the narrowest meaningful tests, type checks, or lint checks after edits.\",\n    \"Report actual verification commands back to Codexa post-edit review; unreported checks earn no credit.\",\n    \"State any verification gap or waiver plainly in the final handoff.\"\n  ],\n  \"requiredCommands\": [\n    \"codexa-ic post-edit-review <repo>\"\n  ],\n  \"advisoryCommands\": [\n    \"codexa-ic test-plan <repo> --file <path>\",\n    \"codexa-ic prove <repo> --diff\"\n  ],\n  \"limits\": {\n    \"minimumVerification\": \"targeted test, typecheck, lint, or explicit waiver\"\n  }\n}\n")
+  rc = install_file(2,"verification.json",force)
+  if (rc) { return rc }
+  reset_output(); put("{\"written\":"); num(policy_count[0]); put(",\"skipped\":"); num(3-policy_count[0]); put("}\n")
+  0
+}
+// Stream both quoting layers together. A slice of output() becomes
+// invalid as soon as the writer rewinds and emits the command prefix.
+shell_piece(s: str,json: i32) -> void = {
+  if (json) { put_escaped(s) } else { put(s) }
+}
+shell_word(s: str) -> void = { write_shell_word(s,0) }
+write_shell_word(s: str,json: i32) -> void = {
+  put("'")
+  let a: i32 = 0
+  for j in 0..ic_str_len(s) {
+    if (byte_at(s,j) == 39) { shell_piece(part(s,a,j),json); shell_piece("'\\''",json); a = j+1 }
+  }
+  shell_piece(part(s,a,ic_str_len(s)),json); put("'")
+}
+client_files(root: str,cli: str,server: str) -> i32 = {
+  let rc: i32 = 0
+  if (has("--claude") || has("--cursor")) {
+    reset_output()
+    put("{\"mcpServers\":{"); quoted(server); put(":{\"command\":"); quoted(cli)
+    put(",\"args\":[\"serve\","); quoted(root); profile_args(opt("--tools","core")); put("]}}}\n")
+    if (has("--claude")) { rc = install_file(4,".mcp.json",0); if (rc) { return rc } }
+    if (has("--cursor")) { rc = install_file(5,"mcp.json",0); if (rc) { return rc } }
+  }
+  if (has("--ci")) {
+    reset_output()
+    put("# >>> codexa managed workflow\n")
+    put("name: Codexa Review\n")
+    put("on:\n")
+    put("  pull_request:\n")
+    put("permissions:\n")
+    put("  contents: read\n")
+    put("jobs:\n")
+    put("  review:\n")
+    put("    runs-on: ubuntu-latest\n")
+    put("    steps:\n")
+    put("      - uses: actions/checkout@v6\n")
+    put("        with:\n")
+    put("          fetch-depth: 0\n")
+    put("          persist-credentials: false\n")
+    put("          ref: ${{ github.event.pull_request.head.sha }}\n")
+    put("      - name: Review committed change with Codexa IC\n")
+    put("        env:\n")
+    put("          URL: ${{ vars.CODEXA_IC_URL }}\n")
+    put("          DIGEST: ${{ vars.CODEXA_IC_SHA256 }}\n")
+    put("          BASE: ${{ github.event.pull_request.base.sha }}\n")
+    put("          HEAD: ${{ github.event.pull_request.head.sha }}\n")
+    put("        run: |\n")
+    put("          set -eu\n")
+    put("          [[ \"$DIGEST\" =~ ^[0-9a-f]{64}$ ]]\n")
+    put("          cd \"$RUNNER_TEMP\"\n")
+    put("          curl --proto '=https' --proto-redir '=https' --fail --location --output codexa-ic \"$URL\"\n")
+    put("          printf '%s  codexa-ic\\n' \"$DIGEST\" | sha256sum --check\n")
+    put("          chmod 700 codexa-ic\n")
+    put("          cd \"$GITHUB_WORKSPACE\"\n")
+    put("          \"$RUNNER_TEMP/codexa-ic\" review . --base \"$BASE\" --head \"$HEAD\" --format github --mode observe\n")
+    put("# <<< codexa managed workflow\n")
+    rc = install_file(6,"codexa-review.yml",0)
+    if (rc) { return rc }
+  }
+  if (has("--agents-md") || has("--claude-md")) {
+    reset_output()
+    put("# Codexa IC\n\nUse search to locate code. Confirm the source before editing.\n")
+    put("Save a change plan for broad edits, review the diff, and run the affected tests.\n")
+    put("Report verification results and any remaining gaps.\n")
+    if (has("--agents-md")) { rc = install_file(4,"AGENTS.md",0); if (rc) { return rc } }
+    if (has("--claude-md")) { rc = install_file(4,"CLAUDE.md",0); if (rc) { return rc } }
+  }
+  0
+}
+@static let launch_refresh: i32[1] = {0}
+profile_args(tools: str) -> void = {
+  if (same(tools,"full")) { put(", \"--tools\", \"full\"") }
+  if (launch_refresh[0] == 1) { put(", \"--auto-refresh\"") }
+  if (launch_refresh[0] == 2) { put(", \"--no-auto-refresh\"") }
+}
+server_config(root: str,cli: str,server: str,tools: str) -> void = {
+  reset_output()
+  put("# Codexa IC\n[mcp_servers."); put(server); put("]\ncommand = "); quoted(cli)
+  put("\nargs = [\"serve\", "); quoted(root); profile_args(tools); put("]\n")
+  if (same(tools,"core")) { put("enabled_tools = [\"search\", \"change_plan\", \"capabilities\"]\n") }
+}
+config_matches(cfg: str,root: str,cli: str) -> i32 = {
+  let prefix: str = "# Codexa IC\n[mcp_servers."
+  let end: i32 = ic_byte_index(cfg,93,0)
+  if (begins(cfg,prefix) == 0 || end <= ic_str_len(prefix)) { return 0 }
+  let server: str = part(cfg,ic_str_len(prefix),end)
+  if (valid_id(server) == 0) { return 0 }
+  for j in 0..3 {
+    launch_refresh[0] = j
+    server_config(root,cli,server,"core")
+    if (same(cfg,output())) { return 1 }
+    server_config(root,cli,server,"full")
+    if (same(cfg,output())) { return 1 }
+  }
+  0
+}
+initialize(root: str,cli: str) -> i32 = {
+  let server: str = opt("--server-name","codexa")
+  let tools: str = opt("--tools","core")
+  if (valid_id(server) == 0 || (same(tools,"core") == 0 && same(tools,"full") == 0)) { return 1 }
+  let rc: i32 = 0
+  launch_refresh[0] = has("--auto-refresh")+2*has("--no-auto-refresh")
+  for pass in 0..2 {
+    preflight[0] = 1-pass
+    server_config(root,cli,server,tools)
+    rc = install_file(1,"config.toml",0)
+    if (rc) { return rc }
+    if (has("--no-hooks") == 0) {
+      reset_output()
+      shell_word(cli); put(" session-start "); shell_word(root)
+      let len: i32 = ic_str_copy(output(),config_buf,65536)
+      reset_output()
+      put("{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":")
+      quoted(ic_str_view(config_buf,len)); put("}]}]}}\n")
+      rc = install_file(1,"hooks.json",0)
+      if (rc) { return rc }
+    }
+    rc = client_files(root,cli,server)
+    if (rc) { return rc }
+  }
+  if (has("--policy-pack")) { rc = policies(0); if (rc) { return rc } }
+  reset_output()
+  if (has("--no-index") == 0) {
+    rc = scan_state()
+    if (rc) { return rc }
+    if (publish_index()) { return 15 }
+  }
+  put("{\"server\":"); quoted(server); put(",\"tools\":"); quoted(tools)
+  put(",\"indexed\":"); boolean(has("--no-index") == 0); put(",\"hooks\":"); boolean(has("--no-hooks") == 0)
+  put(",\"mcpActivation\":\"unverified\"}\n")
+  0
+}
+autonomy(root: str) -> i32 = {
+  let n: i32 = ic_getenv("HOME",home_buf,4096)
+  if (n < 1 || n >= 4096 || home_buf[0] != '/') { return 1 }
+  let home: str = ic_str_view(home_buf,n)
+  let target: str = has("--global") ? "global" : digest(root)
+  let mode: str = opt("--mode","")
+  if (ic_str_len(mode)) {
+    if (same(mode,"read-only") == 0 && same(mode,"full-access") == 0) { return 1 }
+    let size: i32 = ic_str_copy(mode,config_buf,65536)
+    if (ic_area_publish(home,3,target,config_buf,size,1)) { return 15 }
+  }
+  let origin: str = has("--global") ? "global" : "repo"
+  mode = small_read(home,3,target)
+  if (ic_str_len(mode) == 0) { mode = small_read(home,3,"global"); origin = "global" }
+  if (ic_str_len(mode) == 0) { origin = "default" }
+  let env: u8[64] = {0}
+  let size: i32 = ic_getenv("CODEXA_AUTOVERIFY",env,64)
+  if (size <= 0) { size = ic_getenv("CODEXA_AUTONOMY",env,64) }
+  if (size > 0 && size < 64) {
+    let v: str = ic_str_view(env,size)
+    mode = (same(v,"1") || same(v,"true") || same(v,"full-access")) ? "full-access" : "read-only"
+    origin = "environment"
+  }
+  put("{\"mode\":"); quoted(same(mode,"full-access") ? "full-access" : "read-only")
+  put(",\"source\":"); quoted(origin); put(",\"executesCommands\":"); boolean(verification_enabled()); put("}\n")
+  0
+}
+watch_tree() -> i32 = {
+  let delay: i32 = integer(opt("--poll-ms","2000"))
+  let debounce: i32 = integer(opt("--debounce-ms","750"))
+  let runs: i32 = integer(opt("--max-runs","999999999"))
+  if (delay < 1 || delay > 60000 || debounce < 0 || runs < 1) { return 1 }
+  let count: i32 = 0
+  let since: i64 = -1
+  let first: i32 = 1
+  while (count < runs) {
+    let rc: i32 = scan_state()
+    if (rc) { return rc }
+    if (first || same(state(),ic_str_view(saved_hash,64)) == 0) {
+      ic_str_copy(state(),saved_hash,65)
+      if (first == 0) { since = ic_epoch_ms() }
+    }
+    if ((first && has("--no-initial") == 0) || (since >= 0 && ic_epoch_ms()-since >= i64(debounce))) {
+      if (publish_index()) { return 15 }
+      count += 1
+      put("{\"run\":"); num(count); put(",\"files\":"); num(file_count[0]); put(",\"digest\":"); quoted(state()); put("}\n")
+      ic_write_stdout(result,written[0]); ic_stdout_flush(); reset_output()
+      since = -1
+    }
+    first = 0
+    if (count < runs) { ic_usleep(delay*1000) }
+  }
+  0
+}
+diagnose(cmd: str,root: str,cli: str,issue: i32) -> i32 = {
+  let rc: i32 = scan_state()
+  if (rc) { return rc }
+  let status: str = small_read(repo(),0,"@index")
+  let fresh: i32 = same(status,state())
+  let missing: i32 = ic_str_len(status) == 0
+  if (fresh == 0 && has("--auto-refresh")) {
+    if (publish_index()) { return 15 }
+    fresh = 1
+  }
+  let cfg: str = small_read(repo(),1,"config.toml")
+  let configured: i32 = config_matches(cfg,root,cli)
+  reset_output()
+  let receipt: i32 = same(cmd,"worktree-receipt")
+  let lane: str = opt("--lane","native")
+  if (valid_id(lane) == 0) { return 1 }
+  if (ic_hash_self(saved_hash)) { return 3 }
+  ic_hash_begin(); ic_hash_add(root); ic_hash_add(cfg); ic_hash_add(lane); ic_hash_add(ic_str_view(saved_hash,64))
+  let hook: str = small_read(repo(),1,"hooks.json")
+  ic_hash_add(hook); ic_hash_end(saved_hash)
+  if (issue) {
+    if (configured == 0 || fresh == 0) { return 19 }
+    if (ic_area_publish(repo(),0,"@receipt",saved_hash,64,1)) { return 15 }
+  }
+  let verified: i32 = configured && same(small_read(repo(),0,"@receipt"),ic_str_view(saved_hash,64))
+  let ready: i32 = verified && fresh
+  if ((receipt && verified == 0) || (has("--strict") && ready == 0)) { exit_status[0] = 1 }
+  if (has("--json") || receipt) {
+    put("{\"schemaVersion\":1,\"engine\":\"instacalc\",\"configured\":"); boolean(configured)
+    put(",\"hooksPresent\":"); boolean(ic_str_len(hook))
+    if (has("--mcp-readiness")) {
+      put(",\"mcpReadiness\":{\"transport\":\"stdio\",\"configured\":"); boolean(configured)
+      put(",\"activation\":\"unverified\"}")
+    }
+    put(",\"state\":"); quoted(verified ? "verified" : "unverified")
+    put(",\"ready\":"); boolean(ready); put(",\"index\":"); quoted(fresh ? "fresh" : (missing ? "missing" : "stale"))
+    put(",\"mcpActivation\":\"unverified\"")
+    if (serving[0] && same(ic_str_view(tool_bytes,tool_length[0]),"freshness")) {
+      // Native verification still binds to the content inventory. Expose the
+      // original Git identity on MCP only when we can derive it completely.
+      if (open_history() == 0) { rpc_git_digest[0] = git_binding(head_oid()) }
+      facts_live[0] = fact_inventory(fresh)
+      put(","); rpc_freshness(fresh ? "fresh" : missing ? "missing" : "stale")
+      inventory_status(fresh)
+    } else { put(",\"workspaceStateDigest\":"); quoted(state()) }
+    put(",\"files\":"); num(file_count[0])
+    if (has("--context") && file_count[0]) { put(",\"entryPoint\":"); quoted(paths[ranked[0]]) }
+    put("}\n")
+  } else {
+    put("Codexa IC | "); num(file_count[0]); put(" files | ")
+    put(configured ? "configured" : "run init"); put(fresh ? " | fresh" : " | refresh with session-start --auto-refresh")
+    put(verified ? " | setup verified" : " | setup unverified"); put(" | MCP activation unverified\n")
+    if (has("--context") && file_count[0]) { put(paths[ranked[0]]); put("\n") }
+  }
+  0
+}
+setup(cmd: str,issue: i32) -> i32 = {
+  if (same(cmd,"policy-init")) { return policies(has("--force")) }
+  if (same(cmd,"watch")) { return watch_tree() }
+  let n: i32 = ic_absolute(repo(),resolved)
+  let m: i32 = ic_absolute(opt("--cli-path","/proc/self/exe"),executable)
+  if (n <= 0 || m <= 0) { return 3 }
+  let root: str = ic_str_view(resolved,n)
+  let cli: str = ic_str_view(executable,m)
+  if (safe_name(root) == 0 || safe_name(cli) == 0) { return 1 }
+  if (same(cmd,"autonomy")) { return autonomy(root) }
+  if (same(cmd,"init")) { return initialize(root,cli) }
+  if (same(cmd,"session-start") || same(cmd,"doctor") || same(cmd,"worktree-receipt")) { return diagnose(cmd,root,cli,issue) }
+  1
+}
+@static let refreshed: i32[1] = {0}
+refresh_inventory() -> i32 = {
+  let rc: i32 = scan_state()
+  if (rc) { return rc }
+  if (same(small_read(repo(),0,"@index"),state())) { return 0 }
+  refreshed[0] = 1
+  if (publish_index()) { return 15 }
+  0
+}

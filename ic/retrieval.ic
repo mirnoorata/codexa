@@ -1,0 +1,97 @@
+// ASCII only. The host applies Unicode case folding before crossing this
+// boundary for non-ASCII inputs. At most one space per input byte is added.
+normalize(src: const u8[], n: i32, dst: u8[], cap: i32) -> i32 = {
+  let pos: i32 = 0
+  let gap: i32 = 0
+  let camel: i32 = 0
+  for i in 0..n {
+    let c: i32 = i32(src[i])
+    let upper: i32 = (c >= 65 && c <= 90) ? 1 : 0
+    let lower: i32 = ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) ? 1 : 0
+    if (upper + lower == 0) {
+      gap = 1
+    } else {
+      if (pos > 0 && (gap == 1 || (camel == 1 && upper == 1))) {
+        if (pos >= cap) { return -1 }
+        dst[pos] = u8(32)
+        pos += 1
+      }
+      if (pos >= cap) { return -1 }
+      dst[pos] = u8(c + 32 * upper)
+      pos += 1
+      gap = 0
+    }
+    camel = lower
+  }
+  pos
+}
+
+// Return 2 for a complete token, 1 for a substring, 0 for a miss.
+match_term(text: const u8[], n: i32, words: const u8[], start: i32, end: i32) -> i32 = {
+  let width: i32 = end - start
+  let hit: i32 = 0
+  if (width <= 0 || width > n) { return 0 }
+  for i in 0..(n - width + 1) {
+    if (text[i] != words[start]) { continue }
+    let j: i32 = 1
+    while (j < width && text[i+j] == words[start+j]) { j += 1 }
+    if (j == width) {
+      if ((i == 0 || text[i-1] == ' ') && (i+width == n || text[i+width] == ' ')) { return 2 }
+      hit = 1
+    }
+  }
+  hit
+}
+
+// The host passes the sorted, stop-word-filtered expanded query vocabulary.
+score(text: const u8[], n: i32, query: const u8[], q: i32, terms: const u8[], m: i32) -> f64 = {
+  if (n == 0 || q == 0) { return 0.0 }
+  if (match_term(text, n, query, 0, q) > 0) {
+    if (n == q) { return 14.0 }
+    return 10.0
+  }
+  let exact: i32 = 0
+  let partial: i32 = 0
+  let count: i32 = 0
+  let start: i32 = 0
+  while (start < m) {
+    let end: i32 = start
+    while (end < m && terms[end] != ' ') { end += 1 }
+    let hit: i32 = match_term(text, n, terms, start, end)
+    if (hit == 2) { exact += 1 }
+    if (hit > 0 && end-start >= 4) { partial += 1 }
+    count += 1
+    start = end + 1
+  }
+  if (exact > 0) {
+    let points: i32 = 2 * exact
+    if (exact == count) { points += 2 }
+    return (points > 9) ? 9.0 : f64(points)
+  }
+  (partial > 4) ? 6.0 : f64(partial) * 1.5
+}
+
+bm25(tf: f64, df: f64, docs: f64, len: f64, avg: f64) -> f64 = {
+  let k: f64 = 1.2
+  let b: f64 = 0.72
+  let idf: f64 = log(1.0 + (docs - df + 0.5) / (df + 0.5))
+  idf * ((tf * (k + 1.0)) / (tf + k * (1.0 - b + b * (len / avg))))
+}
+
+reciprocal(weight: f64, position: f64) -> f64 = {
+  (weight * 100.0) / (60.0 + position + 1.0)
+}
+
+// The query is normalized once per request. Keep the reference order of
+// operations for the document so scores near the inclusion cutoff agree.
+similarity(query: const f64[], doc: const f64[], n: i32) -> f64 = {
+  let squared: f64 = 0.0
+  for i in 0..n { squared += doc[i] * doc[i] }
+  let norm: f64 = sqrt(squared)
+  let result: f64 = 0.0
+  for j in 0..n {
+    let value: f64 = (norm > 0.0) ? doc[j] / norm : doc[j]
+    result += query[j] * value
+  }
+  result
+}

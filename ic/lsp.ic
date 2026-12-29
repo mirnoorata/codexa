@@ -1,0 +1,203 @@
+// Read-only LSP assist. Only CLI/server startup and owner environment can
+// enable this. Repository files and MCP arguments never select executables.
+@static let lsp_timeout, lsp_max: i32[1] = {0}
+@static let packet, lsp_env: u8[65536] = {0}
+@static let uri_bytes: u8[16384] = {0}
+@static let assistance: u8[1048576] = {0}
+@static let assist_size: i32[1] = {0}
+@static let response_bytes: u8[262144] = {0}
+@static let answer: str[4] = {""}
+source_language(path: str) -> str = {
+  if (ends(path,".ts") || ends(path,".tsx") || ends(path,".mts") || ends(path,".cts")) { return "typescript" }
+  if (ends(path,".js") || ends(path,".jsx") || ends(path,".mjs") || ends(path,".cjs")) { return "javascript" }
+  if (ends(path,".py")) { return "python" }
+  if (ends(path,".ic")) { return "instacalc" }
+  if (ends(path,".go")) { return "go" }
+  if (ends(path,".rs")) { return "rust" }
+  if (ends(path,".java")) { return "java" }
+  ""
+}
+accepts_language(path: str) -> i32 = {
+  let lang: str = opt("--language","")
+  ic_str_len(lang) == 0 || same(lang,source_language(path)) || (same(lang,"ic") && ends(path,".ic"))
+}
+// The client may narrow server startup permissions and resource limits.
+lsp_fields(doc: i32) -> i32 = {
+  if (doc < 0) {
+    put("\"lsp\":{\"type\":\"boolean\"},\"lspTimeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60000},\"lspMaxFiles\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12},")
+    return 0
+  }
+  let count: i32 = 0
+  let flag: i32 = field(doc,"lsp")
+  if (flag) {
+    if (same(raw[flag],"false")) { lsp_timeout[0] = 0 }
+    else if (same(raw[flag],"true") == 0 || lsp_timeout[0] == 0) { return -1 }
+    count += 1
+  }
+  let ms: i32 = rpc_number(field(doc,"lspTimeoutMs"),0,60000)
+  let files: i32 = rpc_number(field(doc,"lspMaxFiles"),0,12)
+  if (ms < 0 || files < 0) { return -1 }
+  if (ms) { count += 1; if (ms < lsp_timeout[0]) { lsp_timeout[0] = ms } }
+  if (files) { count += 1; if (files < lsp_max[0]) { lsp_max[0] = files } }
+  count
+}
+environment(key: str) -> str = {
+  let n: i32 = ic_getenv(key,lsp_env,65536)
+  (n > 0 && n < 65536) ? ic_str_view(lsp_env,n) : ""
+}
+configure_lsp() -> i32 = {
+  if (has("--lsp") == 0 && same(environment("CODEXA_LSP"),"1") == 0) { return 0 }
+  let ms: str = environment("CODEXA_LSP_TIMEOUT_MS")
+  lsp_timeout[0] = integer(opt("--lsp-timeout-ms",ic_str_len(ms) ? ms : "5000"))
+  let files: str = environment("CODEXA_LSP_MAX_FILES")
+  lsp_max[0] = integer(opt("--lsp-max-files",ic_str_len(files) ? files : "3"))
+  lsp_timeout[0] < 1 || lsp_timeout[0] > 60000 || lsp_max[0] < 1 || lsp_max[0] > 12
+}
+uri_encode(s: str) -> void = {
+  let digits: str = "0123456789ABCDEF"
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if (ident(c) || c == '/' || c == '-' || c == '.' || c == '~') { put(part(s,i,i+1)) }
+    else { put("%"); put(part(digits,c/16,c/16+1)); put(part(digits,c%16,c%16+1)) }
+  }
+}
+capture_reply(index: i32,s: str) -> void = {
+  let pos: i32 = index*65536
+  ic_copy_at(response_bytes,pos,s)
+  answer[index] = part(ic_str_view(response_bytes,pos+ic_str_len(s)),pos,pos+ic_str_len(s))
+}
+exchange(expected: str,slot: i32,uri: str) -> i32 = {
+  if (overflow[0] || ic_send_frame(output())) { return 1 }
+  reset_output()
+  if (ic_str_len(expected) == 0) { return 0 }
+  for k in 0..64 {
+    let n: i32 = ic_read_frame(packet,65536)
+    if (n <= 0) { return 1 }
+    let doc: i32 = document(ic_str_view(packet,n))
+    if (same(prop(doc,"jsonrpc"),"2.0") == 0) { return 1 }
+    let method: str = prop(doc,"method")
+    let id: i32 = field(doc,"id")
+    if (ic_str_len(method)) {
+      let params: i32 = field(doc,"params")
+      let d: i32 = field(params,"diagnostics")
+      if (same(method,"textDocument/publishDiagnostics") && same(prop(params,"uri"),uri) && kind_of[d] == 91) { capture_reply(3,raw[d]) }
+      if (id) {
+        put("{\"jsonrpc\":\"2.0\",\"id\":"); put(raw[id]); put(",\"result\":null}")
+        if (ic_send_frame(output())) { return 1 }
+        reset_output()
+      }
+      continue
+    }
+    if (same(raw[id],expected)) {
+      let res: i32 = field(doc,"result")
+      if (slot == -2) { return 0 }
+      if (slot < 0) { return kind_of[res] != 123 }
+      if (kind_of[res] == 91 || kind_of[res] == 123) { capture_reply(slot,raw[res]) }
+      else if (same(raw[res],"null") == 0) { return 1 }
+      return 0
+    }
+  }
+  1
+}
+lsp_requests(id: i32,lang: str,symbol: i32) -> i32 = {
+  let n: i32 = ic_absolute(repo(),resolved)
+  let len: i32 = read_source(id)
+  if (n <= 0 || len < 0 || clean_text(ic_str_view(source,len)) == 0) { return 1 }
+  put("file://"); uri_encode(ic_str_view(resolved,n))
+  let base: i32 = written[0]
+  if (n > 1) { put("/") }
+  uri_encode(paths[id])
+  if (written[0] >= 16384) { return 1 }
+  let uri: str = ic_str_view(uri_bytes,ic_str_copy(output(),uri_bytes,16384))
+  reset_output()
+  put("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"capabilities\":{},\"rootUri\":")
+  quoted(part(uri,0,base)); put("}}")
+  if (exchange("1",-1,uri)) { return 1 }
+  put("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+  if (exchange("",0,uri)) { return 1 }
+  put("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":")
+  quoted(uri); put(",\"version\":1,\"languageId\":"); quoted(lang); put(",\"text\":"); quoted(ic_str_view(source,len)); put("}}}")
+  if (exchange("",0,uri)) { return 1 }
+  let col: i32 = 0
+  if (symbol) {
+    let row: i32 = 1
+    let at: i32 = 0
+    while (at < len && row < line_no[id]) { if (source[at] == 10) { row += 1 }; at += 1 }
+    if (line_no[id] < 1 || byte_column[id] < 1 || at+byte_column[id]-1 > len) { return 1 }
+    for j in at..(at+byte_column[id]-1) {
+      if ((source[j] & 192) != 128) { col += 1 }
+      if (source[j] >= 240) { col += 1 }
+    }
+  }
+  for i in 0..(symbol ? 3 : 1) {
+    let number: str = (i == 0) ? "2" : ((i == 1) ? "3" : "4")
+    put("{\"jsonrpc\":\"2.0\",\"id\":"); put(number); put(",\"method\":\"textDocument/")
+    put((i == 0) ? "documentSymbol" : ((i == 1) ? "definition" : "references"))
+    put("\",\"params\":{\"textDocument\":{\"uri\":"); quoted(uri); put("}")
+    if (i) {
+      put(",\"position\":{\"line\":"); num(line_no[id]-1); put(",\"character\":"); num(col); put("}")
+      if (i == 2) { put(",\"context\":{\"includeDeclaration\":true}") }
+    }
+    put("}}")
+    if (exchange(number,i,uri)) { return 1 }
+  }
+  put("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}")
+  if (exchange("5",-2,uri) == 0) {
+    put("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    exchange("",0,uri)
+  }
+  0
+}
+lsp_run(id: i32,lang: str,symbol: i32) -> i32 = {
+  let ts: i32 = same(lang,"typescript")
+  let py: i32 = same(lang,"python")
+  let cmd: str = environment(py ? "CODEXA_LSP_PYTHON_COMMAND" : (ts ? "CODEXA_LSP_TYPESCRIPT_COMMAND" : "CODEXA_LSP_JAVASCRIPT_COMMAND"))
+  if (py == 0 && ts == 0 && ic_str_len(cmd) == 0) { ts = 1; cmd = environment("CODEXA_LSP_TYPESCRIPT_COMMAND") }
+  let discover_server: i32 = ic_str_len(cmd) == 0
+  if (discover_server) {
+    if (py) {
+      if (ic_process_tool("basedpyright-langserver") && ic_process_tool("pyright-langserver")) { return 1 }
+    } else if (ic_process_tool("typescript-language-server")) { return 1 }
+    if (ic_process_arg("--stdio",0)) { return 1 }
+  } else if (begins(cmd,"/") == 0 || ic_process_arg(cmd,1)) { return 1 }
+  let argv: str = environment(py ? "CODEXA_LSP_PYTHON_ARGS_JSON" : (ts ? "CODEXA_LSP_TYPESCRIPT_ARGS_JSON" : "CODEXA_LSP_JAVASCRIPT_ARGS_JSON"))
+  if (discover_server == 0 && ic_str_len(argv)) {
+    let doc: i32 = document(argv)
+    if (kind_of[doc] != 91) { return 1 }
+    for i in (doc+1)..after[doc] { if (kind_of[i] != 34 || ic_process_arg(value[i],0)) { return 1 } }
+  }
+  let budget: i32 = helper_timeout(lsp_timeout[0])
+  if (budget == 0 || ic_stdio_open(repo(),budget)) { return 1 }
+  let rc: i32 = lsp_requests(id,lang,symbol)
+  ic_stdio_close()
+  rc
+}
+lsp_assist(origin: i32,symbol: i32,count: i32) -> void = {
+  let old: i32 = used[0]
+  ic_copy_at(alias_saved,0,ic_str_view(decoded,old))
+  assist_size[0] = 0
+  let done: i32 = 0
+  for i in 0..count {
+    if (done >= lsp_max[0]) { break }
+    let id: i32 = origin >= 0 ? origin : ranked[i]
+    let path: str = paths[id]
+    let lang: str = source_language(path)
+    if (same(lang,"javascript") == 0 && same(lang,"typescript") == 0 && same(lang,"python") == 0) { continue }
+    for k in 0..4 { answer[k] = "[]" }
+    reset_output()
+    ic_save_tool()
+    let rc: i32 = lsp_run(id,lang,symbol)
+    ic_restore_tool()
+    reset_output()
+    if (done) { put(",") }
+    put("{\"enabled\":true,\"file\":"); quoted(path); put(",\"language\":"); quoted(lang)
+    put(",\"status\":"); quoted(rc ? "unavailable" : "ok")
+    put(",\"documentSymbols\":"); put(answer[0]); put(",\"definitions\":"); put(answer[1])
+    put(",\"references\":"); put(answer[2]); put(",\"diagnostics\":"); put(answer[3]); put("}")
+    if (assist_size[0]+written[0] >= 1048576) { break }
+    ic_buf_str(assistance,assist_size,1048576,output())
+    done += 1
+  }
+  ic_copy_at(decoded,0,ic_str_view(alias_saved,old)); used[0] = old
+  reset_output()
+}

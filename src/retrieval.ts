@@ -1,3 +1,4 @@
+import { instacalc } from "./instacalc.js";
 import path from "node:path";
 import { isTestPath, moduleNameForPath } from "./language.js";
 import { semanticLaneEntriesForQuery, type SemanticQueryOptions, type SemanticRetrievalSummary } from "./semantic-retrieval.js";
@@ -112,7 +113,6 @@ export interface RetrievalResult {
 
 interface Document {
   file: FileFact;
-  terms: string[];
   termCounts: Map<string, number>;
   reasonsByTerm: Map<string, Set<string>>;
   length: number;
@@ -295,14 +295,25 @@ function buildDocuments(index: CodexaIndex): Document[] {
   const usagesByPath = groupByPath(index.usageSites);
   const importsByPath = groupByPath(index.imports);
   const risksByPath = groupByPath(index.risks);
+  // A repository repeats the same symbol names and usage kinds many times.
+  // Scope this cache to one build and exclude long snippets.
+  const tokenCache = new Map<string, string[]>();
+  const tokensFor = (value: string) => {
+    if (value.length > 128) return tokenize(value);
+    const cached = tokenCache.get(value);
+    if (cached) return cached;
+    const tokens = tokenize(value);
+    if (tokenCache.size < 8192) tokenCache.set(value, tokens);
+    return tokens;
+  };
   return index.files.map((file) => {
     const reasonsByTerm = new Map<string, Set<string>>();
-    const terms: string[] = [];
+    const termCounts = new Map<string, number>();
+    let length = 0;
     const add = (value: string, reason: string, weight = 1) => {
-      for (const term of tokenize(value)) {
-        for (let i = 0; i < weight; i += 1) {
-          terms.push(term);
-        }
+      for (const term of tokensFor(value)) {
+        termCounts.set(term, (termCounts.get(term) ?? 0) + weight);
+        length += weight;
         const reasons = reasonsByTerm.get(term) ?? new Set<string>();
         reasons.add(reason);
         reasonsByTerm.set(term, reasons);
@@ -335,11 +346,7 @@ function buildDocuments(index: CodexaIndex): Document[] {
       add(risk.signal, `risk ${risk.signal}`, 2);
       add(risk.reason, `risk ${risk.signal}`);
     }
-    const termCounts = new Map<string, number>();
-    for (const term of terms) {
-      termCounts.set(term, (termCounts.get(term) ?? 0) + 1);
-    }
-    return { file, terms, termCounts, reasonsByTerm, length: Math.max(1, terms.length) };
+    return { file, termCounts, reasonsByTerm, length: Math.max(1, length) };
   });
 }
 
@@ -373,8 +380,12 @@ function scoreDocument(
     }
     matchedTerms.push(term);
     const df = docFreq.get(term) ?? 0;
-    const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
-    score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc.length / avgLength))));
+    if (instacalc) {
+      score += instacalc.bm25(tf, df, docCount, doc.length, avgLength);
+    } else {
+      const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+      score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc.length / avgLength))));
+    }
     for (const reason of doc.reasonsByTerm.get(term) ?? []) {
       reasons.add(reason);
     }
@@ -636,7 +647,7 @@ function fuseLaneRankings(index: CodexaIndex, lanes: Array<[RetrievalLane, LaneE
           matchedTerms: [],
           lanes: {}
         } satisfies RetrievalMatch & { rawScore: number });
-      const reciprocal = (LANE_WEIGHTS[lane] * 100) / (60 + indexInLane + 1);
+      const reciprocal = instacalc?.reciprocal(LANE_WEIGHTS[lane], indexInLane) ?? (LANE_WEIGHTS[lane] * 100) / (60 + indexInLane + 1);
       existing.score += reciprocal;
       existing.rawScore += entry.score * LANE_WEIGHTS[lane];
       existing.lanes[lane] = (existing.lanes[lane] ?? 0) + entry.score;
@@ -774,7 +785,7 @@ function intentBoost(file: FileFact, intents: TaskIntent[]): number {
 function documentFrequency(docs: Document[]): Map<string, number> {
   const result = new Map<string, number>();
   for (const doc of docs) {
-    for (const term of new Set(doc.terms)) {
+    for (const term of doc.termCounts.keys()) {
       result.set(term, (result.get(term) ?? 0) + 1);
     }
   }

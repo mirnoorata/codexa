@@ -32,7 +32,9 @@ const CALL_SKIP = new Set([
 ]);
 
 export function extractShallowSource(ctx: ExtractContext): void {
-  if (ctx.language === "rust") {
+  if (ctx.language === "instacalc") {
+    extractInstacalc(ctx);
+  } else if (ctx.language === "rust") {
     extractRust(ctx);
   } else if (ctx.language === "go") {
     extractGo(ctx);
@@ -42,7 +44,35 @@ export function extractShallowSource(ctx: ExtractContext): void {
 }
 
 export function supportsShallowSourceExtraction(language: ExtractContext["language"]): boolean {
-  return language === "rust" || language === "go" || language === "java";
+  return language === "instacalc" || language === "rust" || language === "go" || language === "java";
+}
+
+// Read declarations as data. Never run the IC compiler or expand macros
+// from an indexed project. Keep offsets aligned with the original source.
+function extractInstacalc(ctx: ExtractContext): void {
+  const state: CommentState = { blockComment: false, rawBacktickString: false, textBlockString: false };
+  for (const line of sourceLines(ctx.sourceText)) {
+    const code = stripComments(line.text, state);
+    const use = /^\s*@use\s+"([^"]+)"/u.exec(code);
+    if (use) {
+      addImport(ctx, line.start, line.start + use[0].length, use[1]);
+      continue;
+    }
+    const declaration = /^\s*([a-zA-Z_]\w*)\s*\([^)]*\)\s*->\s*\w+(?:\[\])?\s*=/u.exec(code);
+    if (declaration) {
+      const name = declaration[1];
+      const start = line.start + code.indexOf(name);
+      addSymbol(ctx, start, start + name.length, name, name, "function", true);
+    }
+    const offset = declaration?.[0].length ?? 0;
+    const body = maskStringLiterals(code.slice(offset));
+    for (const match of body.matchAll(/\b([a-zA-Z_]\w*)\s*\(/gu)) {
+      const name = match[1];
+      if (CALL_SKIP.has(name) || /^(?:i32|i64|f32|f64|u8|u32|bool)$/u.test(name)) continue;
+      const start = line.start + offset + match.index;
+      addUsage(ctx, start, start + name.length, name, "call", code.trim());
+    }
+  }
 }
 
 function extractRust(ctx: ExtractContext): void {

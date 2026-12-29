@@ -1,0 +1,279 @@
+// One call produces several independently addressable observations.
+// Keep the parsed response alive until the last row has been serialized.
+@static let view_symbols, view_doc, allow_topics: i32[1] = {0}
+@static let view_symbol_id, view_symbol_path: str[16] = {""}
+@static let view_file_ids: u8[256] = {0}
+@static let view_call: u8[65] = {0}
+@static let view_key_buf: u8[256] = {0}
+@static let view_ref_order: i32[16] = {0}
+view_symbol(path: str,id: str) -> void = {
+  let n: i32 = view_symbols[0]
+  if (n >= 16 || valid_short_hash(id) == 0) { return }
+  let found: i32 = 0
+  for i in 0..view_count[0] { if (same(path,view_files[i])) { found = 1; break } }
+  if (found == 0) { return }
+  let j: i32 = n
+  while (j > 0 && compare_path(id,view_symbol_id[j-1]) < 0) {
+    view_symbol_id[j] = view_symbol_id[j-1]; view_symbol_path[j] = view_symbol_path[j-1]
+    j -= 1
+  }
+  if (j && same(id,view_symbol_id[j-1])) {
+    for k in j..n { view_symbol_id[k] = view_symbol_id[k+1]; view_symbol_path[k] = view_symbol_path[k+1] }
+    return
+  }
+  view_symbol_id[j] = id; view_symbol_path[j] = path; view_symbols[0] += 1
+}
+view_symbol_list(arr: i32) -> void = {
+  if (kind_of[arr] != 91) { return }
+  let i: i32 = arr+1
+  while (i < after[arr] && view_symbols[0] < 16) {
+    view_symbol(prop(i,"path"),prop(i,"id")); i = after[i]
+  }
+}
+view_file_id(i: i32) -> str = { part(ic_str_view(view_file_ids,256),i*16,i*16+16) }
+@static let view_test: i32[16] = {0}
+@static let view_tests: i32[1] = {0}
+view_capture(tool: str,doc: i32) -> void = {
+  view_tests[0] = 0
+  view_doc[0] = doc; view_symbols[0] = 0
+  let symbol: i32 = field(doc,"symbol")
+  view_symbol(prop(symbol,"path"),prop(symbol,"id"))
+  view_symbol_list(field(doc,"symbols"))
+  let groups: i32 = field(doc,"symbolsByFile")
+  let key: u8[512] = {0}
+  let sha: u8[41] = {0}
+  ic_copy_at(key,0,"file")
+  for i in 0..view_count[0] {
+    let path: str = view_files[i]
+    view_test[i] = report_view(tool) && plan_test(path)
+    if (view_test[i]) { view_tests[0] += 1 }
+    ic_copy_at(key,5,path); ic_sha1_text(ic_str_view(key,5+ic_str_len(path)),sha)
+    let id: str = ic_str_view(sha,16)
+    ic_copy_at(view_file_ids,i*16,id)
+    let j: i32 = i
+    while (j) {
+      let prev: i32 = view_ref_order[j-1]
+      if (view_test[i] > view_test[prev] || (view_test[i] == view_test[prev] && compare_path(id,view_file_id(prev)) >= 0)) { break }
+      view_ref_order[j] = view_ref_order[j-1]; j -= 1
+    }
+    view_ref_order[j] = i
+    view_symbol_list(field(groups,path))
+    if (same(tool,"change_plan") && facts_live[0]) {
+      let f: i32 = file_id(path)
+      let next: i32 = f >= 0 ? fact_first_symbol[f] : 0
+      while (next && view_symbols[0] < 16) {
+        let raw_id: str = fact_id[next-1]
+        if (ic_str_len(raw_id) == 18) { view_symbol(path,part(raw_id,1,17)) }
+        next = fact_next_symbol[next-1]
+      }
+    }
+  }
+  let pos: i32[1] = {0}
+  ic_buf_i64(key,pos,512,ic_clock_ns())
+  ic_hash_begin(); ic_hash_add(view_session()); ic_hash_add(tool); ic_hash_add(ic_str_view(key,pos[0])); ic_hash_end(view_call)
+}
+view_topic() -> str = {
+  if (allow_topics[0] == 0) { return "" }
+  let text: str = opt("--task","")
+  if (ic_str_len(text) > 500 || ic_str_indexof(text,rpc_checkout()) >= 0) { return "" }
+  text
+}
+view_extra(tool: str,kind: str) -> i32 = {
+  same(tool,"post_edit_review") && same(kind,"viewed") == 0
+}
+view_path(i: i32) -> str = {
+  prop(field(view_doc[0],i ? "snapshotLoad" : "outcome"),"path")
+}
+view_key(tool: str,task: str,kind: str) -> str = {
+  let doc: i32 = view_doc[0]
+  let sha: u8[41] = {0}
+  written[0] = 0
+  if (same(kind,"viewed")) {
+    put("viewed-refs"); id_separator()
+    for j in 0..view_count[0] {
+      let i: i32 = view_ref_order[j]
+      if (j) { put("\n") }
+      put(view_test[i] ? "test:" : "file:"); put(view_file_id(i)); put(":"); put(view_files[i]); put(":::")
+    }
+    for i in 0..view_symbols[0] {
+      put("\nsymbol:"); put(view_symbol_id[i]); put(":"); put(view_symbol_path[i]); put(":::")
+    }
+  } else if (same(tool,"test_plan")) {
+    put("test-plan"); id_separator()
+    view_test_paths(0); id_separator()
+    for j in 0..view_count[0] { if (j) { put("\n") }; put(view_files[j]) }
+  } else if (same(tool,"proof_card")) {
+    put("proof-card"); id_separator(); put(prop(doc,"task")); id_separator()
+    let verify: i32 = field(doc,"verification")
+    let artifacts: i32 = field(field(verify,"artifacts"),"accepted")
+    let j: i32 = artifacts+1
+    while (j < after[artifacts]) {
+      if (j > artifacts+1) { put("\n") }
+      put(prop(j,"id")); j = after[j]
+    }
+    id_separator(); num(view_covered(field(field(verify,"reported"),"ledger")))
+    id_separator(); num(view_array_count(field(doc,"gaps")))
+  } else {
+    put(same(kind,"decision") ? "post-edit-decision" : "post-edit-review")
+    id_separator(); put(prop(doc,"task")); id_separator(); put(prop(doc,"verdict")); id_separator()
+    // Keys identify the reviewed source scope. Storage paths belong to
+    // the evidence and must not create a new decision on every retry.
+    for j in 0..view_count[0] { if (j) { put("\n") }; put(view_files[j]) }
+  }
+  // The journal stores only 16 paths. Preserve the full report identity
+  // when a target or test falls outside the stored scope.
+  if (same(tool,"test_plan") && (view_count[0] == 16 || view_array_count(field(doc,"tests")) > view_tests[0] || view_array_count(field(doc,"targetFiles")) > view_count[0]-view_tests[0])) {
+    id_separator(); put(raw[field(doc,"targetFiles")])
+    let tests: i32 = field(doc,"tests")
+    let row: i32 = tests+1
+    while (row < after[tests]) { id_separator(); put(prop(row,"path")); row = after[row] }
+  }
+  ic_sha1_text(output(),sha); written[0] = 0
+  put(kind); put(":"); put(tool); put(":")
+  if (same(tool,"change_plan") && same(kind,"viewed") == 0 && ic_str_len(task)) { put(task) }
+  else { put(ic_str_view(sha,16)) }
+  ic_copy_at(view_key_buf,0,output())
+  let key: str = ic_str_view(view_key_buf,written[0])
+  written[0] = 0
+  put("session-memory-entry"); id_separator(); put(view_session()); id_separator()
+  put(task); id_separator(); put(kind); id_separator(); put(key)
+  ic_sha1_text(output(),view_identity); written[0] = 0
+  key
+}
+view_snapshot(stamp: str) -> void = {
+  put(",\"indexedAt\":")
+  if (facts_live[0] && graph_source[0] == 1) { put(fact_stamp[0]); put(",\"snapshotId\":"); put(fact_snapshot[0]) }
+  else {
+    quoted(symbol_stamp_n[0] ? ic_str_view(symbol_stamp,symbol_stamp_n[0]) : stamp)
+    put(",\"snapshotId\":"); quoted(part(state(),0,16))
+  }
+}
+view_evidence(tool: str,task: str,stamp: str) -> void = {
+  let call: str = ic_str_view(view_call,32)
+  let sha: u8[41] = {0}
+  let start: i32 = written[0]
+  put("session-memory-evidence"); id_separator(); put(ic_str_view(view_identity,16)); id_separator()
+  put("mcp_tool"); id_separator(); put(tool); id_separator(); put(call); id_separator(); put(stamp)
+  ic_sha1_text(part(output(),start,written[0]),sha); written[0] = start
+  put(",\"evidence\":[{\"id\":"); quoted(ic_str_view(sha,16))
+  put(",\"provenance\":\"codexa-derived\",\"source\":\"mcp_tool\",\"sourceRef\":\"")
+  put_escaped(tool); put(":"); put(call); put("\",\"toolName\":"); quoted(tool)
+  put(",\"callId\":"); quoted(call)
+  if (ic_str_len(task)) { put(",\"taskId\":"); quoted(task) }
+  put(",\"evidenceTier\":\"derived\",\"confidence\":\"derived\"")
+  view_snapshot(stamp)
+  put(",\"headCommit\":")
+  if (open_history()) { put("null") } else { quoted(head_oid()) }
+  if (ic_str_len(view_topic())) { put(",\"note\":"); quoted(view_topic()) }
+  put("}]")
+}
+view_ref(kind: str,id: str,path: str,conf: str) -> void = {
+  put("{\"kind\":"); quoted(kind); put(",\"confidence\":"); quoted(conf)
+  put(",\"evidenceTier\":\"derived\",\"id\":"); quoted(id)
+  put(",\"path\":"); quoted(path); put("}")
+}
+view_confidence(path: str,symbol: str) -> str = {
+  let f: i32 = file_id(path)
+  if (f < 0 || rpc_scanned[0] == 0 || skipped[0] || sizes[f] < 0 || symbol_stamp_n[0] == 0) { return "derived" }
+  // A fresh inventory proves file identity even for metadata-only scans.
+  // A symbol needs a directly observed declaration in the live graph.
+  if (ic_str_len(symbol) == 0) { return "authoritative" }
+  let next: i32 = facts_live[0] ? fact_first_symbol[f] : 0
+  while (next) {
+    let id: str = fact_id[next-1]
+    if (fact_direct[next-1] && ic_str_len(id) == 18 && same(part(id,1,17),symbol)) { return "authoritative" }
+    next = fact_next_symbol[next-1]
+  }
+  "derived"
+}
+view_scope(tool: str,task: str,kind: str) -> void = {
+  let extra: i32 = view_extra(tool,kind)
+  put("{\"symbols\":[")
+  for i in 0..view_symbols[0] { if (i) { put(",") }; quoted(view_symbol_id[i]) }
+  put("],\"tests\":["); view_test_paths(1); put("],\"topics\":[")
+  if (same(kind,"viewed") && ic_str_len(view_topic())) { quoted(view_topic()) }
+  put("],\"workflows\":[],\"files\":[")
+  if (extra) {
+    for i in 0..2 { if (ic_str_len(view_path(i))) { quoted(view_path(i)); put(",") } }
+  }
+  for i in 0..view_count[0] { if (i) { put(",") }; quoted(view_files[i]) }
+  put("],\"refs\":[")
+  for j in 0..view_count[0] {
+    if (j) { put(",") }
+    let i: i32 = report_view(tool) ? view_ref_order[j] : j
+    view_ref(view_test[i] ? "test" : "file",view_file_id(i),view_files[i],view_confidence(view_files[i],""))
+  }
+  for i in 0..view_symbols[0] {
+    put(","); view_ref("symbol",view_symbol_id[i],view_symbol_path[i],view_confidence(view_symbol_path[i],view_symbol_id[i]))
+  }
+  if (extra) {
+    for i in 0..2 {
+      let id: str = i ? task : prop(field(view_doc[0],"outcome"),"outcomeId")
+      if (ic_str_len(view_path(i)) && ic_str_len(id)) { put(","); view_ref(i ? "snapshot" : "outcome",id,view_path(i),"derived") }
+    }
+  }
+  put("]}")
+}
+
+view_ledger_count(ledger: i32,status: str) -> i32 = {
+  let n: i32 = 0
+  let i: i32 = ledger+1
+  while (i < after[ledger]) {
+    if (same(prop(i,"status"),status)) { n += 1 }
+    i = after[i]
+  }
+  n
+}
+view_details(kind: str) -> void = {
+  let doc: i32 = view_doc[0]
+  if (same(kind,"decision")) {
+    let actions: i32 = field(doc,"nextActions")
+    if (view_array_count(actions) == 0) { return }
+    put(",\"details\":\"Next actions: ")
+    let j: i32 = actions+1
+    while (j < after[actions] && j <= actions+8) {
+      if (j > actions+1) { put(" | ") }
+      put_escaped(value[j]); j = after[j]
+    }
+  } else {
+    let ledger: i32 = field(doc,"verificationLedger")
+    let outcome: i32 = field(doc,"outcome")
+    put(",\"details\":\"ledger missing="); num(view_ledger_count(ledger,"missing"))
+    put(", waived="); num(view_ledger_count(ledger,"waived"))
+    put(", not_applicable="); num(view_ledger_count(ledger,"not_applicable"))
+    put(", would_cover="); num(view_ledger_count(ledger,"would_cover"))
+    put("; commands="); num(view_array_count(field(outcome,"ranCommands")))
+    put(", commandReports="); num(view_array_count(field(outcome,"ranCommandReports")))
+    let version: str = prop(field(doc,"verificationProvenance"),"verificationLedgerVersion")
+    if (ic_str_len(version)) { put("; verificationLedgerVersion="); put_escaped(version) }
+  }
+  put("\"")
+}
+
+view_test_paths(json: i32) -> void = {
+  let count: i32 = 0
+  for i in 0..view_count[0] {
+    if (view_test[i]) {
+      if (count) { put(json ? "," : "\n") }
+      if (json) { quoted(view_files[i]) } else { put(view_files[i]) }
+      count += 1
+    }
+  }
+}
+view_test_summary(doc: i32) -> str = {
+  let ledger: i32 = field(doc,"verificationLedgerPreview")
+  written[0] = 0
+  put("test_plan recommended "); num(view_array_count(field(doc,"tests")))
+  put(" test target(s), "); num(view_array_count(field(doc,"verificationCommands")))
+  put(" verification command(s); preview would cover "); num(view_ledger_count(ledger,"would_cover"))
+  put("/"); num(view_array_count(ledger)); put(" ledger item(s) if run.")
+  view_message_size[0] = ic_str_copy(output(),view_message,4096)
+  ic_str_view(view_message,view_message_size[0])
+}
+view_test_details(doc: i32) -> void = {
+  let ledger: i32 = field(doc,"verificationLedgerPreview")
+  put(",\"details\":\"testsNotRun="); num(view_array_count(field(doc,"testsNotRun")))
+  put("; ledger missing="); num(view_ledger_count(ledger,"missing"))
+  put(", waived=0, not_applicable=0, would_cover="); num(view_ledger_count(ledger,"would_cover"))
+  put("; verificationLedgerVersion="); put_escaped(prop(field(doc,"verificationProvenance"),"verificationLedgerVersion")); put("\"")
+}

@@ -1,0 +1,176 @@
+// Repository-local package boundaries. Only the nearest package can supply
+// private #imports or a self-reference. Never probe installed dependencies.
+@static let pkg_dir, pkg_name: str[512] = {""}
+@static let pkg_start, pkg_stop, pkg_module: i32[512] = {0}
+@static let pkg_key, pkg_target: str[4096] = {""}
+@static let pkg_condition: i32[4096] = {0}
+@static let pkg_count, pkg_entries, pkg_disabled: i32[1] = {0}
+@static let pkg_buf: u8[4096] = {0}
+
+// Preserve JSON order for arrays and conditional objects. Bit 1 selects
+// import, bit 2 require. Keep an empty row even for a blocked exact key so
+// that a broader wildcard can never expose it.
+package_rule(key: str,node: i32) -> void = {
+  let end: i32 = after[node]
+  let depth: i32 = 0
+  let stop: i32[34] = {0}
+  let obj: i32[34] = {0}
+  let mask: i32[34] = {0}
+  mask[0] = 3
+  let i: i32 = node
+  let first: i32 = pkg_entries[0]
+  while (i < end) {
+    while (depth && i >= stop[depth]) { depth -= 1 }
+    let mode: i32 = mask[depth]
+    if (obj[depth]) {
+      let cond: str = value[i]; i += 1
+      if (same(cond,"import")) { mode = mode & 1 }
+      else if (same(cond,"require")) { mode = mode & 2 }
+      else if (same(cond,"types") == 0 && same(cond,"default") == 0 && same(cond,"node") == 0) { mode = 0 }
+    }
+    if (mode && (kind_of[i] == 123 || kind_of[i] == 91)) {
+      if (depth >= 32) { pkg_disabled[0] = 1; return }
+      depth += 1
+      stop[depth] = after[i]; mask[depth] = mode; obj[depth] = kind_of[i] == 123
+      i += 1; continue
+    }
+    if (mode && (kind_of[i] == 34 || same(raw[i],"null"))) {
+      let k: i32 = pkg_entries[0]
+      if (k >= 4096 || alias_pos[0]+ic_str_len(value[i]) >= 1048576) { pkg_disabled[0] = 1; return }
+      pkg_key[k] = key; pkg_condition[k] = mode
+      pkg_target[k] = kind_of[i] == 34 ? project_copy(value[i]) : ""
+      pkg_entries[0] += 1
+    }
+    i = after[i]
+  }
+  if (pkg_entries[0] == first) {
+    if (first >= 4096) { pkg_disabled[0] = 1; return }
+    pkg_key[first] = key; pkg_target[first] = ""; pkg_condition[first] = 0
+    pkg_entries[0] += 1
+  }
+}
+package_map(node: i32,internal: i32) -> void = {
+  if (node == 0) { return }
+  if (internal == 0 && (kind_of[node] != 123 || node+1 >= after[node] || begins(value[node+1],".") == 0)) {
+    package_rule(".",node); return
+  }
+  if (kind_of[node] != 123) { return }
+  let i: i32 = node+1
+  while (i < after[node] && pkg_disabled[0] == 0) {
+    let key: str = value[i]
+    if (internal ? begins(key,"#") : (same(key,".") || begins(key,"./"))) {
+      let copied: str = project_copy(key)
+      if (ic_str_len(copied) == 0) { pkg_disabled[0] = 1; return }
+      package_rule(copied,i+1)
+    }
+    i = after[i+1]
+  }
+}
+register_package(path: str) -> void = {
+  let id: i32 = pkg_count[0]
+  if (id >= 512) { pkg_disabled[0] = 1; return }
+  pkg_count[0] += 1
+  let prefix: i32 = basename_at(path)
+  pkg_dir[id] = part(path,0,prefix)
+  pkg_start[id] = pkg_entries[0]; pkg_stop[id] = pkg_entries[0]
+  pkg_name[id] = ""; pkg_module[id] = 0
+  let n: i32 = ic_read_beneath(repo(),path,config_input,65536)
+  if (n <= 0 || n >= 65536) { return }
+  let text: str = ic_str_view(config_input,n)
+  if (ic_str_indexof(text,"\"exports\"") < 0 && ic_str_indexof(text,"\"imports\"") < 0 && ic_str_indexof(text,"\\u") < 0) { return }
+  let doc: i32 = document(text)
+  if (doc == 0 || (field(doc,"imports") == 0 && field(doc,"exports") == 0)) { return }
+  if (config_size[0]+n+ic_str_len(path)+2 >= 1048576) { pkg_disabled[0] = 1; return }
+  config_bytes[config_size[0]] = 0; config_size[0] += 1
+  ic_buf_str(config_bytes,config_size,1048576,path)
+  config_bytes[config_size[0]] = 0; config_size[0] += 1
+  ic_buf_str(config_bytes,config_size,1048576,text)
+  pkg_name[id] = project_copy(prop(doc,"name"))
+  pkg_module[id] = same(prop(doc,"type"),"module")
+  package_map(field(doc,"imports"),1)
+  package_map(field(doc,"exports"),0)
+  pkg_stop[id] = pkg_entries[0]
+}
+nearest_package(path: str) -> i32 = {
+  if (pkg_entries[0] == 0 || pkg_disabled[0]) { return -1 }
+  let size: i32 = -1
+  let id: i32 = -1
+  for j in 0..pkg_count[0] {
+    if (ic_str_len(pkg_dir[j]) > size && begins(path,pkg_dir[j])) { size = ic_str_len(pkg_dir[j]); id = j }
+  }
+  if (id >= 0 && pkg_start[id] == pkg_stop[id]) { return -1 }
+  id
+}
+package_local(s: str) -> i32 = {
+  if (ic_str_len(s) == 0 || ends(s,"/") || ic_byte_index(s,92,0) >= 0 || ic_byte_index(s,37,0) >= 0) { return 0 }
+  let pos: i32 = 0
+  while (pos < ic_str_len(s)) {
+    let end: i32 = component_end(s,pos)
+    let segment: str = part(s,pos,end)
+    if (end == pos || same(segment,".") || same(segment,"..") || same(segment,"node_modules")) { return 0 }
+    pos = end+1
+  }
+  1
+}
+package_lookup(path: str,spec: str,project: i32,form: i32) -> i32 = {
+  let id: i32 = nearest_package(path)
+  if (id < 0 || ic_str_len(spec) >= 2048 || package_local(spec) == 0) { return -1 }
+  let mode: i32 = form
+  if (mode == 0) {
+    mode = ends(path,".mts") || ends(path,".mjs") || (pkg_module[id] && ends(path,".cts") == 0 && ends(path,".cjs") == 0) ? 1 : 2
+  }
+  let lookup: u8[2049] = {0}
+  let query: str = spec
+  if (begins(spec,"#")) {
+    if (same(spec,"#") || begins(spec,"#/")) { return -1 }
+  } else {
+    let name: str = pkg_name[id]
+    let size: i32 = ic_str_len(name)
+    if (size == 0 || begins(spec,name) == 0 || (ic_str_len(spec) > size && byte_at(spec,size) != 47)) { return -1 }
+    lookup[0] = 46
+    ic_copy_at(lookup,1,part(spec,size,ic_str_len(spec)))
+    query = ic_str_view(lookup,1+ic_str_len(spec)-size)
+  }
+  let best: i32 = -1
+  let prefix: i32 = -1
+  let middle: str = ""
+  for i in pkg_start[id]..pkg_stop[id] {
+    let key: str = pkg_key[i]
+    if (i > pkg_start[id] && same(key,pkg_key[i-1])) { continue }
+    if (same(key,query)) { best = i; middle = ""; break }
+    let star: i32 = ic_byte_index(key,42,0)
+    if (star < 0 || star < prefix || ic_str_len(query) < ic_str_len(key)) { continue }
+    let suffix: str = part(key,star+1,ic_str_len(key))
+    if (begins(query,part(key,0,star)) == 0 || ends(query,suffix) == 0 || ic_byte_index(suffix,42,0) >= 0) { continue }
+    if (prefix == star && ic_str_len(key) <= ic_str_len(pkg_key[best])) { continue }
+    prefix = star; best = i; middle = part(query,star,ic_str_len(query)-ic_str_len(suffix))
+  }
+  if (best < 0) { return -1 }
+  for i in best..pkg_stop[id] {
+    if (same(pkg_key[i],pkg_key[best]) == 0) { break }
+    if ((pkg_condition[i] & mode) == 0) { continue }
+    let target: str = pkg_target[i]
+    if (ic_str_len(target) == 0) { return -1 }
+    if (begins(target,"./") == 0 || ic_str_len(target) >= 4096) { continue }
+    let pos: i32 = 0
+    for j in 2..ic_str_len(target) {
+      if (byte_at(target,j) == 42) {
+        if (pos+ic_str_len(middle) >= 4096 || ic_str_len(middle) == 0) { return -1 }
+        ic_copy_at(pkg_buf,pos,middle); pos += ic_str_len(middle)
+      } else {
+        if (pos >= 4095) { return -1 }
+        pkg_buf[pos] = u8(byte_at(target,j)); pos += 1
+      }
+    }
+    let rel: str = ic_str_view(pkg_buf,pos)
+    if (package_local(rel) == 0) { continue }
+    let base: str = pkg_dir[id]
+    let stem: str = project_path(ic_str_len(base) ? part(base,0,ic_str_len(base)-1) : "",rel)
+    if (ic_str_len(stem) == 0) { continue }
+    // Explicit file targets only. No implicit index or extension guessing.
+    let result_id: i32 = substitute_js(stem,suffixes[project])
+    if (result_id < 0) { result_id = file_id(stem) }
+    if (result_id >= 0) { return result_id }
+  }
+  -1
+}

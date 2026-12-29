@@ -1,0 +1,259 @@
+// Match source slices in place. No regex engine, snippets or literal values
+// are retained in the report.
+ph_left(s: str,i: i32) -> i32 = {
+  while (i > 0 && space(byte_at(s,i-1))) { i -= 1 }
+  i
+}
+ph_right(s: str,i: i32) -> i32 = {
+  while (space(byte_at(s,i))) { i += 1 }
+  i
+}
+ph_start(s: str,i: i32) -> i32 = {
+  while (i > 0 && (ident(byte_at(s,i-1)) || byte_at(s,i-1) == 36)) { i -= 1 }
+  i
+}
+ph_before(s: str,i: i32,word: str) -> i32 = {
+  let end: i32 = ph_left(s,i)
+  let start: i32 = end-ic_str_len(word)
+  if (start < 0 || ident(byte_at(s,start-1)) || same(part(s,start,end),word) == 0) { return -1 }
+  start
+}
+ph_throw(s: str,i: i32) -> i32 = {
+  let paren: i32 = ph_left(s,i)-1
+  if (byte_at(s,paren) != 40) { return 0 }
+  let error: i32 = ph_before(s,paren,"Error")
+  if (error < 0) { return 0 }
+  let ctor: i32 = ph_before(s,error,"new")
+  ctor >= 0 && ph_before(s,ctor,"throw") >= 0
+}
+ph_value(s: str,throwing: i32) -> i32 = {
+  let n: i32 = ic_str_len(s)
+  if (n < 3 || (n > 80 && throwing == 0)) { return 0 }
+  if (throwing) {
+    for i in 0..n {
+      let c: i32 = byte_at(s,i) | 32
+      if ((c == 't' && (ph_match(s,i,"todo") || ph_match(s,i,"tbd"))) || (c == 'u' && ph_match(s,i,"unimplemented")) || (c == 'n' && ph_match(s,i,"not implemented")) || (c == 'p' && ph_match(s,i,"placeholder")) || (c == 's' && ph_match(s,i,"stub"))) { return 1 }
+    }
+    return 0
+  }
+  let first: i32 = byte_at(s,0) | 32
+  if (n >= 11) {
+    for i in 0..(n-10) {
+      let c: i32 = byte_at(s,i) | 32
+      if ((c == 'n' && matches_word(s,i,"not implemented")) || (c == 'u' && matches_word(s,i,"unimplemented")) || (c == 'l' && matches_word(s,i,"lorem ipsum"))) { return 1 }
+    }
+  }
+  if (n > 5 && begins(s,"YOUR_")) {
+    for i in 5..n {
+      let c: i32 = byte_at(s,i)
+      if ((c >= 97 && c <= 122) || ident(c) == 0) { return 0 }
+    }
+    return 1
+  }
+  if (first == 't') { return (n == 3 && ph_match(s,0,"tbd")) || (n == 4 && ph_match(s,0,"todo")) }
+  if (first == 'f') { return (n == 4 && ph_match(s,0,"fake")) || (n == 5 && ph_match(s,0,"fixme")) }
+  if (first == 's') { return (n == 4 && ph_match(s,0,"stub")) || (n == 6 && ph_match(s,0,"sample")) }
+  if (first == 'd') { return n == 5 && ph_match(s,0,"dummy") }
+  if (first == 'p') { return n == 11 && ph_match(s,0,"placeholder") }
+  if (first == 'e') { return n == 19 && ph_match(s,0,"example@example.com") }
+  if (first == 'r' && (n == 9 || n == 10) && ph_match(s,0,"replace") && ph_match(s,n-2,"me")) {
+    let sep: i32 = byte_at(s,7)
+    return n == 9 || sep == 95 || sep == 45 || sep == 32
+  }
+  if (first == 97 && ph_match(s,0,"api")) {
+    let at: i32 = byte_at(s,3) == 95 || byte_at(s,3) == 45 ? 4 : 3
+    if (n < at+7 || ph_match(s,at,"key") == 0) { return 0 }
+    at += 3
+    if (byte_at(s,at) == 95 || byte_at(s,at) == 45) { at += 1 }
+    return n == at+4 && ph_match(s,at,"here")
+  }
+  0
+}
+ph_dummy(name: str,py: i32,data: i32) -> i32 = {
+  let n: i32 = ic_str_len(name)
+  if (n < 4) { return 0 }
+  let buf: u8[6] = {0}
+  let prefix: str = name
+  if (data) {
+    for i in 0..n {
+      let c: i32 = byte_at(name,i)
+      if (ident(c) == 0 && c != 45) { return 0 }
+      if (i < 6) { buf[i] = u8(c >= 65 && c <= 90 ? c+32 : c) }
+    }
+    prefix = ic_str_view(buf,n < 6 ? n : 6)
+  }
+  if (begins(prefix,"fake") || begins(prefix,"mock") || begins(prefix,"dummy") || begins(prefix,"sample")) { return 1 }
+  if (begins(name,"placeholder") == 0) { return 0 }
+  let tail: str = part(name,11,n)
+  if (py) {
+    return same(tail,"_data") || same(tail,"_value") || same(tail,"_token") || same(tail,"_user") || same(tail,"_item") || same(tail,"_response") || same(tail,"_payload") || same(tail,"_text") || same(tail,"_id") || same(tail,"_email") || same(tail,"_name") || same(tail,"_url") || same(tail,"_config")
+  }
+  (data && n == 11) || same(tail,"Data") || same(tail,"Value") || same(tail,"Token") || same(tail,"User") || same(tail,"Item") || same(tail,"Response") || same(tail,"Payload") || same(tail,"Text") || same(tail,"Id") || same(tail,"Email") || same(tail,"Name") || same(tail,"Url") || same(tail,"Config")
+}
+ph_assignment(s: str,i: i32,py: i32) -> i32 = {
+  let end: i32 = ph_left(s,i)
+  let start: i32 = ph_start(s,end)
+  if (end-start < 4 || ph_dummy(part(s,start,end),py,0) == 0) { return 0 }
+  if (py) { return byte_at(s,ph_left(s,start)-1) <= 10 }
+  ph_before(s,start,"const") >= 0 || ph_before(s,start,"let") >= 0 || ph_before(s,start,"var") >= 0
+}
+ph_property(params: str) -> i32 = {
+  let i: i32 = 0
+  let n: i32 = ic_str_len(params)
+  while (i < n) {
+    if (ident(byte_at(params,i)) == 0) { i += 1; continue }
+    let start: i32 = i
+    while (i < n && ident(byte_at(params,i))) { i += 1 }
+    let word: str = part(params,start,i)
+    if (same(word,"private") || same(word,"public") || same(word,"readonly") || same(word,"protected") || same(word,"override") || same(word,"accessor")) {
+      let next: i32 = byte_at(params,ph_right(params,i))
+      if (ident(next) || next == 36) { return 1 }
+    }
+  }
+  0
+}
+ph_empty(s: str,i: i32,row: i32,ts: i32) -> void = {
+  let n: i32 = ic_str_len(s)
+  let j: i32 = ph_right(s,i+1)
+  let multi: i32 = 0
+  while (j < n && byte_at(s,j) != 125) {
+    if (byte_at(s,j) == 47 && byte_at(s,j+1) == 47) { j = skip_literal(j,n,0) }
+    if (byte_at(s,j) != 10) { return }
+    multi = 1; j = ph_right(s,j+1)
+  }
+  if (j >= n) { return }
+  if (multi) {
+    let next: i32 = ph_right(s,j+1)
+    if (next < n && byte_at(s,next) != 10 && ic_starts_lit(source,next,n,"//") == 0) { return }
+  }
+  let end: i32 = ph_left(s,i)
+  if (end >= 2 && same(part(s,end-2,end),"=>")) { ph_add(row,multi ? 3 : 5); return }
+  if (byte_at(s,end-1) != 41) { return }
+  let open: i32 = end-2
+  while (open >= 0 && byte_at(s,open) != 40) {
+    if (byte_at(s,open) == 10 || byte_at(s,open) == 41) { return }
+    open -= 1
+  }
+  if (open < 1) { return }
+  let stop: i32 = ph_left(s,open)
+  let start: i32 = ph_start(s,stop)
+  let name: str = part(s,start,stop)
+  let prev: i32 = byte_at(s,start-1)
+  if (start == stop || (start && prev > 32 && prev != 59 && prev != 123 && prev != 125)) { return }
+  if (same(name,"if") || same(name,"for") || same(name,"while") || same(name,"switch") || same(name,"catch") || same(name,"function")) { return }
+  if (ts && same(name,"constructor") && ph_property(part(s,open+1,end-1))) { return }
+  if (multi || ph_before(s,start,"function") >= 0) { ph_add(row,3) }
+  if (multi == 0) { ph_add(row,4) }
+}
+ph_python(s: str,i: i32,row: i32) -> void = {
+  let n: i32 = ic_str_len(s)
+  let a: i32 = ph_right(s,i)
+  if (ic_starts_lit(source,a,n,"raise") && space(byte_at(s,a+5))) {
+    let start: i32 = ph_right(s,a+5)
+    if (ic_starts_lit(source,start,n,"NotImplementedError") && ident(byte_at(s,start+19)) == 0) { ph_add(row,2) }
+  } else {
+    let pass: i32 = ic_starts_lit(source,a,n,"pass")
+    if (pass || ic_starts_lit(source,a,n,"...")) {
+      let end: i32 = ph_right(s,a+(pass ? 4 : 3))
+      if (end == n || byte_at(s,end) == 10 || byte_at(s,end) == 35) { ph_add(row,pass ? 6 : 7) }
+    }
+  }
+}
+ph_comment(s: str,a: i32,b: i32,row: i32) -> void = {
+  let hint: i32 = 0
+  let j: i32 = a
+  while (j+2 < b) {
+    let c: i32 = i32(source[j]) | 32
+    if (c == 't' && matches_word(s,j,"todo")) { ph_add(row,11); return }
+    if (c == 'f' && matches_word(s,j,"fixme")) { ph_add(row,12); return }
+    if (c == 'h' && matches_word(s,j,"hack")) { ph_add(row,13); return }
+    if (c == 'x' && matches_word(s,j,"xxx")) { ph_add(row,14); return }
+    if (c == 't' && matches_word(s,j,"tbd")) { ph_add(row,15); return }
+    if ((c == 'p' && matches_word(s,j,"placeholder")) || (c == 's' && matches_word(s,j,"stub")) || (c == 'd' && matches_word(s,j,"dummy")) || (c == 'f' && matches_word(s,j,"fake")) || (c == 'n' && matches_word(s,j,"not implemented")) || (c == 'u' && matches_word(s,j,"unimplemented")) || (c == 'r' && matches_word(s,j,"replace me"))) { hint = 1 }
+    while (j < b && ident(i32(source[j]))) { j += 1 }
+    j += 1
+  }
+  if (hint) { ph_add(row,16) }
+}
+// The legacy line count is also the unit in saved change-plan snapshots.
+// A zero limit skips ranking for those scans. Negative limits count filtered
+// ranked findings without emitting legacy results.
+scan_signals(id: i32,n: i32,json: i32,limit: i32) -> void = {
+  signal_count[id] = 0
+  ph_size[0] = 0
+  for k in 0..18 { ph_seen[k] = 0 }
+  let s: str = ic_str_view(source,n)
+  let lang: str = source_language(paths[id])
+  let ts: i32 = same(lang,"typescript")
+  let js: i32 = ts || same(lang,"javascript")
+  let py: i32 = same(lang,"python")
+  let data: i32 = ends(paths[id],".json")
+  let doc: i32 = is_prose(paths[id]) && (data == 0 || limit == 0)
+  let hash: i32 = hash_comments(paths[id])
+  let legacy: i32 = limit > 0 && (data == 0 || include_docs[0]) ? limit : 0
+  let i: i32 = 0
+  let row: i32 = 1
+  let seen: i32 = 0
+  let lex: i32 = -1
+  let op: i32 = -1
+  if (py && limit) { ph_python(s,0,row) }
+  // Advance two monotone cursors. Each byte participates in at most one
+  // vector search per cursor, even on long lines without punctuation.
+  while (i < n) {
+    if (doc == 0) {
+      if (lex < i) { lex = ic_find_four(s,i,n,34,39,96,hash ? 35 : 47) }
+      if (op < i) { op = ic_find_four(s,i,n,10,py ? 114 : 33,123,61) }
+      i = lex < op ? lex : op
+      if (i >= n) { break }
+      if (i == op) {
+        let c: i32 = i32(source[i])
+        if (c == 10) {
+          row += 1
+          if (py && limit) { ph_python(s,i+1,row) }
+        } else if (c == 123 && js && limit) {
+          ph_empty(s,i,row,ts)
+        } else if (c == 61 && limit && (js || py) && i && (space(i32(source[i-1])) || ident(i32(source[i-1])) || source[i-1] == 36) && ph_assignment(s,i,py)) {
+          ph_add(row,8)
+        } else if (c == 114 && seen != row && ic_starts_lit(source,i,n,"raise NotImplementedError") && ident(byte_at(s,i-1)) == 0) {
+          record_signal(id,row,"not-implemented",json,legacy); seen = row
+        } else if (c == 33 && byte_at(s,i+1) == 40 && (ph_before(s,i,"todo") >= 0 || ph_before(s,i,"unimplemented") >= 0)) {
+          if (limit && same(lang,"rust")) { ph_add(row,17) }
+          if (seen != row) { record_signal(id,row,"not-implemented",json,legacy); seen = row }
+        }
+        i += 1
+        continue
+      }
+    }
+    let end: i32 = doc ? n : skip_literal(i,n,hash)
+    if (end <= i) { i += 1; continue }
+    let c: i32 = i32(source[i])
+    let comment: i32 = doc || c == 35 || (c == 47 && (byte_at(s,i+1) == 47 || byte_at(s,i+1) == 42))
+    let throwing: i32 = comment == 0 && c != 47 && ph_throw(s,i)
+    if (limit && comment == 0 && c != 47 && end > i+1 && byte_at(s,end-1) == c) {
+      let value: str = part(s,i+1,end-1)
+      if (js && throwing && ph_value(value,1)) { ph_add(row,1) }
+      if (data && c == 34 && byte_at(s,ph_right(s,end)) == 58 && ph_dummy(value,0,1)) { ph_add(row,9) }
+      if (ph_value(strip(value),0)) { ph_add(row,10) }
+    }
+    // Ordinary single-line strings cannot contain a line break.
+    if (comment == 0 && throwing == 0 && c != 96 && hash == 0 && byte_at(s,end-1) == c && ic_byte_index(part(s,i,end),10,0) < 0) {
+      i = end; continue
+    }
+    while (i < end) {
+      let len: i32 = ic_byte_index(part(s,i,end),10,0)
+      let stop: i32 = len < 0 ? end : i+len
+      if (comment && limit) { ph_comment(s,i,stop,row) }
+      if (limit >= 0 && seen != row && (comment || (throwing && ic_starts_lit(source,i-16,n,"throw new Error(")))) {
+        for j in i..stop {
+          let signal: str = signal_at(s,j,comment)
+          if (ic_str_len(signal)) {
+            record_signal(id,row,throwing ? "not-implemented" : signal,json,legacy)
+            seen = row; break
+          }
+        }
+      }
+      i = stop
+      if (len >= 0) { row += 1; i += 1 }
+    }
+  }
+}

@@ -1,0 +1,1212 @@
+// Request-local token and binding tables. Slices count bytes. Public ranges use UTF-16 indices like the original parser. Names
+// in the tables borrow source, so only copy evidence that survives this file.
+@static let sx: str[65552] = {""}
+@static let sa, sb, sl, interpolation, unit_start, unit_end, pair_at, outer_scope, caller_at, ignore_at, param_number: i32[65552] = {0}
+@static let binding_head: i32[4096] = {0}
+@static let binding_next, binding_to, binding_start, binding_end, function_args: i32[8193] = {0}
+@static let bound_as, bound_name: str[8193] = {""}
+@static let bind_n, incomplete, sem_steps, self_edges, ev_n, names_used, overloads: i32[1] = {0}
+@static let seen_usage, resolved_until: i32[65536] = {0}
+@static let ev_from, ev_to, ev_lo, ev_hi, ev_line, ev_last: i32[513] = {0}
+@static let ev_kind, ev_caller, ev_target: str[513] = {""}
+@static let name_bytes: u8[262144] = {0}
+@static let decl_kind: str[1] = {""}
+@static let exported_decl, default_call: i32[1] = {0}
+
+sem_copy(s: str) -> str = {
+  let p: i32 = names_used[0]
+  let n: i32 = ic_str_len(s)
+  if (n > 1024 || p+n > 262144) { incomplete[0] = 1; return "" }
+  ic_copy_at(name_bytes,p,s)
+  names_used[0] += n
+  part(ic_str_view(name_bytes,p+n),p,p+n)
+}
+sem_event(id: i32,to: i32,kind: str,start: i32,last: i32,caller: str,name: str) -> void = {
+  if (graph_phase[0]) { if (graph_phase[0] == 2) { graph_event(id,to,kind,start,last,caller,name) }; return }
+  sem_record(id,to,kind,unit_start[start],unit_end[last],sl[start],sl[last],caller,name)
+}
+sem_record(id: i32,to: i32,kind: str,lo: i32,hi: i32,line: i32,last: i32,caller: str,name: str) -> void = {
+  if (id == to) { self_edges[0] = 1 }
+  // A second path through a barrel can expose more names in the same
+  // consumer. Keep its earlier ranges exactly once when revisiting it.
+  if (same(kind,"IMPORTS") == 0) { seen_usage[id] = 1 }
+  if (resolved_until[id]) {
+    for j in 1..ev_n[0]+1 {
+      if (ev_from[j] == id && ev_to[j] == to && ev_lo[j] == lo && ev_hi[j] == hi && same(ev_kind[j],kind) && same(ev_target[j],name)) { return }
+    }
+  }
+  if (ev_n[0] >= 512) { incomplete[0] = 1; return }
+  ev_n[0] += 1
+  let k: i32 = ev_n[0]
+  ev_from[k] = id; ev_to[k] = to; ev_kind[k] = kind
+  ev_lo[k] = lo; ev_hi[k] = hi; ev_line[k] = line; ev_last[k] = last
+  ev_caller[k] = sem_copy(caller); ev_target[k] = sem_copy(name)
+}
+sem_tokens(n: i32,py: i32) -> i32 = { sem_lex(n,py,0) }
+// Inventory checks share the full lexer's literal and delimiter rules.
+// They need only the stack of unmatched openers and the token budget.
+sem_lex(n: i32,py: i32,check: i32) -> i32 = {
+  let text: str = ic_str_view(source,n)
+  let i: i32 = 0
+  let k: i32 = 4
+  let row: i32 = 1
+  let extra: i32 = 0
+  let scope: i32 = 0
+  let template: i32 = 0
+  let expression: i32 = 0
+  while (i < n) {
+    if (k >= 65540) { incomplete[0] = 1; break }
+    let c: i32 = i32(source[i])
+    if (template == 0 && (c == 10 || space(c))) {
+      if (c == 10) { row += 1 }
+      i += 1; continue
+    }
+    let fragment: i32 = template || (c == 96 && py == 0)
+    let start: i32 = i
+    if (check == 0) { unit_start[k] = i-extra; sl[k] = row }
+    if (fragment) {
+      if (template == 0) { i += 1 }
+      template = 0
+      let escaped: i32 = 0
+      while (i < n) {
+        let ch: i32 = i32(source[i])
+        i += 1
+        if (ch == 10) { row += 1 }
+        if ((ch & 192) == 128) { extra += 1 }
+        else if (ch >= 240) { extra -= 1 }
+        if (escaped) { escaped = 0; continue }
+        if (ch == 92) { escaped = 1; continue }
+        if (ch == 96) { break }
+        if (ch == '$' && i < n && source[i] == '{') { expression = 1; break }
+      }
+      if (check || graph_phase[0] == 0) { continue }
+      c = 96
+    }
+    // Only quotes and comment or regex prefixes need the literal scanner.
+    let end: i32 = i
+    if (fragment == 0 && (c == 34 || c == 39 || c == 96 || c == (py ? 35 : 47))) { end = skip_literal(i,n,py) }
+    if (fragment) {
+      // Keep an opaque span so a trailing template ends at its closing quote.
+      sl[k] = row
+    } else if (end > i) {
+      if (check) { i = end }
+      while (i < end) {
+        if (source[i] == 10) { row += 1 }
+        if ((source[i] & 192) == 128) { extra += 1 }
+        else if (source[i] >= 240) { extra -= 1 }
+        i += 1
+      }
+      if (c != 34 && c != 39) { continue }
+    } else {
+      i += 1
+      if (c >= 192) {
+        if (c >= 240) { extra -= 1 }
+        while (i < n && (source[i] & 192) == 128) { extra += 1; i += 1 }
+      } else if (ident(c) || c == '$') {
+        while (i < n && (ident(i32(source[i])) || source[i] == '$')) { i += 1 }
+      }
+    }
+    let opener: i32 = c == '(' || c == '{' || c == '['
+    if (check == 0) {
+      unit_end[k] = i-extra
+      sa[k] = start; sb[k] = i; sx[k] = fragment ? "`" : part(text,start,i)
+      if (graph_phase[0]) { callback_at[k] = 0; member_owner[k] = 0; member_class[k] = 0; member_receiver[k] = 0; member_caller[k] = 0; heritage[k] = 0 }
+      initializer[k] = 0; alias_slot[k] = 0; outer_scope[k] = scope; pair_at[k] = 0; ignore_at[k] = 0; caller_at[k] = 0; param_number[k] = 0
+    }
+    if (opener) {
+      sa[k] = start; interpolation[k] = expression; outer_scope[k] = scope; scope = k
+    }
+    if (fragment == 0) { expression = 0 }
+    if (c == ')' || c == '}' || c == ']') {
+      if (scope && i32(source[sa[scope]]) == c-(c == ')' ? 1 : 2)) {
+        template = interpolation[scope]
+        if (check == 0) { pair_at[scope] = k; pair_at[k] = scope }
+        scope = outer_scope[scope]
+      } else { incomplete[0] = 1 }
+    }
+    k += 1
+  }
+  if (scope) { incomplete[0] = 1 }
+  if (check) { return k }
+  for j in k..k+8 { sx[j] = ""; pair_at[j] = 0; sl[j] = row+1; caller_at[j] = 0; ignore_at[j] = 0 }
+  k
+}
+// Identify a variable initialized with an arrow, skipping generic type
+// parameters, nested default values and an optional return annotation.
+sem_arrow(i: i32,n: i32) -> i32 = {
+  if (same(sx[i+1],"=") == 0) { return 0 }
+  sem_arrow_value(i+2,n)
+}
+sem_arrow_value(start: i32,n: i32) -> i32 = {
+  let i: i32 = start-2
+  let j: i32 = same(sx[start],"async") ? start+1 : start
+  if (same(sx[j],"<")) {
+    let level: i32 = 1
+    j += 1
+    while (level && j < n && j-i < 512) {
+      if (same(sx[j],"<")) { level += 1 }
+      if (same(sx[j],">") && same(sx[j-1],"=") == 0) { level -= 1 }
+      j += 1
+    }
+  }
+  if (j >= n) { return 0 }
+  if (same(sx[j],"(") && pair_at[j]) { j = pair_at[j]+1 }
+  else if (sem_word(sx[j])) { j += 1 }
+  else { return 0 }
+  if (same(sx[j],":")) {
+    while (j < n && same(sx[j],";") == 0 && same(sx[j],"=") == 0 && j-i < 1024) {
+      if (pair_at[j] > j) { j = pair_at[j] }
+      j += 1
+    }
+  }
+  (same(sx[j],"=") && same(sx[j+1],">") && j+2 < n) ? j+2 : 0
+}
+sem_arrow_end(body: i32,n: i32) -> i32 = {
+  if (same(sx[body],"{") && pair_at[body]) { return pair_at[body] }
+  let j: i32 = body
+  while (j < n && sem_steps[0] < 1000000) {
+    if (same(sx[j],";") || same(sx[j],",") || (pair_at[j] && pair_at[j] < j)) { break }
+    if (j > body && sl[j] > sl[j-1] && sem_word(sx[j]) && sem_word(sx[j-1])) { break }
+    if (pair_at[j] > j) { j = pair_at[j] }
+    j += 1; sem_steps[0] += 1
+  }
+  j > body ? j-1 : body
+}
+// Distinguish block-local JS bindings from module-level declarations.
+sem_local(id: i32,len: i32,focus: str) -> i32 = {
+  let lang: str = source_language(paths[id])
+  if (same(lang,"typescript") == 0 && same(lang,"javascript") == 0) { return 0 }
+  let n: i32 = sem_tokens(len,0)
+  let local: i32 = 0
+  for i in 4..n {
+    if (same(sx[i],focus)) {
+      let prev: str = sx[i-1]
+      if (same(prev,"let") || same(prev,"const") || same(prev,"var")) {
+        if (sem_arrow(i,n) || same(sx[i-2],"export")) { return 0 }
+        if (outer_scope[i] == 0) { local = 2 }
+        else if (local == 0) { local = 1 }
+      }
+      if (same(prev,"function") || same(prev,"class")) { return 0 }
+    }
+  }
+  local
+}
+sem_word(s: str) -> i32 = {
+  let c: i32 = byte_at(s,0)
+  c == '$' || (ident(c) && (c < '0' || c > '9'))
+}
+sem_slot(s: str) -> i32 = {
+  let h: i32 = 0
+  for i in 0..ic_str_len(s) { h = (h*31+byte_at(s,i))%4096 }
+  h
+}
+sem_bind(local: str,name: str,to: i32,start: i32,end: i32) -> void = {
+  if (bind_n[0] >= 8192) { incomplete[0] = 1; return }
+  if (sem_word(local) == 0) { return }
+  let h: i32 = sem_slot(local)
+  bind_n[0] += 1
+  let b: i32 = bind_n[0]
+  property_type[b] = 0; callback_symbol[b] = 0; callback_token[b] = 0; callback_pattern[b] = 0; callback_object[b] = 0
+  receiver_decl[b] = start >= 4 && to < 0 && ic_str_len(name) == 0 ? start : 0
+  literal_key[b] = ""; graph_type_binding[b] = 0
+  boxed_type[b] = 0; boxed_ref[b] = 0
+  react_current[b] = 0; receiver_result[b] = 0; reassigned[b] = 0; receiver_object[b] = 0
+  binding_next[b] = binding_head[h]; binding_head[h] = b
+  bound_as[b] = local; bound_name[b] = name; binding_to[b] = to
+  binding_start[b] = start; binding_end[b] = end; function_args[b] = 0
+}
+sem_lookup(i: i32) -> i32 = {
+  let b: i32 = binding_head[sem_slot(sx[i])]
+  // The nearest lexical scope wins even when an outer declaration or
+  // namespace destructuring was processed later in the binding pass.
+  let best: i32 = 0
+  while (b) {
+    sem_steps[0] += 1
+    if (sem_steps[0] > 1000000) { incomplete[0] = 1; return 0 }
+    if (i >= binding_start[b] && i < binding_end[b] && same(bound_as[b],sx[i])) {
+      if (best == 0 || (binding_start[b] >= binding_start[best] && binding_end[b] <= binding_end[best] && (binding_start[b] > binding_start[best] || binding_end[b] < binding_end[best]))) { best = b }
+    }
+    b = binding_next[b]
+  }
+  best
+}
+@static let reexport_name: str[65536] = {""}
+@static let reexport_id: i32[129] = {0}
+@static let reexport_n: i32[1] = {0}
+sem_forward(id: i32,name: str) -> void = {
+  if (ic_str_len(reexport_name[id])) {
+    if (same(reexport_name[id],name)) { return }
+    let slot: i32 = alias_link[id]
+    while (slot) {
+      if (same(alias_spelling[slot],name)) { return }
+      slot = alias_next[slot]
+    }
+    if (alias_used[0] == 512) { incomplete[0] = 1; return }
+    alias_used[0] += 1; slot = alias_used[0]
+    alias_spelling[slot] = sem_copy(name)
+    alias_next[slot] = alias_link[id]; alias_link[id] = slot
+    return
+  }
+  if (reexport_n[0] >= 128) { incomplete[0] = 1; return }
+  reexport_name[id] = sem_copy(name)
+  reexport_id[reexport_n[0]] = id
+  reexport_n[0] += 1
+}
+sem_imports(id: i32,n: i32,py: i32,ic: i32,focus: str,origin: i32,outgoing: i32) -> void = {
+  let i: i32 = 4
+  while (i < n) {
+    let start: i32 = i
+    i += 1
+    let forwarding: i32 = same(sx[start],"export") && (same(sx[i],"{") || same(sx[i],"*"))
+    if (graph_phase[0] && same(sx[start],"export") && same(sx[i],"type") && (same(sx[i+1],"{") || same(sx[i+1],"*"))) { forwarding = 1 }
+    let dest: i32 = -1
+    let end: i32 = i
+    if (same(sx[start],"require") && same(sx[i],"(") && pair_at[i] == i+2 && same(sx[start-1],"=")) {
+      let spec: str = sx[i+1]
+      if (ic_str_len(spec) < 3) { continue }
+      if ((byte_at(spec,0) != 34 && byte_at(spec,0) != 39) || sem_lookup(start)) { continue }
+      dest = resolve_js(paths[id],part(spec,1,ic_str_len(spec)-1),nearest_project(paths[id]),2)
+      if (dest >= 0) {
+        if (same(sx[start-2],"}") && pair_at[start-2]) {
+          let j: i32 = pair_at[start-2]+1
+          while (j < start-2) {
+            if (same(sx[j+1],":")) { sem_bind(sx[j+2],sx[j],dest,4,n); j += 3 }
+            else { sem_bind(sx[j],sx[j],dest,4,n); j += 1 }
+          }
+        } else { sem_bind(sx[start-2],"*",dest,4,n) }
+        ignore_at[start-2] = 1
+        if (outgoing || dest == origin) { sem_event(id,dest,"IMPORTS",start,i+2,"","") }
+      }
+      continue
+    }
+    if (ic && same(sx[start],"use") && same(sx[start-1],"@")) {
+      let spec: str = sx[i]
+      if (ic_str_len(spec) < 3) { incomplete[0] = 1; continue }
+      dest = resolve_module(paths[id],part(spec,1,ic_str_len(spec)-1),0)
+      if (dest == origin && ic_str_len(focus)) { sem_bind(focus,focus,dest,4,n) }
+      if (dest >= 0 && (outgoing || dest == origin)) { sem_event(id,dest,"IMPORTS",start-1,i,"","") }
+      continue
+    }
+    if (py && same(sx[start],"from")) {
+      let mod: i32 = i
+      while (i < n && sl[i] == sl[start] && same(sx[i],"import") == 0) { i += 1 }
+      if (i <= mod || same(sx[i],"import") == 0) { continue }
+      dest = resolve_module(paths[id],part(ic_str_view(source,sb[i-1]),sa[mod],sb[i-1]),1)
+      i += 1; end = i
+      if (same(sx[i],"(") && pair_at[i]) { end = pair_at[i]+1 }
+      else { while (end < n && sl[end] == sl[start] && same(sx[end],";") == 0) { end += 1 } }
+      if (risk_collect[0]) {
+        for j in i..end {
+          if (sem_word(sx[j]) && (j == i || same(sx[j-1],",") || same(sx[j-1],"("))) {
+            python_import_risk(sx[mod],sx[j],start,end-1)
+          }
+        }
+      }
+    } else if (py && same(sx[start],"import")) {
+      dest = resolve_module(paths[id],sx[i],1)
+      let alias: i32 = same(sx[i+1],"as") ? i+2 : i
+      if (dest >= 0) { sem_bind(sx[alias],"*",dest,4,n) }
+      end = alias+1
+      if (end > n) { end = n }
+      if (risk_collect[0]) {
+        let stop: i32 = i
+        while (stop < n && sl[stop] == sl[start] && same(sx[stop],";") == 0) { stop += 1 }
+        for j in i..stop {
+          if (j == i || same(sx[j-1],",")) { python_import_risk(sx[j],"*",start,stop-1) }
+        }
+      }
+      for j in start..end { ignore_at[j] = 1 }
+      if (dest >= 0 && (outgoing || dest == origin)) { sem_event(id,dest,"IMPORTS",start,end-1,"","") }
+      i = end; continue
+    } else if (py == 0 && (forwarding || same(sx[start],"import")) && same(sx[i],"(") == 0) {
+      if (forwarding && same(sx[i],"{") && pair_at[i] && same(sx[pair_at[i]+1],"from") == 0) { continue }
+      if (graph_phase[0] == 2 && same(sx[start],"import") && ic_str_len(sx[i]) > 2 && (byte_at(sx[i],0) == 34 || byte_at(sx[i],0) == 39)) {
+        let side: str = part(sx[i],1,ic_str_len(sx[i])-1)
+        dest = resolve_js(paths[id],side,nearest_project(paths[id]),0)
+        if (dest >= 0) { graph_import(id,dest,start,same(sx[i+1],";") ? i+1 : i,side,"*","*",0) }
+        continue
+      }
+      while (end < n && same(sx[end],"from") == 0 && same(sx[end],";") == 0 && byte_at(sx[end],0) != 34 && byte_at(sx[end],0) != 39) { end += 1 }
+      if (same(sx[end],"from") == 0 || end+1 >= n) { i = end; continue }
+      let spec: str = sx[end+1]
+      if (ic_str_len(spec) < 3) { continue }
+      spec = part(spec,1,ic_str_len(spec)-1)
+      dest = resolve_js(paths[id],spec,nearest_project(paths[id]),0)
+      if (graph_phase[0] == 2 && dest < 0 && forwarding == 0 && same(spec,"react")) { react_import(i,end,n) }
+    } else { continue }
+    if (graph_phase[0] == 1 && forwarding && dest >= 0) { graph_forward(id,dest,start,end) }
+    // Keep type imports available while recording cross-file base types.
+    // No runtime bindings or uses survive this declaration-only pass.
+    if (graph_phase[0] == 1 && py == 0 && forwarding == 0 && dest >= 0) {
+      let j: i32 = i
+      let typed: i32 = same(sx[j],"type")
+      if (typed) { j += 1 }
+      while (j < end) {
+        if (same(sx[j],"type")) { j += 1 }
+        else if (typed == 0 || sem_word(sx[j]) == 0) { j += 1; continue }
+        if (j >= end) { break }
+        let name: str = typed && j == i+1 ? "default" : sx[j]
+        if (same(sx[j+1],"as") && j+2 < end) { j += 2 }
+        let old: i32 = bind_n[0]
+        sem_bind(sx[j],name,dest,4,n)
+        if (bind_n[0] > old) { graph_type_binding[bind_n[0]] = -1 }
+        j += 1
+      }
+    }
+    let stop: i32 = py ? end : end+2
+    for j in start..stop { ignore_at[j] = 1 }
+    if (dest >= 0 && (outgoing || dest == origin) && stop > start) {
+      let last: i32 = same(sx[stop],";") ? stop : stop-1
+      sem_event(id,dest,"IMPORTS",start,last,"","")
+    }
+    if (dest >= 0 && same(sx[i],"type") && same(sx[i+1],"*") && same(sx[i+2],"as") && i+3 < end) {
+      sem_bind(sx[i+3],"type-namespace",dest,4,n)
+    }
+    if (dest >= 0 && same(sx[i],"type") == 0) {
+      while (i < end) {
+        if (same(sx[i],"type")) { while (i < end && same(sx[i],",") == 0) { i += 1 }; continue }
+        if (forwarding) {
+          let alias: i32 = same(sx[i+1],"as") && i+2 < end ? i+2 : i
+          if (ic_str_len(focus) && ic_str_len(reexport_name[dest])) {
+            if (same(sx[i],"*") && alias == i) { alias_star(id,dest,origin) }
+            else if (alias_target(dest,origin,sx[i])) { sem_forward(id,sx[alias]) }
+          }
+          i = alias+1
+        } else if (same(sx[i+1],"as") && i+2 < end) {
+          sem_bind(sx[i+2],sx[i],dest,4,n)
+          i += 3
+        } else {
+          let main: i32 = py == 0 && i == start+1 && sem_word(sx[i])
+          sem_bind(sx[i],main ? "default" : sx[i],dest,4,n)
+          i += 1
+        }
+      }
+    }
+    i = stop
+  }
+}
+@static let direct_declaration: i32[1] = {0}
+sem_declarations(id: i32,n: i32,py: i32,ic: i32,focus: str) -> void = {
+  pending_end[0] = 0
+  let py_class: i32 = 0
+  let py_end: i32 = 0
+  let py_method_end: i32 = 0
+  for i in 4..n {
+    if (ignore_at[i] || sem_word(sx[i]) == 0) { continue }
+    if (graph_phase[0] && py == 0 && ic == 0 && outer_scope[i] && (same(sx[i+1],"(") || same(sx[i+1],":") || same(sx[i+1],"<") || same(sx[i+1],"?"))) {
+      member_scope(id,i,n)
+      if (ignore_at[i]) { continue }
+    }
+    if (py && graph_phase[0] && outer_scope[i] == 0 && (sa[i] == 0 || source[sa[i]-1] == 10) && same(sx[i+1],"=") && same(sx[i+2],"=") == 0 && i+2 < n) {
+      sem_bind(sx[i],sx[i],id,4,n)
+      ignore_at[i] = 1
+      if (graph_phase[0] == 1) {
+        let end: i32 = i+2
+        while (end < n) {
+          if (pair_at[end] > end) { end = pair_at[end] }
+          if (end+1 >= n || sl[end+1] != sl[end] || same(sx[end+1],";")) { break }
+          end += 1
+        }
+        ev_lo[0] = unit_start[i]; ev_hi[0] = unit_end[end]; ev_line[0] = sl[i]; ev_last[0] = sl[end]
+        decl_kind[0] = "variable"; default_call[0] = 0; direct_declaration[0] = 1; exported_decl[0] = 1
+        graph_declare(id,sx[i],0)
+      }
+      continue
+    }
+    let prev: str = sx[i-1]
+    // Bind array elements even if the initializer is unknown. A nested
+    // tuple (including a state setter) can shadow an outer receiver.
+    let pattern: i32 = outer_scope[i]
+    if (graph_phase[0] == 2 && py == 0 && ic == 0 && pattern > 4 && same(sx[pattern],"[") &&
+        (same(prev,"[") || same(prev,",")) && (same(sx[pattern-1],"const") || same(sx[pattern-1],"let"))) {
+      let parent: i32 = outer_scope[pattern]
+      sem_bind(sx[i],"",-1,i,parent ? pair_at[parent] : n)
+      ignore_at[i] = 1
+      continue
+    }
+    // After methods and Python assignments, only a declaration keyword
+    // can start a named declaration outside IC (fn through interface).
+    if (ic == 0 && (ic_str_len(prev) < 2 || ic_str_len(prev) > 9)) { continue }
+    if (same(sx[i-2],".")) { continue }
+    let open: i32 = i+1
+    if (same(prev,"function") && same(sx[open],"<")) {
+      let angle: i32 = 1
+      open += 1
+      while (open < n && angle && open-i < 1024) {
+        if (same(sx[open],"<")) { angle += 1 }
+        if (same(sx[open],">") && same(sx[open-1],"=") == 0) { angle -= 1 }
+        open += 1
+      }
+    }
+    let close: i32 = same(sx[open],"(") ? pair_at[open] : 0
+    let ic_fn: i32 = ic && close && same(sx[close+1],"-") && same(sx[close+2],">")
+    let exported_call: i32 = close && same(prev,"default") && same(sx[i-2],"export")
+    let fn: i32 = exported_call || ic_fn || same(prev,"function") || same(prev,"def") || same(prev,"fn") || same(prev,"func")
+    if (same(prev,"const") && same(sx[i-2],"as")) { continue }
+    let variable: i32 = same(prev,"let") || same(prev,"const") || same(prev,"var")
+    if (fn == 0 && variable == 0 && same(prev,"class") == 0 && same(prev,"interface") == 0 && same(prev,"type") == 0 && same(prev,"enum") == 0 && same(prev,"struct") == 0) { continue }
+    ignore_at[i] = 1
+    let scope: i32 = outer_scope[i]
+    let arrow: i32 = variable && py == 0 && ic == 0 ? sem_arrow(i,n) : 0
+    let obj: i32 = 0
+    if (graph_phase[0] && variable && py == 0 && ic == 0 && arrow == 0) {
+      let init: i32 = i+1
+      if (same(sx[init],":")) {
+        while (init < n && init-i < 256 && same(sx[init],";") == 0) {
+          if (same(sx[init],"=") && same(sx[init+1],">") == 0) { break }
+          init = pair_at[init] > init ? pair_at[init]+1 : init+1
+        }
+        if (same(sx[init],"=")) { arrow = sem_arrow_value(init+1,n) }
+      }
+      if (same(sx[init],"=") && same(sx[init+1],"{")) { member_owner[init+1] = i; obj = init+1 }
+    }
+    let nested: i32 = scope && (graph_phase[0] != 2 || (variable && arrow == 0)) && ((fn == 0 && arrow == 0) || same(sx[i],focus) == 0)
+    let until: i32 = scope ? pair_at[scope] : n
+    if (graph_phase[0] == 2 && variable && scope > 4 && same(sx[scope-1],"for") && same(sx[i+1],"of") && same(sx[until+1],"{")) {
+      until = pair_at[until+1]+1
+    }
+    sem_bind(sx[i],sx[i],nested ? -1 : id,scope,until)
+    if (graph_phase[0] == 2 && bind_n[0]) {
+      receiver_decl[bind_n[0]] = i
+      if (variable && py == 0 && ic == 0 && arrow == 0) {
+        let eq: i32 = receiver_init(i,n)
+        if (eq) { initializer[eq] = bind_n[0] }
+      }
+      if (obj && same(prev,"const") && pair_at[obj] && alias_end(pair_at[obj]+1,n)) { callback_object[bind_n[0]] = obj }
+    }
+    if (same(prev,"const") && bind_n[0] < 8192) { alias_slot[i] = bind_n[0] }
+    if (arrow) {
+      caller_at[arrow] = i
+      // A default initializer runs on invocation, in the arrow's scope.
+      if (graph_phase[0] == 2 && same(sx[arrow-3],")") && pair_at[arrow-3] > i) { caller_at[pair_at[arrow-3]] = i }
+      if (graph_phase[0] == 2 && same(sx[arrow],"{") == 0) {
+        let stop: i32 = sem_arrow_end(arrow,n)
+        for j in arrow..stop+1 { caller_at[j] = i }
+      }
+      if (risk_collect[0] && scope == 0) { ecma_risk(id,i,i,sem_arrow_end(arrow,n)) }
+      if (graph_phase[0] == 1 || (packet_map[0] == 2 && scope == 0) || same(sx[i],focus)) {
+        let end: i32 = sem_arrow_end(arrow,n)
+        ev_lo[0] = unit_start[i]; ev_hi[0] = unit_end[end]; ev_line[0] = sl[i]; ev_last[0] = sl[end]
+        decl_kind[0] = "function"; default_call[0] = 0; direct_declaration[0] = 0
+        exported_decl[0] = same(sx[i-2],"export")
+        if (graph_phase[0] == 1) {
+          graph_declare(id,sx[i],0)
+          let generic: i32 = same(sx[i+2],"async") ? i+3 : i+2
+          if (same(sx[generic],"<")) { generic_declaration(graph_symbols[0],i,sem_type_args(generic,n),arrow,end) }
+        }
+        if (packet_map[0] && scope == 0) { packet_symbol(id,sx[i]) }
+      }
+      continue
+    }
+    if (variable) {
+      // An explicit namespace type can disambiguate a local member call.
+      // Exclude ordinary type-only imports from runtime references.
+      let type_token: i32 = 0
+      if (same(sx[i+1],":") && same(sx[i+2],"typeof")) { type_token = i+3 }
+      if (same(sx[i+1],"=")) {
+        let start: i32 = same(sx[i+2],"await") ? i+3 : i+2
+        if (same(sx[start+1],"<") && same(sx[start+2],"typeof") && same(sx[start+4],">") && same(sx[start+5],"(")) { type_token = start+3 }
+      }
+      if (type_token) {
+        let ns: i32 = sem_lookup(type_token)
+        if (ns && same(bound_name[ns],"type-namespace")) {
+          sem_bind(sx[i],"*",binding_to[ns],i,scope ? pair_at[scope] : n)
+        }
+      }
+      if (risk_collect[0] && scope == 0 && same(sx[i+1],"=") && i+2 < n && (same(sx[i-2],"export") || same(sx[i+2],"function") || (same(sx[i+2],"async") && same(sx[i+3],"function")))) {
+        let last: i32 = sem_arrow_end(i+2,n)
+        // Without a semicolon the next export starts another declaration.
+        for j in i+3..last+1 {
+          if (outer_scope[j] == 0 && sl[j] > sl[j-1] && same(sx[j],"export")) { last = j-1; break }
+        }
+        ecma_risk(id,i,i,last)
+      }
+      if (graph_phase[0] == 2 && scope == 0 && same(sx[i-2],"export") && py == 0 && ic == 0) {
+        let end: i32 = graph_declaration_end(i,n,1)
+        for j in i+1..end+1 { if (outer_scope[j] == 0) { caller_at[j] = i } }
+      }
+      if (scope || (graph_phase[0] != 1 && packet_map[0] != 2 && same(sx[i],focus) == 0)) { continue }
+    }
+    let start: i32 = ic_fn || exported_call ? i : i-1
+    if (same(sx[start-1],"async")) { start -= 1 }
+    let body: i32 = close ? close+1 : i+1
+    let last: i32 = close ? close : i
+    if (exported_call) { last = close }
+    else if (py) {
+      let indent: i32 = sa[start]
+      while (indent > 0 && source[indent-1] != 10) { indent -= 1 }
+      indent = sa[start]-indent
+      while (body < n && sl[body] == sl[i]) { body += 1 }
+      last = body-1
+      while (last+1 < n && sem_steps[0] < 1000000) {
+        if (sl[last+1] != sl[last]) {
+          let a: i32 = sa[last+1]
+          if (a <= indent || source[a-indent-1] == 10 || space(i32(source[a-indent-1])) == 0) { break }
+        }
+        last += 1; sem_steps[0] += 1
+      }
+    } else {
+      while (body < n && same(sx[body],";") == 0 && body-i < 1024) {
+        if (same(sx[body],"{")) {
+          // A structural return type precedes the executable block.
+          let after_type: i32 = pair_at[body]+1
+          if (fn && close && same(sx[close+1],":") && after_type > body &&
+              (same(sx[after_type],">") || same(sx[after_type],"{") || same(sx[after_type],"|") || same(sx[after_type],"&") || same(sx[after_type],"["))) {
+            body = after_type; continue
+          }
+          break
+        }
+        if (sl[body] > sl[last]) {
+          if (variable) { break }
+          if (same(prev,"function") && close && body > close+2 && same(sx[close+1],":") && (same(sx[body],"export") || same(sx[body],"function") || same(sx[body],"async"))) { break }
+        }
+        last = body; body += 1
+      }
+      if (same(sx[body],"{") && pair_at[body]) { last = pair_at[body] }
+      else if (same(sx[body],";")) { last = body }
+    }
+    if (graph_phase[0] == 1 && py == 0 && ic == 0 && (variable || same(prev,"type"))) {
+      last = graph_declaration_end(i,n,variable)
+    }
+    if (graph_phase[0] && same(sx[body],"{") && (same(prev,"class") || same(prev,"interface"))) {
+      if (graph_phase[0] == 2) { member_heritage(i,body) }
+      member_owner[body] = i; member_class[body] = same(prev,"class") ? 1 : 2
+    }
+    if (fn && exported_call == 0 && close && last >= body && (py || same(sx[body],"{"))) {
+      if (graph_phase[0] == 2 && py == 0 && ic == 0) { caller_at[open] = i }
+      if (same(prev,"function") && bind_n[0] < 8192) { function_args[bind_n[0]] = open }
+      if (py) {
+        for j in body..last+1 { caller_at[j] = i }
+      } else { caller_at[body] = i }
+      // Only top-level separators advance a parameter position. A comma
+      // inside a generic type must not bind a type argument as a local.
+      let angle: i32 = 0
+      let ordinal: i32 = 1
+      for j in open+1..close {
+        sem_steps[0] += 1
+        if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+        if (outer_scope[j] != open) { continue }
+        if (py == 0 && same(sx[j],"<")) { angle += 1 }
+        if (angle) {
+          if (same(sx[j],">") && same(sx[j-1],"=") == 0) { angle -= 1 }
+          continue
+        }
+        if (same(sx[j],",")) { ordinal += 1; continue }
+        if (j == open+1 || same(sx[j-1],",")) {
+          param_number[j] = ordinal
+          ignore_at[j] = 1
+          sem_bind(sx[j],"",-1,j,last+1)
+        }
+      }
+    }
+    if (graph_phase[0] == 2 && scope == 0 && py == 0 && ic == 0 && variable == 0) {
+      // Bind parameter and result annotations as well as the body.
+      for j in i+1..body { caller_at[j] = i }
+      if (same(sx[body],"{")) { caller_at[body] = i }
+    }
+    if (risk_collect[0] && scope == 0 && ic == 0) {
+      if (py) { python_declaration_risks(i,start,last,open,close) }
+      else if (variable == 0) { ecma_risk(id,i,start,last) }
+    }
+    if ((nested && graph_phase[0] != 1) || (graph_phase[0] != 1 && packet_map[0] != 2 && same(sx[i],focus) == 0)) { continue }
+    if (fn && (same(sx[last],";") || (same(prev,"function") && last < body && close && same(sx[close+1],":")))) {
+      if (graph_phase[0] == 1 && same(prev,"function") && scope == 0 && close) { overload_record(id,i,open,close,body) }
+      overloads[0] += 1; continue
+    }
+    // Only a complete, top-level named function with a balanced parameter
+    // list and an actual body is direct syntax evidence. Leave aliases,
+    // overloads, signatures, recovery and inferred declarations derived.
+    direct_declaration[0] = 0
+    if (scope == 0 && incomplete[0] == 0 && overloads[0] == 0 && same(prev,"function") && open == i+1 && close > open && body == close+1 && last > body && same(sx[body],"{") && pair_at[body] == last) {
+      let lang: str = source_language(paths[id])
+      direct_declaration[0] = same(lang,"typescript") || same(lang,"javascript")
+    }
+    default_call[0] = exported_call
+    decl_kind[0] = fn ? "function" : variable ? "variable" : sem_copy(prev)
+    exported_decl[0] = same(sx[start-1],"export") || (same(sx[start-1],"default") && same(sx[start-2],"export")) || (py && begins(focus,"_") == 0)
+    ev_lo[0] = unit_start[start]; ev_hi[0] = unit_end[last]; ev_line[0] = sl[start]; ev_last[0] = sl[last]
+    if (graph_phase[0] == 1) {
+      if (variable) {
+        ev_lo[0] = unit_start[i]
+        if (same(sx[last],";") && last > i) { ev_hi[0] = unit_end[last-1]; ev_last[0] = sl[last-1] }
+      }
+      if (py) {
+        exported_decl[0] = 0
+        if (same(prev,"class")) { py_class = i; py_end = last; py_method_end = 0 }
+        if (fn && i <= py_end && i > py_method_end) { decl_kind[0] = "method" }
+        if (is_test(paths[id]) && (fn ? begins(sx[i],"test") : begins(sx[i],"Test"))) { decl_kind[0] = "test" }
+      }
+      // Non-exported constants retain their local binding for alias
+      // resolution but do not create module-level API symbols.
+      if (variable && ic == 0 && py == 0 && exported_decl[0] == 0) { continue }
+      if (py && fn && i <= py_end && i > py_method_end) {
+        py_method_end = last
+        member_symbol(id,i,py_class,start,last,"symbol",0)
+        continue
+      }
+      let prior: i32 = graph_symbols[0]
+      graph_declare(id,sx[i],same(sx[start-1],"default"))
+      // Keep the declared interface of a named export across modules.
+      // An optional service may be provided only by the consuming build.
+      if (variable && same(prev,"const") && exported_decl[0] && graph_symbols[0] > prior && py == 0 && ic == 0) {
+        let t: i32 = annotation(i)
+        if (t && sem_word(sx[t])) {
+          let end: i32 = same(sx[t+1],"|") ? t+3 : t+1
+          if (same(sx[end],"=")) { constant_ref[graph_symbols[0]] = type_ref(id,t) }
+        }
+      }
+      if (py == 0 && ic == 0 && (same(prev,"class") || same(prev,"interface") || same(prev,"type"))) {
+        dispatch_declaration(id,graph_symbols[0],i,body,last)
+      }
+      if (fn && close && py == 0 && ic == 0) { member_callback(graph_symbols[0],open,close) }
+      // Capture a named return type while its tokens still belong to this file.
+      if (fn && close && same(sx[close+1],":") && py == 0 && ic == 0) {
+        let result_type: i32 = close+2
+        if (same(sx[result_type],"Promise") && same(sx[result_type+1],"<")) { result_type += 2 }
+        if (sem_word(sx[result_type]) && generic_parameter(open,sx[result_type]) == 0 && (result_type+1 == body || (result_type == close+4 && same(sx[result_type+1],">") && result_type+2 == body))) {
+          graph_async[graph_symbols[0]] = result_type == close+4
+          graph_result[graph_symbols[0]] = graph_copy(sx[result_type])
+          result_ref[graph_symbols[0]] = type_ref(id,result_type)
+        }
+      }
+      if (fn && close && py == 0 && ic == 0 && same(prev,"function")) {
+        dispatch_factory(id,graph_symbols[0],i,start,body,last)
+        if (open > i+1) { generic_declaration(graph_symbols[0],i,open,body,last) }
+      }
+      if (exported_call || (same(sx[start-1],"default") && same(sx[start-2],"export"))) {
+        ev_lo[0] = unit_start[start-2]; ev_line[0] = sl[start-2]
+        if (exported_call && same(sx[last+1],";")) { ev_hi[0] = unit_end[last+1]; ev_last[0] = sl[last+1] }
+        let key: str = graph_id("ts-symbol",paths[id],"default export",decl_kind[0],"",ev_lo[0])
+        graph_symbol(id,"default","default export",decl_kind[0],key,exported_call,0)
+      }
+    }
+    if (packet_map[0] && scope == 0) { packet_symbol(id,sx[i]) }
+  }
+}
+// Bind literal dynamic imports and module namespace types. Type aliases
+// are only evidence for a value after an annotation or explicit assertion.
+sem_dynamic(id: i32,n: i32,origin: i32,outgoing: i32) -> void = {
+  for i in 4..n {
+    if (same(sx[i],"import") == 0 || same(sx[i+1],"(") == 0 || pair_at[i+1] != i+3) { continue }
+    let spec: str = sx[i+2]
+    if (ic_str_len(spec) < 3 || (byte_at(spec,0) != 34 && byte_at(spec,0) != 39)) { continue }
+    spec = part(spec,1,ic_str_len(spec)-1)
+    let dest: i32 = resolve_js(paths[id],spec,nearest_project(paths[id]),1)
+    if (dest < 0) { continue }
+    if (same(sx[i-1],"typeof") && same(sx[i-2],"=") && same(sx[i-4],"type")) {
+      if (graph_phase[0] == 2) { graph_relation("IMPORTS",id,dest,0,"",graph_phrase("imports * from ",spec,"",""),"3",0,0) }
+      sem_bind(sx[i-3],"type-namespace",dest,4,n)
+      if (graph_phase[0] == 2 && bind_n[0]) { graph_type_binding[bind_n[0]] = graph_lookup(id,sx[i-3],0) }
+      continue
+    }
+    if (outgoing || dest == origin) { sem_event(id,dest,"IMPORTS",i,i+3,"","") }
+    let eq: i32 = same(sx[i-1],"await") ? i-2 : i-1
+    if (same(sx[eq],"=") == 0) { continue }
+    let name: i32 = eq-1
+    let start: i32 = same(sx[name],"}") ? pair_at[name] : name
+    if (start < 5 || (same(sx[start-1],"const") == 0 && same(sx[start-1],"let") == 0)) { continue }
+    let scope: i32 = outer_scope[start]
+    let stop: i32 = scope ? pair_at[scope] : n
+    if (start == name) { sem_bind(sx[name],"*",dest,i+4,stop) }
+    else {
+      let j: i32 = start+1
+      while (j < name) {
+        let local: i32 = same(sx[j+1],":") && j+2 < name ? j+2 : j
+        sem_bind(sx[local],sx[j],dest,i+4,stop)
+        j = local+1
+      }
+    }
+  }
+  for i in 5..n {
+    if (same(sx[i-1],"const") == 0 && same(sx[i-1],"let") == 0) { continue }
+    let alias: i32 = 0
+    if (same(sx[i+1],":")) { alias = i+2 }
+    else if (same(sx[i+1],"=")) {
+      let start: i32 = same(sx[i+2],"await") ? i+3 : i+2
+      if (same(sx[start+1],"(") && pair_at[start+1] && same(sx[pair_at[start+1]+1],"as")) { alias = pair_at[start+1]+2 }
+    }
+    if (alias == 0 || alias >= n) { continue }
+    let b: i32 = sem_lookup(alias)
+    if (b && same(bound_name[b],"type-namespace")) {
+      let scope: i32 = outer_scope[i]
+      sem_bind(sx[i],"*",binding_to[b],alias+1,scope ? pair_at[scope] : n)
+    }
+  }
+}
+sem_public(path: str) -> i32 = {
+  let name: str = part(path,basename_at(path),ic_str_len(path))
+  let dot: i32 = ic_byte_index(name,'.',0)
+  if (dot < 1) { return 0 }
+  let stem: str = part(name,0,dot)
+  let lang: str = source_language(path)
+  if (same(lang,"typescript") == 0 && same(lang,"javascript") == 0 && same(lang,"python") == 0) { return 0 }
+  same(stem,"main") || same(stem,"server") || same(stem,"app") || same(stem,"api") || same(stem,"routes") || (same(lang,"python") ? same(stem,"__init__") : same(stem,"router") || same(stem,"index"))
+}
+sem_read(id: i32) -> i32 = {
+  let len: i32 = sizes[id]
+  if (len < 0) { incomplete[0] = 1; return -1 }
+  let end: i32 = retained_end[id]
+  if (end >= len) { ic_copy_at(source,0,part(ic_str_view(retained,end),end-len,end)) }
+  else if (read_source(id) != len || fingerprint(source,len) != stamps[id]) { incomplete[0] = 1; return -1 }
+  len
+}
+// IC uses whole modules. Read top-level function signatures before resolving
+// unqualified calls. Ambiguous imports must not pick a winner by file order.
+sem_ic_modules(id: i32) -> void = {
+  let e: i32 = first_out[id]
+  let remaining: i32 = 128
+  while (e >= 0) {
+    if (remaining == 0) { incomplete[0] = 1; return }
+    let dest: i32 = dst_id[e]
+    e = next_out[e]; remaining -= 1
+    if (ends(paths[dest],".ic") == 0) { continue }
+    let len: i32 = sem_read(dest)
+    if (len < 0) { continue }
+    let n: i32 = sem_tokens(len,0)
+    for j in 4..n {
+      if (outer_scope[j] || same(sx[j+1],"(") == 0 || sem_word(sx[j]) == 0) { continue }
+      let end: i32 = pair_at[j+1]
+      if (end && same(sx[end+1],"-") && same(sx[end+2],">")) {
+        let existing: i32 = sem_lookup(j)
+        let name: str = sem_copy(sx[j])
+        if (existing && binding_to[existing] != dest) { binding_to[existing] = -1; incomplete[0] = 1 }
+        else { sem_bind(name,name,dest,4,65540) }
+      }
+    }
+  }
+}
+// A graph callback retains its declaration ID across lexical scopes.
+// Conflicting direct arguments invalidate the inferred target.
+// Keep the invocation's local binding distinct from the supplied implementation.
+@static let callback_at: i32[65552] = {0}
+@static let callback_symbol, callback_token, callback_pattern, callback_object: i32[8193] = {0}
+callback_target(id: i32,i: i32,n: i32) -> i32 = {
+  let b: i32 = sem_lookup(i)
+  if (b == 0 || binding_to[b] != id || same(bound_name[b],sx[i]) == 0 || receiver_decl[b] == 0) { return 0 }
+  if (function_args[b] == 0 && sem_arrow(receiver_decl[b],n) == 0) { return 0 }
+  graph_bound(id,sx[i],i)
+}
+callback_link(b: i32,t: i32,local: i32) -> void = {
+  callback_token[b] = local
+  if (t) { callback_symbol[b] = callback_symbol[b] && callback_symbol[b] != t ? -1 : t }
+}
+// Only match a field from an actual object argument to a destructuring
+// binding of the same parameter. Spreads and computed keys can override it.
+callback_fields(id: i32,obj: i32,pattern: i32,n: i32) -> void = {
+  let end: i32 = pair_at[obj]
+  if (end <= obj || pair_at[pattern] <= pattern) { return }
+  for i in obj+1..end {
+    sem_steps[0] += 1
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+    if (outer_scope[i] == obj && (i == obj+1 || same(sx[i-1],",")) && sem_word(sx[i]) == 0) { return }
+  }
+  for i in obj+1..end {
+    if (outer_scope[i] != obj || (i != obj+1 && same(sx[i-1],",") == 0)) { continue }
+    let value: i32 = same(sx[i+1],":") ? i+2 : i
+    if (value >= end || (value+1 != end && same(sx[value+1],",") == 0)) { continue }
+    let t: i32 = callback_target(id,value,n)
+    if (t == 0) { continue }
+    let unique: i32 = 1
+    for k in obj+1..end {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      if (k != i && outer_scope[k] == obj && (k == obj+1 || same(sx[k-1],",")) && same(sx[k],sx[i])) { unique = 0; break }
+    }
+    if (unique == 0) { continue }
+    for j in pattern+1..pair_at[pattern] {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      if (outer_scope[j] != pattern || (j != pattern+1 && same(sx[j-1],",") == 0) || same(sx[i],sx[j]) == 0) { continue }
+      let local: i32 = same(sx[j+1],":") ? j+2 : j
+      let b: i32 = sem_lookup(local)
+      if (b && binding_start[b] == pattern && binding_to[b] < 0) { callback_link(b,t,local) }
+    }
+  }
+}
+// Follow one direct callback argument to a same-file function. Require the
+// actual parameter binding, keeping unrelated same-named locals separate.
+sem_callbacks(id: i32,n: i32,focus: str) -> void = {
+  let graph: i32 = graph_phase[0] == 2
+  for i in 6..n {
+    if (ignore_at[i] || (graph == 0 && same(sx[i],focus) == 0)) { continue }
+    let args: i32 = outer_scope[i]
+    if (args < 5 || same(sx[args],"(") == 0 || same(sx[args-2],".") || pair_at[args] <= i) { continue }
+    if (i != args+1 && same(sx[i-1],",") == 0) { continue }
+    let obj: i32 = graph && same(sx[i],"{") ? i : 0
+    let after: i32 = obj ? pair_at[obj]+1 : i+1
+    if (after != pair_at[args] && same(sx[after],",") == 0) { continue }
+    if ((obj == 0 && sem_word(sx[i]) == 0) || sem_word(sx[args-1]) == 0 || ignore_at[args-1]) { continue }
+    let callee: i32 = sem_lookup(args-1)
+    if (callee == 0 || binding_to[callee] != id) { continue }
+    let open: i32 = function_args[callee]
+    if (open == 0) { continue }
+    let target: i32 = 0
+    if (obj == 0) {
+      let actual: i32 = sem_lookup(i)
+      if (actual == 0) { continue }
+      if (graph) {
+        obj = callback_object[actual]
+        if (obj == 0) { target = callback_target(id,i,n); if (target == 0) { continue } }
+      } else if (binding_to[actual] != id || same(bound_name[actual],focus) == 0) { continue }
+    }
+    let slot: i32 = 0
+    for j in args+1..i {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      if (outer_scope[j] == args && same(sx[j],",")) { slot += 1 }
+      if (outer_scope[j] == args && same(sx[j],".") && same(sx[j+1],".")) { slot = -1; break }
+    }
+    if (slot < 0) { continue }
+    for j in open+1..pair_at[open] {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      if (outer_scope[j] == open && param_number[j] == slot+1) {
+        let param: i32 = sem_lookup(j)
+        if (obj && same(sx[j],"{")) { callback_fields(id,obj,j,n) }
+        else if (param && binding_to[param] == -1 && binding_start[param] == j && binding_end[param] > pair_at[open]) {
+          if (obj) {
+            if (callback_pattern[param]) { callback_fields(id,obj,callback_pattern[param],n) }
+          } else if (graph) { callback_link(param,target,j) }
+          else { binding_to[param] = id; bound_name[param] = focus }
+        }
+        break
+      }
+    }
+  }
+}
+// A TypeScript invocation can have nested type arguments before the
+// parameter list. Reject unmatched comparisons and cap speculative work.
+sem_type_args(start: i32,n: i32) -> i32 = { sem_angle_end(start,n,1) }
+sem_angle_end(start: i32,n: i32,require_call: i32) -> i32 = {
+  let depth: i32 = 1
+  let i: i32 = start+1
+  while (i < n && i-start <= 256) {
+    sem_steps[0] += 1
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return start }
+    let token: str = sx[i]
+    if (same(token,"<")) { depth += 1 }
+    else if (same(token,">") && same(sx[i-1],"=") == 0) {
+      depth -= 1
+      if (depth == 0) {
+        if (i > start+1 && (require_call == 0 || same(sx[i+1],"("))) { return i+1 }
+        return start
+      }
+    } else if (same(token,"(") || same(token,"[") || same(token,"{")) {
+      if (pair_at[i] <= i) { return start }
+      i = pair_at[i]
+    } else if (same(token,";") || same(token,")") || same(token,"}") || same(token,"]") || same(token,"+") || same(token,"/")) { return start }
+    i += 1
+  }
+  start
+}
+sem_file(id: i32,origin: i32,focus: str,outgoing: i32) -> void = {
+  let py: i32 = ends(paths[id],".py")
+  let ic: i32 = ends(paths[id],".ic")
+  bind_n[0] = 0; objects[0] = 0
+  for i in 0..4096 { binding_head[i] = 0 }
+  sem_steps[0] = 0
+  if (outgoing && ic && graph_phase[0] != 1) { sem_ic_modules(id) }
+  let len: i32 = sem_read(id)
+  if (len < 0) { return }
+  let n: i32 = sem_tokens(len,py)
+  if (graph_phase[0] == 1 && graph_decorated[id]) {
+    graph_decorated[id] = 0
+    for j in 4..n { if (same(sx[j],"@")) { graph_decorated[id] = 1; break } }
+  }
+  if (risk_collect[0] && py) {
+    model_import[0] = 0; sql_import[0] = 0; model_base[0] = 0; model_bytes[0] = len
+    python_wiring(n)
+  }
+  sem_imports(id,n,py,ic,focus,origin,outgoing)
+  sem_declarations(id,n,py,ic,id == origin ? focus : "")
+  if (risk_collect[0]) { owner_risks(id,len) }
+  if (graph_phase[0] == 1) {
+    if (ends(paths[id],".ts") || ends(paths[id],".tsx")) { graph_factories(id,n) }
+    return
+  }
+  if (py == 0 && ic == 0) {
+    sem_dynamic(id,n,origin,outgoing)
+    if (graph_phase[0] == 2) { member_bindings(n) }
+  }
+  // A callback parameter hides any imported binding of the same name.
+  for i in 5..n {
+    if (same(sx[i],"=") == 0 || same(sx[i+1],">") == 0) { continue }
+    // A predicate return type is not an unparenthesized parameter.
+    if (same(sx[i-2],"is") || (same(sx[i-2],":") && same(sx[i-3],")"))) { continue }
+    let start: i32 = same(sx[i-1],")") ? pair_at[i-1]+1 : i-1
+    if (start < 4) { continue }
+    let stop: i32 = i+2
+    if (same(sx[stop],"{") && pair_at[stop]) { stop = pair_at[stop]+1 }
+    else {
+      while (stop < n && sem_steps[0] < 1000000 && same(sx[stop],";") == 0 && same(sx[stop],",") == 0 && same(sx[stop],")") == 0) {
+        sem_steps[0] += 1
+        if (pair_at[stop] > stop) { stop = pair_at[stop] }
+        stop += 1
+      }
+    }
+    for j in start..i {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      if (j == start || same(sx[j-1],",")) { sem_bind(sx[j],"",-1,j,stop) }
+    }
+  }
+  if (py == 0 && ic == 0) {
+    if (id == origin && ic_str_len(focus) && exported_decl[0] == 0 && same(decl_kind[0],"function")) {
+      for j in 4..n {
+        if (outer_scope[j] == 0 && same(sx[j],"export")) { default_only[0] = 1; break }
+      }
+    }
+    alias_values(id,n,origin,focus)
+    if (graph_phase[0] == 2 && factory_count[0]) { graph_factory_calls(id,n) }
+  }
+  if (py == 0 && ic == 0 && (graph_phase[0] == 2 || (id == origin && ic_str_len(focus)))) { sem_callbacks(id,n,focus) }
+  if (outgoing == 0 && ends(paths[id],".ts") && ic_str_len(focus)) {
+    if (id == origin && exported_decl[0] == 0 && same(decl_kind[0],"function")) { factory_origin(n,focus) }
+    else if (id != origin && pending_calls[0]) { factory_importer(n,origin,focus) }
+  }
+  if (outgoing && sem_public(paths[id]) && n > 4) { sem_event(id,id,"RISK",4,4,"","") }
+  for i in 4..n {
+    let scope: i32 = outer_scope[i]
+    if (caller_at[i] == 0) { caller_at[i] = caller_at[scope] }
+    if (graph_phase[0] == 2 && member_receiver[i]) { member_contract(id,i) }
+    if (ignore_at[i] || sem_word(sx[i]) == 0 || (same(sx[i-1],".") && same(sx[i-2],".") == 0)) { continue }
+    let b: i32 = sem_lookup(i)
+    if (graph_phase[0] == 2 && py == 0 && ic == 0) {
+      if (i >= 7 && same(sx[i-1],"=") && same(sx[i-2],"}") && pair_at[i-2] > 4 && same(sx[pair_at[i-2]-1],"const")) {
+        destructured_calls(id,i,b,n)
+      }
+      if (initializer[i-1] && same(sx[i],"new")) { capture_box(id,i,n) }
+      if (b && (same(sx[i+1],"(") || same(sx[i+1],"<")) && (same(sx[i-1],"=") || same(sx[i-1],"await"))) {
+        if (same(bound_name[b],"react:ref") || same(bound_name[b],"react:state")) { react_value(id,i,b,n) }
+        else { capture_generic(id,i,n) }
+      }
+      // An assignment invalidates a local factory's original return shape.
+      if (function_args[b] && (logical_write(i+1) || (same(sx[i+1],"=") && same(sx[i+2],"=") == 0 && same(sx[i+2],">") == 0))) {
+        function_args[b] = 0
+      }
+      if (receiver_decl[b]) {
+        if (same(sx[i+1],"=") && same(sx[i+2],"=") == 0 && same(sx[i+2],">") == 0) { receiver_write(id,b,i,n) }
+        else if (logical_write(i+1)) { reassigned[b] = 1; receiver_result[b] = 0; callback_symbol[b] = 0 }
+        if (same(sx[i-1],"=")) { receiver_alias(id,i,b,n) }
+        if (same(sx[i+1],".") || same(sx[i+1],"[") || same(sx[i+1],"?")) { property_write(i,b,n) }
+      }
+      if (same(sx[i+1],".") || same(sx[i+1],"?")) {
+        if (prompt_deadline[0]) { prompt_check_call(id,i,n) }
+        if (reassigned[b] == 0 && dispatch_use(id,i,b,n) == 0) { member_use(id,i,b,n) }
+      } else if (reassigned[b] == 0 && (same(sx[i+1],"[") || (b && (same(sx[i+1],"<") || (same(sx[i+1],"(") && (same(sx[pair_at[i+1]+1],".") || same(sx[pair_at[i+1]+1],"?"))))))) { dispatch_use(id,i,b,n) }
+    }
+    if (graph_phase[0] == 2 && b && graph_type_binding[b]) {
+      let target: i32 = graph_type_binding[b]
+      if (same(sx[i+1],"(") == 0 && same(sx[i+1],":") == 0) {
+        let relation: str = heritage[i] == 1 ? "EXTENDS" : heritage[i] == 2 ? "IMPLEMENTS" : "TYPE_REFERENCE"
+        graph_event(id,graph_owner[target],relation,i,i,sx[caller_at[i]],graph_name[target])
+      }
+      continue
+    }
+    if (b && callback_symbol[b] > 0 && same(sx[i+1],"(") && pair_at[i+1] > i+1) {
+      let t: i32 = callback_symbol[b]
+      callback_at[i] = callback_token[b]
+      graph_usage(id,t,"CALLS",i,pair_at[i+1],sx[caller_at[i]],graph_name[t])
+      continue
+    }
+    if (b == 0 || binding_to[b] < 0 || same(bound_name[b],"type-namespace")) { continue }
+    if (outgoing && ic_str_len(focus) && same(sx[caller_at[i]],focus) == 0) { continue }
+    let dest: i32 = binding_to[b]
+    let name: str = bound_name[b]
+    let pos: i32 = i
+    if (same(name,"*")) {
+      if (same(sx[i+1],".") && sem_word(sx[i+2])) { pos += 2; name = sx[pos] }
+      else {
+        let key: i32 = same(sx[i+1],"?") && same(sx[i+2],".") ? i+3 : i+1
+        if (py || ic || key >= n) { continue }
+        name = namespace_key(key)
+        if (ic_str_len(name) == 0) { continue }
+        pos = key+2
+      }
+    }
+    if (outgoing == 0 && ic_str_len(focus)) {
+      if (id == origin && dest == origin ? same(name,focus) == 0 : alias_target(dest,origin,name) == 0) { continue }
+      dest = origin; name = focus
+    }
+    if (outgoing == 0 && dest != origin) { continue }
+    let kind: str = "REFERENCES"
+    let last: i32 = pos
+    let call: i32 = pos+1
+    let first: i32 = i
+    if (py == 0 && ic == 0) {
+      call = alias_suffix(i,call,n)
+      while (first > 4 && i-first < 32 && same(sx[first-1],"(") && pair_at[first-1] == call) {
+        // Argument lists are not grouping parentheses.
+        if ((sem_word(sx[first-2]) && same(sx[first-2],"return") == 0 && same(sx[first-2],"await") == 0) || same(sx[first-2],")") || same(sx[first-2],"]")) { break }
+        first -= 1; call = alias_suffix(i,call+1,n)
+      }
+    }
+    if (same(sx[call],"?") && same(sx[call+1],".")) { call += 2 }
+    if (py == 0 && ic == 0 && same(sx[call],"<")) { call = sem_type_args(call,n) }
+    if (same(sx[call],"(") && pair_at[call]) { kind = "CALLS"; last = pair_at[call] }
+    else if (graph_phase[0] == 2 && heritage[i]) { kind = heritage[i] == 1 ? "EXTENDS" : "IMPLEMENTS" }
+    else if (graph_phase[0] == 2 && same(sx[i-1],"extends")) { kind = "TYPE_REFERENCE" }
+    else if (same(sx[i-1],"extends")) { kind = "EXTENDS" }
+    else if (same(sx[i-1],"implements")) { kind = "IMPLEMENTS" }
+    else if (same(sx[pos+1],":")) { continue }
+    sem_event(id,dest,kind,same(kind,"CALLS") ? first : i,last,sx[caller_at[i]],name)
+    if (same(kind,"CALLS") && (graph_phase[0] == 0 || dest != id) && (outgoing || ic_str_len(focus) == 0)) {
+      sem_event(id,dest,"REFERENCES",i,pos,sx[caller_at[i]],name)
+    }
+  }
+  if (graph_phase[0] == 2 && py == 0 && ic == 0) { graph_test_targets(id,n) }
+  if (sem_steps[0] >= 1000000) { incomplete[0] = 1 }
+}
+sem_analyze(mode: i32,origin: i32,focus: str) -> void = {
+  default_origin[0] = 0; default_only[0] = 0; alias_used[0] = 0
+  pending_calls[0] = 0
+  ev_n[0] = 0; names_used[0] = 0; self_edges[0] = 0; incomplete[0] = 0
+  decl_kind[0] = ""; overloads[0] = 0
+  for i in 0..file_count[0] { resolved_until[i] = 0; seen_usage[i] = 0; alias_link[i] = 0; reexport_name[i] = "" }
+  reexport_n[0] = 1; reexport_name[origin] = focus; reexport_id[0] = origin
+  sem_file(origin,origin,focus,mode == 7)
+  risk_collect[0] = 0
+  if (mode == 7) { return }
+  let idx: i32 = 0
+  let remaining: i32 = 128
+  while (idx < reexport_n[0]) {
+    let edge: i32 = first_in[reexport_id[idx]]
+    idx += 1
+    while (edge >= 0) {
+      if (remaining == 0 || ev_n[0] >= 512) { incomplete[0] = 1; return }
+      let from: i32 = src_id[edge]
+      if (from != origin && resolved_until[from] < idx) {
+        sem_file(from,origin,focus,0)
+        resolved_until[from] = reexport_n[0]
+        remaining -= 1
+      }
+      edge = next_in[edge]
+    }
+  }
+}
+sem_range(k: i32) -> void = {
+  put(",\"range\":{\"startLine\":"); num(ev_line[k]); put(",\"endLine\":"); num(ev_last[k])
+  put(",\"startByte\":"); num(ev_lo[k]); put(",\"endByte\":"); num(ev_hi[k]); put("}")
+}
+// A missing '@' in the retained file proves this declaration has no
+// decorators. Files that contain decorator syntax remain unspecified until
+// the compiler event carries the exact decorator spans; do not guess them.
+sem_empty_decorators(origin: i32) -> void = {
+  let n: i32 = sizes[origin]
+  let end: i32 = retained_end[origin]
+  if (n <= 0 || end < n) { return }
+  let text: str = part(ic_str_view(retained,end),end-n,end)
+  for i in 0..n { if (byte_at(text,i) == '@') { return } }
+  put(",\"decorators\":[]")
+}
+// Retain the ID of each exact declaration while the source is already
+// tokenized. Anchors can then refer to the same symbol without a rescan.
+@static let anchor_file, anchor_line: i32[32] = {0}
+@static let anchor_ids: u8[512] = {0}
+sem_symbol_body(origin: i32,focus: str) -> void = {
+  let key: u8[8192] = {0}
+  let sha: u8[41] = {0}
+  let p: i32[1] = {0}
+  ic_buf_str(key,p,8192,default_call[0] ? "ts-symbol" : "symbol"); p[0] += 1
+  ic_buf_str(key,p,8192,paths[origin]); p[0] += 1
+  ic_buf_str(key,p,8192,focus); p[0] += 1
+  ic_buf_str(key,p,8192,decl_kind[0]); p[0] += 1
+  ic_buf_i64(key,p,8192,i64(ev_lo[0]))
+  ic_sha1_text(ic_str_view(key,p[0]),sha)
+  if (packet_map[0] == 1 && packet_n[0] < 32) {
+    anchor_file[packet_n[0]] = origin
+    anchor_line[packet_n[0]] = ev_line[0]
+    if (facts_live[0] && graph_source[0] == 1) {
+      let symbol: i32 = fact_symbol(origin,focus)
+      if (symbol >= 0 && ic_str_len(fact_id[symbol]) == 18 && same(part(fact_id[symbol],1,17),ic_str_view(sha,16)) && ic_str_len(fact_body[symbol]) <= 8192) {
+        ic_copy_at(anchor_ids,16*packet_n[0],ic_str_view(sha,16))
+        put(fact_body[symbol]); return
+      }
+    }
+    ic_copy_at(anchor_ids,16*packet_n[0],ic_str_view(sha,16))
+  }
+  put("{\"type\":\"Symbol\",\"id\":"); quoted(ic_str_view(sha,16))
+  put(",\"source\":\"instacalc\",\"confidence\":")
+  quoted(packet_map[0] && direct_declaration[0] ? "authoritative" : "derived")
+  put(",\"path\":"); quoted(paths[origin]); sem_range(0)
+  put(",\"name\":"); quoted(focus); put(",\"qualifiedName\":"); quoted(focus)
+  put(",\"kind\":"); quoted(decl_kind[0]); put(",\"language\":"); quoted(source_language(paths[origin]))
+  put(",\"exported\":"); boolean(exported_decl[0])
+  sem_empty_decorators(origin)
+  if (serving[0] && response_format[0] == 2 && (packet_map[0] || same(ic_str_view(tool_bytes,tool_length[0]),"symbol_context"))) { symbol_snapshot() }
+  if (overloads[0]) { put(",\"overloadCount\":"); num(overloads[0]) }
+  put("}")
+}
+@static let neighborhood_count: i32[1] = {0}
+neighborhood_edge(kind: str,from: i32,to: i32,k: i32,limit: i32) -> void = {
+  neighborhood_count[0] += 1
+  if (neighborhood_count[0] > limit) { incomplete[0] = 1; return }
+  if (neighborhood_count[0] > 1) { put(",") }
+  put("{\"schemaVersion\":1,\"source\":\"instacalc\",\"edgeKind\":"); quoted(kind)
+  put(",\"fromPath\":"); quoted(paths[from]); put(",\"toPath\":"); quoted(paths[to])
+  put(",\"confidence\":"); quoted(same(kind,"RISK") ? "heuristic" : "derived")
+  put(",\"degraded\":"); boolean(incomplete[0]); sem_range(k); put("}")
+}
+sem_neighborhood(origin: i32,limit: i32) -> void = {
+  neighborhood_count[0] = 0
+  put("[")
+  if (ic_str_len(decl_kind[0])) {
+    neighborhood_edge("DEFINES",origin,origin,0,limit)
+    if (exported_decl[0]) { neighborhood_edge("EXPORTS",origin,origin,0,limit) }
+  }
+  for k in 1..ev_n[0]+1 {
+    neighborhood_edge(ev_kind[k],ev_from[k],ev_to[k],k,limit)
+    // A resolved call is also a reference. Keep these as distinct graph
+    // relations without double counting the call in callers or references.
+    if (same(ev_kind[k],"CALLS")) { neighborhood_edge("REFERENCES",ev_from[k],ev_to[k],k,limit) }
+  }
+  put("]")
+}
+sem_array(calls: i32,limit: i32) -> void = {
+  put("[")
+  let count: i32 = 0
+  for k in 1..ev_n[0]+1 {
+    if (calls == 1 && same(ev_kind[k],"CALLS") == 0) { continue }
+    if (calls == 2 && same(ev_kind[k],"IMPORTS")) { continue }
+    if (calls == 3 && same(ev_kind[k],"IMPORTS") == 0) { continue }
+    if (count >= limit) { incomplete[0] = 1; break }
+    if (count) { put(",") }
+    if (calls == 4) {
+      put("{\"schemaVersion\":1,\"source\":\"instacalc\",\"edgeKind\":"); quoted(ev_kind[k])
+      put(",\"fromPath\":"); quoted(paths[ev_from[k]]); put(",\"toPath\":"); quoted(paths[ev_to[k]])
+      put(",\"confidence\":"); quoted(same(ev_kind[k],"RISK") ? "heuristic" : "derived")
+      put(",\"degraded\":"); boolean(incomplete[0]); put("}")
+      count += 1; continue
+    }
+    if (calls == 3) {
+      put("{\"type\":\"ImportEdge\",\"source\":\"instacalc\",\"confidence\":\"derived\",\"path\":"); quoted(paths[ev_from[k]])
+      put(",\"resolvedPath\":"); quoted(paths[ev_to[k]]); sem_range(k); put("}")
+      count += 1; continue
+    }
+    put("{\"type\":\"GraphEdge\",\"source\":\"instacalc\",\"edgeKind\":"); quoted(ev_kind[k])
+    put(",\"fromPath\":"); quoted(paths[ev_from[k]]); put(",\"toPath\":"); quoted(paths[ev_to[k]])
+    if (ic_str_len(ev_caller[k])) { put(",\"fromSymbol\":"); quoted(ev_caller[k]) }
+    if (ic_str_len(ev_target[k])) { put(",\"toSymbol\":"); quoted(ev_target[k]) }
+    if (same(ev_kind[k],"RISK")) { put(",\"confidence\":\"heuristic\",\"reason\":\"public entry point\"") }
+    else { put(",\"confidence\":\"derived\""); sem_range(k) }
+    put("}"); count += 1
+  }
+  put("]")
+}
+sem_emit(mode: i32,origin: i32,focus: str,limit: i32) -> i32 = {
+  if (facts_live[0] && (mode != 11 || fact_direct_symbol(origin,focus)) && facts_emit(mode,origin,focus,limit)) { return 1 }
+  if (compiler_target[0] >= 0) { compiler_evidence(limit) }
+  if (ic_str_len(decl_kind[0])) { put(",\"symbol\":"); sem_symbol_body(origin,focus) }
+  if (mode == 11) {
+    put(",\"callers\":"); sem_array(1,limit)
+    put(",\"references\":"); sem_array(2,limit)
+    put(",\"importers\":"); sem_array(3,limit)
+  } else { put(",\"edges\":"); sem_array(0,limit) }
+  if (serving[0]) {
+    put(",\"edgeEvidence\":")
+    if (mode == 11 && facts_live[0] && fact_symbol_evidence(origin,focus,limit)) { }
+    else if (mode == 11) { sem_neighborhood(origin,limit) } else { sem_array(4,limit) }
+  }
+  put(",\"semanticAnalysis\":{\"source\":\"instacalc\",\"offsetEncoding\":\"utf-16\",\"truncated\":"); boolean(incomplete[0]); put("}")
+  0
+}

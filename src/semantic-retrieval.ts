@@ -1,3 +1,4 @@
+import { instacalc } from "./instacalc.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -279,13 +280,21 @@ export async function semanticLaneEntriesForQuery(index: CodexaIndex, query: str
   }
 
   const queryVector = normalizeVector(queryEmbedding);
+  const nativeQuery = instacalc && new Float64Array(queryVector);
+  const scratch = nativeQuery && new Float64Array(nativeQuery.length);
   const byPath = new Map<string, SemanticLaneEntry>();
   for (const record of vectors) {
     const file = fileByPath.get(record.path);
     if (!file || record.embedding.length !== manifest.dimensions) {
       continue;
     }
-    const similarity = dot(queryVector, normalizeVector(record.embedding));
+    let similarity: number;
+    if (instacalc && nativeQuery && scratch) {
+      scratch.set(record.embedding);
+      similarity = instacalc.similarity(nativeQuery, scratch);
+    } else {
+      similarity = dot(queryVector, normalizeVector(record.embedding));
+    }
     if (!Number.isFinite(similarity) || similarity <= 0.12) {
       continue;
     }

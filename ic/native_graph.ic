@@ -1,0 +1,616 @@
+// Collect declarations before edges. All token slices expire at the next
+// file, so the symbol table owns names and IDs independently of the lexer.
+@static let graph_phase, graph_failed, graph_size, graph_mark, graph_symbols, graph_edges, graph_rows: i32[1] = {0}
+@static let graph_file_id: str[65536] = {""}
+@static let graph_name, graph_symbol_id: str[65537] = {""}
+@static let graph_type_binding: i32[8193] = {0}
+@static let graph_type, graph_next, graph_owner, graph_public: i32[65537] = {0}
+@static let graph_tested, graph_head, graph_default: i32[65536] = {0}
+@static let graph_pool: u8[8388608] = {0}
+@static let graph_used: i32[1] = {0}
+@static let graph_stamp: u8[32] = {0}
+@static let graph_key: u8[32768] = {0}
+@static let graph_key_n: i32[1] = {0}
+@static let graph_sha: u8[41] = {0}
+@static let graph_seen: i32[524288] = {0}
+@static let graph_lines: i32[1] = {0}
+@static let graph_touched: i32[262144] = {0}
+@static let graph_ids: str[262144] = {""}
+@static let graph_source: i32[1] = {0}
+
+graph_copy(text: str) -> str = {
+  let a: i32 = graph_used[0]
+  let n: i32 = ic_str_len(text)
+  if (n > 8388608-a) { graph_failed[0] = 1; return "" }
+  ic_copy_at(graph_pool,a,text)
+  graph_used[0] += n
+  part(ic_str_view(graph_pool,a+n),a,a+n)
+}
+graph_key_part(text: str) -> void = {
+  if (graph_key_n[0]+ic_str_len(text)+2 >= 32768) { graph_failed[0] = 1; return }
+  if (graph_key_n[0]) { graph_key[graph_key_n[0]] = 0; graph_key_n[0] += 1 }
+  ic_buf_str(graph_key,graph_key_n,32768,text)
+}
+graph_id(kind: str,a: str,b: str,c: str,d: str,offset: i32) -> str = {
+  graph_key_n[0] = 0
+  graph_key_part(kind); graph_key_part(a)
+  if (ic_str_len(b)) { graph_key_part(b) }
+  if (ic_str_len(c)) { graph_key_part(c) }
+  let suffix: i32 = same(kind,"usage") || same(kind,"placeholder-risk")
+  if (ic_str_len(d) && suffix == 0) { graph_key_part(d) }
+  if (offset >= 0) {
+    if (graph_key_n[0] > 32740) { graph_failed[0] = 1; return "" }
+    graph_key_part("")
+    ic_buf_i64(graph_key,graph_key_n,32768,offset)
+  }
+  if (suffix && ic_str_len(d)) { graph_key_part(d) }
+  ic_sha1_text(ic_str_view(graph_key,graph_key_n[0]),graph_sha)
+  ic_str_view(graph_sha,16)
+}
+// Stable keys also deduplicate repeated imports. Compare complete IDs
+// after probing so unrelated rows in the same bucket survive.
+graph_unique(key: str) -> i32 = {
+  if (graph_failed[0]) { return 0 }
+  let h: i32 = 0
+  for j in 0..ic_str_len(key) { h = (h*31+byte_at(key,j))%524288 }
+  while (graph_seen[h]) {
+    if (same(graph_ids[graph_seen[h]-1],key)) { return 0 }
+    h = (h+1)%524288
+  }
+  if (graph_rows[0] >= 262144) { graph_failed[0] = 1; return 0 }
+  graph_touched[graph_rows[0]] = h
+  graph_ids[graph_rows[0]] = graph_copy(key)
+  graph_rows[0] += 1; graph_seen[h] = graph_rows[0]
+  1
+}
+graph_end() -> void = {
+  put(",\"snapshotId\":"); quoted(part(state(),0,16))
+  put(",\"indexedAt\":"); quoted(ic_str_view(graph_stamp,20)); put("}\n")
+  let start: i32 = graph_mark[0]
+  let n: i32 = written[0]-start
+  graph_lines[0] += 1
+  if (graph_lines[0] > 262144 || overflow[0] || n <= 1 || n > 65536 || n > 134217728-graph_size[0]) { graph_failed[0] = 1 }
+  if (graph_failed[0] == 0) {
+    ic_copy_at(facts_bytes,graph_size[0],part(output(),start,written[0]))
+    graph_size[0] += n
+  }
+  written[0] = start
+}
+graph_range(a: i32,b: i32) -> void = {
+  put(",\"range\":{\"startLine\":"); num(sl[a]); put(",\"endLine\":"); num(sl[b])
+  put(",\"startByte\":"); num(unit_start[a]); put(",\"endByte\":"); num(unit_end[b]); put("}")
+}
+// A callback invocation has two useful targets. The edge keeps the
+// implementation ID, while viaBinding identifies the local parameter or
+// saved function in the caller file. Tokens 1 and 2 hold cross-file calls.
+graph_callback(a: i32,caller: i32) -> void = {
+  let local: i32 = callback_at[a]
+  let factory: i32 = a == 1 && factory_target[caller] > 0
+  if (local == 0 && factory == 0) { return }
+  let line: i32 = factory ? factory_binding_line[caller] : sl[local]
+  put(",\"viaBinding\":{\"name\":"); quoted(factory ? factory_binding_name[caller] : sx[local])
+  put(",\"range\":{\"startLine\":"); num(line); put(",\"endLine\":"); num(line)
+  put(",\"startByte\":"); num(factory ? factory_binding_lo[caller] : unit_start[local])
+  put(",\"endByte\":"); num(factory ? factory_binding_hi[caller] : unit_end[local]); put("}}")
+}
+graph_bucket(id: i32,name: str) -> i32 = { (id*257+sem_slot(name))%65536 }
+graph_lookup(id: i32,name: str,external: i32) -> i32 = {
+  if (ic_str_len(name) == 0) { return 0 }
+  if (external && same(name,"default")) { return graph_default[id] }
+  let i: i32 = graph_head[graph_bucket(id,name)]
+  let found: i32 = 0
+  while (i) {
+    if (graph_owner[i] == id && same(graph_name[i],name) && (external == 0 || graph_public[i])) {
+      if (found) { return 0 }
+      found = i
+    }
+    i = graph_next[i]
+  }
+  found
+}
+// Store forwarding clauses in the declaration pass, before importers are
+// visited. An explicit export outranks stars. Stars never forward default.
+@static let forward_head: i32[65536] = {0}
+@static let forward_next, forward_to, forward_type: i32[65537] = {0}
+@static let forward_as, forward_name: str[65537] = {""}
+@static let forward_n: i32[1] = {0}
+graph_forward(id: i32,to: i32,a: i32,end: i32) -> void = {
+  let j: i32 = a+1
+  let typed: i32 = same(sx[j],"type")
+  if (typed) { j += 1 }
+  while (j < end) {
+    let only: i32 = typed
+    if (same(sx[j],"type") && sem_word(sx[j+1]) && same(sx[j+1],"as") == 0) { only = 1; j += 1 }
+    if (sem_word(sx[j]) == 0 && same(sx[j],"*") == 0) { j += 1; continue }
+    let name: str = sx[j]
+    if (same(sx[j+1],"as") && j+2 < end) { j += 2 }
+    if (forward_n[0] >= 65536) { graph_failed[0] = 1; return }
+    forward_n[0] += 1
+    let k: i32 = forward_n[0]
+    forward_next[k] = forward_head[id]; forward_head[id] = k
+    forward_name[k] = graph_copy(name); forward_as[k] = graph_copy(sx[j])
+    forward_type[k] = only; forward_to[k] = to
+    j += 1
+  }
+}
+@static let forward_query: str[128] = {""}
+graph_resolve(id: i32,name: str,type_space: i32) -> i32 = {
+  let direct: i32 = graph_lookup(id,name,1)
+  if (direct || forward_head[id] == 0) { return direct }
+  let files: i32[128] = {0}
+  let count: i32 = 1
+  let current: i32 = 0
+  let winner: i32 = 0
+  files[0] = id; forward_query[0] = name
+  while (current < count) {
+    let file: i32 = files[current]
+    let query: str = forward_query[current]
+    current += 1
+    let target: i32 = graph_lookup(file,query,1)
+    if (target) {
+      if (winner && winner != target) { return 0 }
+      winner = target; continue
+    }
+    let k: i32 = forward_head[file]
+    let explicit: i32 = 0
+    while (k) {
+      if (same(forward_as[k],query)) { explicit = 1; break }
+      k = forward_next[k]
+    }
+    k = forward_head[file]
+    while (k) {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return 0 }
+      let star: i32 = same(forward_as[k],"*")
+      if ((type_space || forward_type[k] == 0) && (explicit ? same(forward_as[k],query) : star && same(query,"default") == 0)) {
+        let next: str = star ? query : forward_name[k]
+        let seen: i32 = 0
+        for j in 0..count {
+          if (files[j] == forward_to[k] && same(forward_query[j],next)) { seen = 1; break }
+        }
+        if (seen == 0) {
+          if (count == 128) { return 0 }
+          forward_query[count] = next; files[count] = forward_to[k]; count += 1
+        }
+      }
+      k = forward_next[k]
+    }
+  }
+  winner
+}
+graph_relation(kind: str,from: i32,to: i32,caller: i32,target: str,reason: str,weight: str,a: i32,b: i32) -> void = {
+  if (prompt_deadline[0]) { return }
+  graph_edge(kind,from,to,caller,target,reason,weight,a,b,"instacalc","derived")
+}
+graph_edge(kind: str,from: i32,to: i32,caller: i32,target: str,reason: str,weight: str,a: i32,b: i32,origin: str,confidence: str) -> void = {
+  let left: str = caller ? graph_symbol_id[caller] : graph_file_id[from]
+  let right: str = ic_str_len(target) ? target : graph_file_id[to]
+  let key: str = graph_id("graph-edge",kind,left,right,reason,a ? unit_start[a] : 0)
+  if (graph_unique(key) == 0) { return }
+  graph_edges[0] += 1
+  put("{\"type\":\"GraphEdge\",\"id\":"); quoted(key); put(",\"edgeKind\":"); quoted(kind)
+  put(",\"fromId\":"); quoted(left); put(",\"toId\":"); quoted(right)
+  put(",\"fromPath\":"); quoted(paths[from]); put(",\"toPath\":"); quoted(paths[to])
+  if (caller) { put(",\"fromKind\":\"symbol\",\"fromSymbolId\":"); quoted(left) }
+  else { put(",\"fromKind\":\"file\"") }
+  if (same(kind,"RISK")) {
+    put(",\"toKind\":\"risk\",\"source\":"); quoted(origin)
+    put(",\"confidence\":"); quoted(confidence)
+  }
+  else {
+    if (ic_str_len(target)) { put(",\"toKind\":\"symbol\",\"toSymbolId\":"); quoted(right) }
+    else { put(",\"toKind\":\"file\"") }
+    put(",\"source\":\"instacalc\",\"confidence\":")
+    quoted(same(kind,"IMPORTS") || same(kind,"DEFINES") || same(kind,"EXPORTS") || same(kind,"TYPE_EXPORTS") ? "authoritative" : "derived")
+  }
+  put(",\"weight\":"); put(weight); put(",\"reason\":"); quoted(reason)
+  if (a) { graph_range(a,b) }
+  if (same(kind,"CALLS")) { graph_callback(a,caller) }
+  graph_end()
+}
+@static let graph_reason: u8[16384] = {0}
+graph_phrase(a: str,b: str,c: str,d: str) -> str = {
+  let p: i32[1] = {0}
+  if (ic_str_len(a)+ic_str_len(b)+ic_str_len(c)+ic_str_len(d) >= 16384) { graph_failed[0] = 1; return "" }
+  ic_buf_str(graph_reason,p,16384,a); ic_buf_str(graph_reason,p,16384,b)
+  ic_buf_str(graph_reason,p,16384,c); ic_buf_str(graph_reason,p,16384,d)
+  ic_str_view(graph_reason,p[0])
+}
+@static let graph_result: str[65537] = {""}
+@static let graph_lo, graph_hi, graph_parent, graph_async, graph_receiver: i32[65537] = {0}
+@static let graph_enclosing, heading_level: i32[1] = {0}
+graph_declare(id: i32,name: str,is_default: i32) -> void = {
+  let kind: str = decl_kind[0]
+  let key: str = graph_id(default_call[0] ? "ts-symbol" : "symbol",paths[id],name,kind,"",ev_lo[0])
+  graph_symbol(id,name,name,kind,key,is_default,default_call[0] == 0)
+}
+// The semantic event currently has no decorator payload. Absence of an '@'
+// in the retained source is nevertheless conclusive, so expose the useful
+// empty set without inventing data for files that may contain decorators.
+@static let graph_decorated: i32[65536] = {0}
+@static let graph_direct: i32[65537] = {0}
+graph_symbol(id: i32,name: str,qualified: str,kind: str,key: str,is_default: i32,scoped: i32) -> void = {
+  if (graph_unique(key) == 0) { return }
+  if (graph_symbols[0] >= 65536) { graph_failed[0] = 1; return }
+  graph_symbols[0] += 1
+  let i: i32 = graph_symbols[0]
+  factory_target[i] = 0; graph_result[i] = ""; callback_key[i] = ""; callback_type[i] = ""
+  field_head[i] = 0; type_head[i] = 0; type_alias[i] = 0; type_class[i] = 0; type_tag[i] = ""; tag_value[i] = ""
+  result_ref[i] = 0; constant_ref[i] = 0; overload_head[i] = 0; generic_position[i] = 0
+  signature_method[i] = 0; graph_receiver[i] = 0; graph_async[i] = 0; graph_lo[i] = ev_lo[0]; graph_hi[i] = ev_hi[0]; graph_parent[i] = 0
+  let lookup: str = same(kind,"method") || (same(kind,"test") && same(name,qualified) == 0) ? (same(name,qualified) ? "" : qualified) : name
+  let h: i32 = graph_bucket(id,ic_str_len(lookup) ? lookup : name)
+  graph_name[i] = graph_copy(lookup); graph_symbol_id[i] = graph_ids[graph_rows[0]-1]
+  graph_type[i] = same(kind,"interface") || same(kind,"type")
+  graph_owner[i] = id; graph_public[i] = exported_decl[0] || ends(paths[id],".ic")
+  graph_next[i] = graph_head[h]; graph_head[h] = i
+  if (is_default) { graph_default[id] = i }
+  // Source order lets us pop completed containers once, even in files
+  // containing thousands of adjacent declarations.
+  if (scoped) {
+    let parent: i32 = graph_enclosing[0]
+    while (parent && (ev_lo[0] >= graph_hi[parent] || graph_hi[i] > graph_hi[parent])) { parent = graph_parent[parent] }
+    graph_parent[i] = parent; graph_enclosing[0] = i
+  }
+  if (prompt_deadline[0]) { prompt_declaration(i,name); return }
+  put("{\"type\":\"Symbol\",\"id\":"); quoted(key); put(",\"path\":"); quoted(paths[id])
+  // The declaration kind, name and range are direct parser observations;
+  // cross-file uses remain derived below.
+  graph_direct[i] = direct_declaration[0]
+  put(",\"source\":\"instacalc\",\"confidence\":"); quoted(graph_direct[i] ? "authoritative" : "derived")
+  put(",\"name\":"); quoted(name)
+  put(",\"qualifiedName\":"); quoted(qualified); put(",\"kind\":"); quoted(kind)
+  put(",\"language\":"); quoted(graph_language(paths[id])); put(",\"exported\":"); boolean(graph_public[i])
+  if (graph_document(paths[id])) {
+    put(",\"decorators\":[\"h"); num(heading_level[0]); put("\"]")
+  } else if (graph_decorated[id] == 0) { put(",\"decorators\":[]") }
+  if (graph_parent[i]) { put(",\"parentSymbolId\":"); quoted(graph_symbol_id[graph_parent[i]]) }
+  if (ev_line[0]) { sem_range(0) }
+  graph_end()
+  graph_relation("DEFINES",id,id,0,graph_symbol_id[i],graph_phrase("defines ",qualified,"",""),"3",0,0)
+  if (graph_public[i]) {
+    let typed: i32 = graph_type[i] || same(kind,"enum")
+    graph_relation(typed ? "TYPE_EXPORTS" : "EXPORTS",id,id,0,graph_symbol_id[i],graph_phrase("exports ",qualified,"",""),"2.8",0,0)
+  }
+}
+// Keep the strongest evidence for each pair. Inferred coverage must
+// never become a runtime import or cause a test command to run.
+graph_test_link(id: i32,to: i32,a: i32,b: i32,local: str,prefix: str) -> void = {
+  if (to < 0 || to == id || graph_tested[to] == id+1) { return }
+  graph_tested[to] = id+1
+  let test: str = graph_id("test-edge-import",paths[id],paths[to],local,"",a ? unit_start[a] : -1)
+  if (graph_unique(test) == 0) { return }
+  let why: str = graph_phrase(prefix,paths[to],"","")
+  put("{\"type\":\"TestEdge\",\"id\":"); quoted(test); put(",\"path\":"); quoted(paths[id])
+  put(",\"source\":\"instacalc\",\"confidence\":\"derived\",\"targetPath\":"); quoted(paths[to])
+  put(",\"reason\":"); quoted(why)
+  if (a) { graph_range(a,b) }
+  graph_end()
+  graph_relation("TESTS",id,to,0,"",why,"3",0,0)
+  graph_relation("TEST_COVERS_WORKFLOW",id,to,0,"",why,"2.8",0,0)
+}
+@static let test_visit, source_next: i32[65536] = {0}
+@static let source_head: i32[4096] = {0}
+test_source(name: str) -> i32 = {
+  let k: i32 = source_head[sem_slot(name)]
+  let found: i32 = -1
+  while (k) {
+    let file: str = paths[k-1]
+    if (ends(file,name) && basename_at(file)+ic_str_len(name) == ic_str_len(file)) {
+      if (found >= 0) { return -1 }
+      found = k-1
+    }
+    k = source_next[k-1]
+  }
+  found
+}
+graph_test_targets(id: i32,n: i32) -> void = {
+  let path: str = paths[id]
+  if (test_js(path) == 0 || is_test(path) == 0) { return }
+  let runner: i32 = 0
+  for i in 4..n {
+    if (same(sx[i],"vi") == 0 && same(sx[i],"jest") == 0) { continue }
+    if (ignore_at[i] && outer_scope[i] && same(sx[i+1],"as") == 0 && same(sx[i-1],"as") == 0 && same(sx[outer_scope[i]],"{") && same(sx[outer_scope[i]-1],"import")) {
+      let spec: str = sx[pair_at[outer_scope[i]]+2]
+      if (same(sx[i],"vi") && (same(spec,"'vitest'") || same(spec,"\"vitest\""))) { runner = i }
+      if (same(sx[i],"jest") && (same(spec,"'@jest/globals'") || same(spec,"\"@jest/globals\""))) { runner = i }
+    }
+    if (runner == 0 || same(sx[runner],sx[i]) == 0 || same(sx[i-1],".") || same(sx[i+1],".") == 0 || same(sx[i+2],"mock") == 0 || same(sx[i+3],"(") == 0 || pair_at[i+3] <= i+4 || sem_lookup(i)) { continue }
+    if (same(sx[i+5],",") == 0 && same(sx[i+5],")") == 0) { continue }
+    let spec: str = sx[i+4]
+    if (ic_str_len(spec) < 3 || (byte_at(spec,0) != 34 && byte_at(spec,0) != 39)) { continue }
+    let to: i32 = resolve_js(path,part(spec,1,ic_str_len(spec)-1),nearest_project(path),1)
+    graph_test_link(id,to,i,pair_at[i+3],sx[i],"mocks ")
+  }
+  // Require both a matching test filename and a real import path of
+  // at most three hops. Abstain on ambiguity or an incomplete walk.
+  let base: i32 = basename_at(path)
+  let dot: i32 = ic_str_len(path)-1
+  while (dot > base && byte_at(path,dot) != 46) { dot -= 1 }
+  if (dot <= base+5 || (same(part(path,dot-5,dot),".test") == 0 && same(part(path,dot-5,dot),".spec") == 0)) { return }
+  let name: str = graph_phrase(part(path,base,dot-5),part(path,dot,ic_str_len(path)),"","")
+  let target: i32 = test_source(name)
+  if (target < 0 || graph_tested[target] == id+1) { return }
+  let nodes: i32[256] = {0}
+  let last: i32 = 1
+  let first: i32 = 0
+  nodes[0] = id; test_visit[id] = id+1
+  for level in 0..3 {
+    let end: i32 = last
+    for j in first..end {
+      let e: i32 = first_out[nodes[j]]
+      while (e >= 0) {
+        let dest: i32 = dst_id[e]
+        e = next_out[e]
+        if (test_visit[dest] == id+1) { continue }
+        test_visit[dest] = id+1
+        if (dest == target) {
+          graph_test_link(id,dest,0,0,"","test name and import path to ")
+          return
+        }
+        if (level < 2) {
+          if (last >= 256) { return }
+          nodes[last] = dest; last += 1
+        }
+      }
+    }
+    first = end
+  }
+}
+graph_import(id: i32,to: i32,a: i32,b: i32,spec: str,name: str,local: str,typed: i32) -> void = {
+  signature_import[to] = id+1
+  if (prompt_deadline[0]) { return }
+  let key: str = graph_id("import",paths[id],spec,name,local,unit_start[a])
+  if (graph_unique(key) == 0) { return }
+  put("{\"type\":\"ImportEdge\",\"id\":"); quoted(key); put(",\"path\":"); quoted(paths[id])
+  let resolved: i32 = graph_lookup(to,name,1)
+  let direct: i32 = resolved && graph_direct[resolved] && same(sx[a],"import") && same(name,local) && begins(spec,"./") && typed == 0
+  put(",\"source\":\"instacalc\",\"confidence\":"); quoted(direct ? "authoritative" : "derived")
+  put(",\"specifier\":"); quoted(spec)
+  put(",\"importedName\":"); quoted(name); put(",\"localName\":"); quoted(local)
+  put(",\"reExport\":"); boolean(same(sx[a],"export")); put(",\"typeOnly\":"); boolean(typed)
+  put(",\"resolvedPath\":"); quoted(paths[to]); graph_range(a,b); graph_end()
+  if (typed) { return }
+  if (graph_tested[to] != id+1 && is_test(paths[id])) { graph_test_link(id,to,a,b,local,"imports ") }
+  let usage: str = graph_id("usage",paths[id],local,"import","",unit_start[a])
+  if (graph_unique(usage)) {
+    put("{\"type\":\"UsageSite\",\"id\":"); quoted(usage); put(",\"path\":"); quoted(paths[id])
+    put(",\"source\":\"instacalc\",\"confidence\":"); quoted(direct ? "authoritative" : "derived")
+    put(",\"kind\":\"import\",\"name\":"); quoted(local)
+    graph_range(a,b); graph_end()
+  }
+  let reason: str = graph_phrase("imports ",name," from ",spec)
+  graph_relation("IMPORTS",id,to,0,"",reason,"3",0,0)
+  let target: i32 = graph_lookup(to,name,1)
+  if (target) { graph_relation("IMPORTS",id,to,0,graph_symbol_id[target],reason,"3.2",0,0) }
+}
+graph_imports(id: i32,to: i32,a: i32,b: i32) -> void = {
+  let end: i32 = same(sx[b],";") ? b-1 : b
+  if (end > a+1 && same(sx[end],")")) { end -= 1 }
+  let spec: str = sx[end]
+  if (ic_str_len(spec) < 2 || (byte_at(spec,0) != 34 && byte_at(spec,0) != 39)) { spec = paths[to] }
+  else { spec = part(spec,1,ic_str_len(spec)-1) }
+  let j: i32 = a+1
+  let found: i32 = 0
+  if (end > a+2 && same(sx[end-1],"from")) {
+    let type_only: i32 = same(sx[j],"type") && same(sx[j+1],"as") == 0 && j+1 < end-1
+    if (type_only) { j += 1 }
+    let first: i32 = j
+    while (j < end-1) {
+      let typed: i32 = type_only
+      if (same(sx[j],"type") && sem_word(sx[j+1]) && same(sx[j+1],"as") == 0) { j += 1; typed = 1 }
+      if (sem_word(sx[j]) == 0 && same(sx[j],"*") == 0) { j += 1; continue }
+      let original: i32 = j
+      let name: str = j == first && sem_word(sx[j]) ? "default" : sx[j]
+      if (j+2 < end-1 && same(sx[j+1],"as")) { j += 2 }
+      graph_import(id,to,a,b,spec,name,sx[j],typed)
+      if (same(sx[a],"export") && same(name,"*") == 0) {
+        let t: i32 = graph_resolve(to,name,1)
+        if (t) { graph_write_usage(id,t,"REFERENCES",original,original,0,graph_name[t]) }
+      }
+      if (typed && same(sx[a],"import") && same(name,"*") == 0) {
+        // A type-only name can resolve an annotation, never a runtime alias.
+        let target: i32 = graph_resolve(to,name,1)
+        let before: i32 = bind_n[0]
+        sem_bind(sx[j],name,-1,4,65552)
+        if (bind_n[0] > before) { graph_type_binding[bind_n[0]] = target }
+      }
+      found = 1; j += 1
+    }
+  }
+  if (found == 0) { graph_import(id,to,a,b,spec,"*","*",0) }
+}
+// A binding token distinguishes identically named declarations in
+// sibling scopes. No fallback to a single, unrelated nested declaration.
+graph_bound(id: i32,name: str,token: i32) -> i32 = {
+  if (token == 0 || same(name,sx[token]) == 0) { return graph_lookup(id,name,0) }
+  let b: i32 = sem_lookup(token)
+  let decl: i32 = b ? receiver_decl[b] : 0
+  if (decl == 0 || binding_to[b] != id) { return graph_lookup(id,name,0) }
+  let start: i32 = decl
+  let prev: str = sx[decl-1]
+  if (same(prev,"function") || same(prev,"def") || same(prev,"class") || same(prev,"interface") || same(prev,"enum") || same(prev,"type")) {
+    start -= 1
+    if (same(sx[start-1],"async")) { start -= 1 }
+  }
+  graph_at(id,name,start,0)
+}
+graph_at(id: i32,name: str,start: i32,bare: i32) -> i32 = {
+  let k: i32 = graph_head[graph_bucket(id,name)]
+  while (k) {
+    sem_steps[0] += 1
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return 0 }
+    if (graph_owner[k] == id && graph_lo[k] == unit_start[start] && (bare ? ic_str_len(graph_name[k]) == 0 : same(graph_name[k],name))) { return k }
+    k = graph_next[k]
+  }
+  0
+}
+graph_event(id: i32,to: i32,kind: str,a: i32,b: i32,caller: str,name: str) -> void = {
+  if (graph_failed[0] || to < 0) { return }
+  if (same(kind,"IMPORTS")) { graph_imports(id,to,a,b); return }
+  if (same(kind,"RISK")) { return }
+  let t: i32 = id == to ? graph_bound(to,name,a) : graph_resolve(to,name,same(kind,"CALLS") == 0)
+  if (t == 0) { return }
+  graph_usage(id,t,kind,a,b,caller,graph_name[t])
+}
+graph_usage(id: i32,t: i32,kind: str,a: i32,b: i32,caller: str,name: str) -> void = {
+  let receiver: i32 = member_receiver[caller_at[a]]
+  let c: i32 = member_caller[caller_at[a]]
+  if (c == 0) {
+    c = receiver ? graph_lookup(id,graph_phrase(sx[receiver],".",caller,""),0) : graph_bound(id,caller,caller_at[a])
+  }
+  if (same(kind,"CALLS") && same(sx[a-1],"new")) { kind = "REFERENCES" }
+  graph_write_usage(id,t,kind,a,b,c,name)
+}
+graph_write_usage(id: i32,t: i32,kind: str,a: i32,b: i32,c: i32,name: str) -> void = {
+  if (prompt_deadline[0]) { prompt_usage(id,t,a,b,kind); return }
+  let implementation: i32 = same(kind,"METHOD_IMPLEMENTATION")
+  if (implementation) { kind = "REFERENCES" }
+  let to: i32 = graph_owner[t]
+  let typed: i32 = graph_type[t] || same(kind,"TYPE_REFERENCE") || same(kind,"EXTENDS") || same(kind,"IMPLEMENTS")
+  let call: i32 = same(kind,"CALLS")
+  if (typed && call) { return }
+  let reference: i32 = same(kind,"REFERENCES")
+  // Imported lexical references belong to the module. Calls retain the enclosing symbol.
+  if (reference && implementation == 0 && typed == 0 && id != to && (same(source_language(paths[id]),"typescript") || same(source_language(paths[id]),"javascript"))) { c = 0 }
+  let label: str = typed ? "type_reference" : call ? "call" : "reference"
+  let key: str = graph_id("usage",paths[id],name,label,graph_symbol_id[t],a ? unit_start[a] : -1)
+  if (graph_unique(key) == 0) { return }
+  put("{\"type\":\"UsageSite\",\"id\":"); quoted(key); put(",\"path\":"); quoted(paths[id])
+  put(",\"source\":\"instacalc\",\"confidence\":\"derived\",\"name\":"); quoted(name)
+  put(",\"kind\":"); quoted(label); put(",\"targetSymbolId\":"); quoted(graph_symbol_id[t])
+  if (c) { put(",\"usedBySymbolId\":"); quoted(graph_symbol_id[c]) }
+  put(",\"text\":")
+  if (call) { quoted(graph_phrase(name,"()","","")) }
+  else if (typed) { quoted(graph_phrase("type reference ",name,"","")) }
+  else { quoted(graph_phrase("identifier reference ",name,"","")) }
+  if (a) { graph_range(a,b) }
+  graph_end()
+  if (typed) {
+    graph_relation("REFERENCES",id,to,c,graph_symbol_id[t],graph_phrase("type_reference ",name,"",""),"1.5",a,b)
+    if (same(kind,"EXTENDS") == 0 && same(kind,"IMPLEMENTS") == 0) { return }
+  }
+  let verb: str = implementation ? "implementation of " : call ? "call " : reference ? "reference " : same(kind,"EXTENDS") ? "extends " : "implements "
+  graph_relation(kind,id,to,c,graph_symbol_id[t],graph_phrase(verb,name,"",""),reference ? "1.5" : "2.5",a,b)
+}
+// graph_source selects the original pinned graph (1), IC pinned graph
+// (2), or a request-built IC graph (3). The latter never reads a cache.
+graph_reset() -> void = {
+  facts_files[0] = 0; facts_count[0] = 0; facts_edges[0] = 0; fact_pairs[0] = 0
+  type_edges[0] = 0; factory_count[0] = 0; forward_n[0] = 0; signature_count[0] = 0
+  for i in 0..4096 { signature_head[i] = 0; source_head[i] = 0 }
+  graph_failed[0] = 0; graph_used[0] = 0; graph_symbols[0] = 0; graph_edges[0] = 0
+  for i in 0..graph_rows[0] { graph_seen[graph_touched[i]] = 0 }
+  graph_rows[0] = 0; graph_size[0] = 0; graph_lines[0] = 0
+  for i in 0..file_count[0] {
+    fact_first_symbol[i] = 0; fact_in[i] = 0; fact_out[i] = 0; fact_seen[i] = 0; facts_file[i] = ""
+    if (test_js(paths[i]) && is_test(paths[i]) == 0) {
+      let hash: i32 = sem_slot(part(paths[i],basename_at(paths[i]),ic_str_len(paths[i])))
+      source_next[i] = source_head[hash]; source_head[hash] = i+1
+    }
+    test_visit[i] = 0; factory_present[i] = 0; signature_import[i] = 0; graph_tested[i] = 0; forward_head[i] = 0; graph_default[i] = 0; resolved_until[i] = 0
+  }
+  for i in 0..65536 { graph_head[i] = 0 }
+}
+graph_build() -> i32 = {
+  graph_reset()
+  if (file_count[0] == 0 || skipped[0] || ic_timestamp(graph_stamp) != 20) { return 1 }
+  // The live projection and its source inventory describe one snapshot.
+  // With no matching inventory, keep the actual graph generation time.
+  if (graph_source[0] == 3 && symbol_stamp_n[0] == 20) {
+    ic_copy_at(graph_stamp,0,ic_str_view(symbol_stamp,20))
+  }
+  graph_mark[0] = written[0]
+  put("{\"type\":\"RepoSnapshot\",\"source\":\"instacalc\",\"graphVersion\":2,\"workspace\":")
+  quoted(state()); put(",\"repoRoot\":"); quoted(rpc_checkout()); graph_end()
+  for id in 0..file_count[0] {
+    if (retained_end[id] < sizes[id] || sizes[id] < 0) { return 1 }
+    graph_file_id[id] = graph_copy(graph_id("file",paths[id],"","","",-1))
+    put("{\"type\":\"File\",\"source\":\"instacalc\",\"confidence\":\"derived\",\"id\":")
+    quoted(graph_file_id[id]); put(",\"path\":"); quoted(paths[id]); put(",\"language\":"); quoted(graph_language(paths[id]))
+    put(",\"sizeBytes\":"); num(sizes[id]); put(",\"generated\":"); boolean(generated_path(paths[id]))
+    put(",\"test\":"); boolean(is_test(paths[id])); graph_end()
+    let text: str = part(ic_str_view(retained,retained_end[id]),retained_end[id]-sizes[id],retained_end[id])
+    if (sizes[id] > 4194304) { return 1 }
+    ic_copy_at(source,0,text)
+    context_placeholders(id,sizes[id],1)
+    graph_decorated[id] = ends(paths[id],".json") == 0 && ic_byte_index(text,64,0) >= 0
+    if (graph_document(paths[id])) { direct_declaration[0] = 1; graph_headings(id) }
+    if (ends(paths[id],".json")) { graph_manifest(id,text) }
+    if (ends(paths[id],".json") == 0) { graph_path_risks(id); graph_pattern_risks(id,retained,retained_end[id]-sizes[id]) }
+    if (graph_failed[0]) { return 1 }
+  }
+  // Document links can point forward, so wait until every file has an ID.
+  for id in 0..file_count[0] {
+    if (graph_document(paths[id])) { graph_links(id) }
+  }
+  let saved: i32 = incomplete[0]
+  incomplete[0] = 0
+  for phase in 1..3 {
+    graph_phase[0] = phase
+    for id in 0..file_count[0] {
+      let lang: str = source_language(paths[id])
+      if (same(lang,"typescript") == 0 && same(lang,"javascript") == 0 && same(lang,"python") == 0 && ends(paths[id],".ic") == 0) { continue }
+      graph_enclosing[0] = 0; names_used[0] = 0; ev_n[0] = 0; overloads[0] = 0
+      sem_file(id,id,"",1)
+      if (incomplete[0] || graph_failed[0]) { graph_failed[0] = 1; break }
+    }
+    if (graph_failed[0]) { break }
+  }
+  graph_phase[0] = 0; incomplete[0] = saved
+  graph_failed[0]
+}
+graph_publish(json: i32) -> i32 = {
+  rpc_root_len[0] = ic_absolute(repo(),rpc_root)
+  let rc: i32 = scan_state()
+  if (rc) { return rc }
+  if (graph_build()) { return 27 }
+  let n: i32 = graph_size[0]
+  let body: str = ic_str_view(facts_bytes,n)
+  let footer: str = graph_phrase("{\"checksum\":\"",digest(body),"\"}\n","")
+  if (n+ic_str_len(footer) > 134217728) { return 27 }
+  ic_copy_at(facts_bytes,n,footer)
+  if (ic_area_publish(repo(),0,"@graph.ndjson",facts_bytes,n+ic_str_len(footer),1)) { return 15 }
+  if (publish_index()) { return 15 }
+  if (json) {
+    put("{\"engine\":\"instacalc\",\"graph\":\".codex/cache/codexa-ic/@graph.ndjson\",\"files\":")
+    num(file_count[0]); put(",\"symbols\":"); num(graph_symbols[0]); put(",\"edges\":"); num(graph_edges[0])
+    put(",\"workspaceStateDigest\":"); quoted(state()); put("}\n")
+  } else {
+    put("Indexed "); num(file_count[0]); put(" files, "); num(graph_symbols[0]); put(" symbols and ")
+    num(graph_edges[0]); put(" edges in .codex/cache/codexa-ic/@graph.ndjson\n")
+  }
+  0
+}
+graph_load() -> i32 = {
+  if (scan_state()) { return 1 }
+  let n: i32 = ic_area_read(repo(),0,"@graph.ndjson",facts_bytes,134217729)
+  if (n < 82 || n > 134217728 || facts_bytes[n-1] != 10) { return 1 }
+  let end: i32 = n-2
+  while (end && facts_bytes[end] != 10 && n-end < 128) { end -= 1 }
+  if (facts_bytes[end] != 10) { return 1 }
+  let body: str = ic_str_view(facts_bytes,n)
+  let footer: str = graph_phrase("{\"checksum\":\"",digest(part(body,0,end+1)),"\"}\n","")
+  if (same(footer,part(body,end+1,n)) == 0) { return 1 }
+  graph_source[0] = 2
+  facts_decode(end+1)
+}
+graph_available() -> i32 = {
+  if (rpc_scanned[0] == 0) { return 0 }
+  if (graph_source[0] == 1) { return facts_current() }
+  if (graph_source[0] != 2 && response_format[0] != 2 && qualified_request[0] == 0) { return 0 }
+  if (graph_source[0] != 2 && symbol_stamp_n[0] == 0) { symbol_inventory() }
+  if (facts_files[0] && same(state(),ic_str_view(facts_digest,64))) {
+    if (graph_source[0] == 2 || symbol_stamp_n[0] != 20 || same(ic_str_view(graph_stamp,20),ic_str_view(symbol_stamp,20))) { return 1 }
+  }
+  if (graph_source[0] == 2) { return 0 }
+  if ((serving[0] || qualified_request[0] == 0) && (file_count[0] > 128 || retained_size[0] > 2097152)) { return 0 }
+  graph_source[0] = 3
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let rc: i32 = graph_build()
+  if (rc == 0) { rc = facts_decode(graph_size[0]) }
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+  if (rc) { facts_files[0] = 0 }
+  rc == 0
+}

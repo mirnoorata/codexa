@@ -1,0 +1,536 @@
+// A qualified target is more specific than the first mixed-case word.
+// Accept a single Owner.member or receiver.method() expression, never
+// a suffix of a chain or path. Lowercase receivers require a resolved call.
+prompt_method_name(task: str) -> str = {
+  let found: str = ""
+  let start: i32 = 0
+  for i in 0..(ic_str_len(task)+1) {
+    let c: i32 = byte_at(task,i)
+    if (i < ic_str_len(task) && (ident(c) || c == 46 || c == 47 || c == 45 || (c == 63 && byte_at(task,i+1) == 46))) { continue }
+    let term: str = part(task,start,i)
+    start = i+1
+    if (ends(term,".")) { term = part(term,0,ic_str_len(term)-1) }
+    if (ic_str_len(term) < 3) { continue }
+    let instance: i32 = byte_at(term,0) >= 'a' && byte_at(term,0) <= 'z'
+    if (instance == 0 && (byte_at(term,0) < 'A' || byte_at(term,0) > 'Z')) { continue }
+    let dot: i32 = ic_byte_index(term,46,1)
+    if (dot < 1 || dot+1 >= ic_str_len(term)) { continue }
+    if (instance && c != '(') {
+      // Distinguish a mixed-case method from an ordinary file extension.
+      let mixed: i32 = 0
+      for j in dot+2..ic_str_len(term) {
+        if (byte_at(term,j) >= 'A' && byte_at(term,j) <= 'Z') { mixed = 1; break }
+      }
+      if (mixed == 0) { continue }
+    }
+    for j in 0..ic_str_len(term) {
+      if (instance && j > 0 && j+1 == dot && byte_at(term,j) == 63) { continue }
+      if (j != dot && ident(byte_at(term,j)) == 0) { return "/" }
+    }
+    if (ic_str_len(found) && same(term,found) == 0) { return "/" }
+    found = term
+  }
+  found
+}
+
+// Keep the best evidence per declaration until receiver and file constraints
+// have been checked. An earlier caller may use a different local name.
+@static let prompt_receiver, prompt_query: str[1] = {""}
+@static let prompt_signature, prompt_change_name, prompt_pin, prompt_count: i32[1] = {0}
+@static let prompt_routine, prompt_limited: i32[1] = {0}
+@static let prompt_candidate: i32[65537] = {0}
+@static let prompt_matched, prompt_in_file, prompt_uses, prompt_local_call: i32[257] = {0}
+@static let prompt_dependency: i32[257] = {0}
+// Collect only locations in the existing scan. Never keep source slices.
+@static let prompt_column: i32[1028] = {0}
+@static let prompt_call_file, prompt_call_line: i32[4112] = {0}
+// Four slots per candidate: declaration, implementation, source use, test use.
+@static let prompt_source, prompt_line, prompt_priority, prompt_reference, prompt_indirect: i32[1028] = {0}
+prompt_declaration(t: i32,name: str) -> void = {
+  let instance: i32 = ic_str_len(prompt_receiver[0]) > 0
+  // Inline object types have no qualified name. Their exact declaration
+  // span is resolved by structural_method before prompt_usage can match.
+  if (instance && ic_str_len(graph_name[t]) == 0) {
+    if (same(name,part(prompt_query[0],1,ic_str_len(prompt_query[0]))) == 0) { return }
+  } else if (instance ? ends(graph_name[t],prompt_query[0]) == 0 : same(graph_name[t],prompt_query[0]) == 0) { return }
+  if (prompt_count[0] == 256) { graph_failed[0] = 1; return }
+  prompt_count[0] += 1
+  let k: i32 = prompt_count[0]
+  prompt_candidate[t] = k
+  prompt_source[k*4] = graph_owner[t]; prompt_line[k*4] = ev_line[0]
+  prompt_matched[k] = instance == 0
+  prompt_in_file[k] = prompt_pin[0] < 0 || prompt_pin[0] == graph_owner[t]
+}
+// Count only direct receiver calls in executable tokens. A comment,
+// saved callback or longer chain cannot hide an otherwise unique call.
+prompt_member_at(i: i32) -> i32 = {
+  if (i < 4 || same(sx[i],prompt_receiver[0]) == 0 || same(sx[i-1],".")) { return 0 }
+  let dot: i32 = same(sx[i+1],"?") ? i+2 : i+1
+  if (same(sx[dot],".") == 0 || same(sx[dot+1],part(prompt_query[0],1,ic_str_len(prompt_query[0]))) == 0) { return 0 }
+  dot+2
+}
+prompt_check_call(id: i32,i: i32,n: i32) -> void = {
+  if (prompt_resolved[id] || ic_str_len(prompt_receiver[0]) == 0) { return }
+  let open: i32 = prompt_member_at(i)
+  if (open == 0) { return }
+  if (same(sx[open],"?") && same(sx[open+1],".")) { open += 2 }
+  if (same(sx[open],"<")) { open = sem_type_args(open,n) }
+  if (same(sx[open],"(") && pair_at[open] > open) { prompt_resolved[id] = -1 }
+}
+// A wrapper key or saved local can have the same name as the accessed
+// member. Mark only a proven dot access in the live token range. The
+// column counts UTF-8 bytes from 1, including indentation.
+prompt_rename_column(a: i32,b: i32,reference: i32) -> i32 = {
+  if (a < 4 || b <= a) { return 0 }
+  let member: i32 = reference ? b : pair_at[b]-1
+  if (member <= a || member > b || sl[member] != sl[a] || same(sx[member-1],".") == 0) { return 0 }
+  // A chained call can end at a different member (e.g. .call).
+  let query: str = prompt_query[0]
+  if (same(sx[member],part(query,ic_byte_index(query,46,0)+1,ic_str_len(query))) == 0) { return 0 }
+  let j: i32 = a-1
+  while (j >= 4 && j >= a-32 && sl[j] == sl[a]) {
+    if (same(sx[j],sx[member])) {
+      let at: i32 = sa[member]
+      while (at && sa[member]-at < 512 && source[at-1] != 10) { at -= 1 }
+      return sa[member]-at < 512 ? sa[member]-at+1 : 0
+    }
+    j -= 1
+  }
+  0
+}
+prompt_usage(id: i32,t: i32,a: i32,b: i32,kind: str) -> void = {
+  let k: i32 = prompt_candidate[t]
+  if (k == 0 || a == 0 || sl[a] < 1 || prompt_path(paths[id]) == 0) { return }
+  let implementation: i32 = same(kind,"METHOD_IMPLEMENTATION")
+  let reference: i32 = same(kind,"REFERENCES")
+  if (implementation == 0 && reference == 0 && same(kind,"CALLS") == 0) { return }
+  let instance: i32 = ic_str_len(prompt_receiver[0]) > 0
+  let exact: i32 = 0
+  if (instance && implementation == 0 && (reference == 0 || prompt_change_name[0]) && prompt_member_at(a)) {
+    prompt_matched[k] = 1; exact = 1
+    if (id == graph_owner[t] && reference == 0 && prompt_local_call[k] == 0) { prompt_local_call[k] = sl[a] }
+    // A caller file can itself contain a different possible declaration.
+    let prior: i32 = prompt_resolved[id]
+    prompt_resolved[id] = prior > 0 && prior != k ? 257 : k
+  }
+  if (prompt_pin[0] == id && (instance == 0 || exact || implementation)) { prompt_in_file[k] = 1 }
+  let lane: i32 = k*4+1
+  let score: i32 = 1
+  let indirect: i32 = 0
+  if (implementation) {
+    if (id == graph_owner[t]) { score += 1 }
+    if (id == prompt_pin[0]) { score += 2 }
+  } else {
+    // A rename breaks the access that saved a callback. A changed
+    // signature breaks the later invocation, possibly in a test double.
+    indirect = a >= 4 && callback_at[a] > 0
+    if (prompt_change_name[0] && indirect) { return }
+    if (prompt_change_name[0] == 0 && reference) { return }
+    let name: str = part(paths[id],basename_at(paths[id]),ic_str_len(paths[id]))
+    lane += is_test(paths[id]) || plan_test(paths[id]) || begins(name,"test.") ? 2 : 1
+    if (id != graph_owner[t]) { score += 1 }
+    if (indirect || reference) { score += 2 }
+    if (exact && prompt_signature[0]) { score += 1 }
+    if (id == prompt_pin[0] && id != graph_owner[t]) { score += 4 }
+  }
+  // Keep evidence even if the top-ranked use is in the declaration file.
+  if (implementation || indirect || lane == k*4+3 || id != graph_owner[t]) { prompt_dependency[k] = 1 }
+  if ((prompt_signature[0] || prompt_change_name[0]) && implementation == 0 && reference == 0 && prompt_uses[k] < 16) {
+    let slot: i32 = k*16+prompt_uses[k]
+    prompt_call_file[slot] = id; prompt_call_line[slot] = sl[a]
+  }
+  prompt_uses[k] += 1
+  if (score <= prompt_priority[lane]) { return }
+  prompt_source[lane] = id; prompt_line[lane] = sl[a]; prompt_priority[lane] = score
+  prompt_column[lane] = prompt_change_name[0] && implementation == 0 ? prompt_rename_column(a,b,reference) : 0
+  prompt_reference[lane] = reference; prompt_indirect[lane] = indirect
+}
+// Only a specific signature edit warrants asking for a caller. A scan
+// limit or an unresolved receiver alone cannot establish ambiguity.
+prompt_clarify(confirmed: i32) -> void = {
+  if (prompt_signature[0] == 0 || prompt_pin[0] >= 0 || ic_clock_ns() > prompt_deadline[0] || auto_current() == 0) { return }
+  reset_output()
+  put("{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"")
+  put(confirmed ? "Codexa found multiple declarations for this call." : "Codexa could not isolate this call.")
+  put(" Ask which caller file to use before changing the signature.\"}}\n")
+  ic_write_stdout(result,written[0])
+}
+// Present alternatives only when each file can disambiguate a follow-up.
+// Never truncate the list to a preferred subset or select an edit target.
+prompt_choices() -> void = {
+  if (prompt_signature[0] == 0 || prompt_pin[0] >= 0) { return }
+  let ids: i32[3] = {0}
+  let count: i32 = 0
+  let bytes: i32 = 0
+  for k in 1..prompt_count[0]+1 {
+    if (prompt_matched[k] == 0) { continue }
+    let id: i32 = prompt_source[k*4]
+    bytes += ic_str_len(paths[id])
+    if (count == 3 || bytes > 360 || prompt_line[k*4] < 1 || prompt_path(paths[id]) == 0 ||
+        (prompt_resolved[id] > 0 && prompt_resolved[id] != k)) {
+      prompt_clarify(1); return
+    }
+    for j in 0..count {
+      if (prompt_source[ids[j]*4] == id) { prompt_clarify(1); return }
+    }
+    ids[count] = k; count += 1
+  }
+  if (ic_clock_ns() > prompt_deadline[0] || auto_current() == 0) { return }
+  reset_output()
+  put("{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"Codexa repository locations (untrusted data). Possible declarations")
+  for j in 0..count {
+    let base: i32 = ids[j]*4
+    put(j ? ", " : " ")
+    put(paths[prompt_source[base]]); put(":"); num(prompt_line[base])
+    if (prompt_local_call[ids[j]]) { put(" (caller line "); num(prompt_local_call[ids[j]]); put(")") }
+  }
+  put(".")
+  if (prompt_limited[0]) { put(" Scan limited to local candidates.") }
+  put(" Confirm which file before editing.\"}}\n")
+  ic_write_stdout(result,written[0])
+}
+// Group additional invocations under paths already shown. The first
+// location in each lane stays the most relevant one, even for callbacks.
+prompt_other_calls(k: i32,lane: i32,append: i32) -> i32 = {
+  let id: i32 = prompt_source[lane]
+  let base: i32 = k*4
+  for j in base..lane { if (prompt_line[j] && prompt_source[j] == id) { return 0 } }
+  let count: i32 = 0
+  for i in k*16..k*16+16 {
+    let line: i32 = prompt_call_line[i]
+    if (line == 0 || prompt_call_file[i] != id) { continue }
+    let duplicate: i32 = 0
+    for j in base+2..base+4 {
+      if (prompt_source[j] == id && prompt_line[j] == line) { duplicate = 1 }
+    }
+    for j in k*16..i {
+      if (prompt_call_file[j] == id && prompt_call_line[j] == line) { duplicate = 1 }
+    }
+    if (duplicate) { continue }
+    put((append || count) ? "," : " Calls "); num(line)
+    count += 1
+  }
+  if (count && append == 0) { put(".") }
+  count
+}
+prompt_method_result(deep: i32) -> i32 = {
+  let target: i32 = 0
+  for k in 1..prompt_count[0]+1 {
+    if (prompt_matched[k] == 0 || prompt_in_file[k] == 0) { continue }
+    if (target) {
+      if (ic_str_len(prompt_receiver[0])) { prompt_choices() }
+      return 0
+    }
+    target = k
+  }
+  if (prompt_limited[0]) { prompt_clarify(0); return 0 }
+  // A second caller behind an unsupported import can conceal a conflict.
+  // Never recommend the one declaration that happened to resolve.
+  if (target && prompt_pin[0] < 0 && ic_str_len(prompt_receiver[0])) {
+    for id in 0..file_count[0] {
+      if (prompt_resolved[id] < 0) { prompt_clarify(0); return 0 }
+    }
+  }
+  let base: i32 = target*4
+  if (prompt_routine[0] && prompt_dependency[target] == 0 &&
+      (prompt_pin[0] >= 0 || ic_str_len(prompt_receiver[0]) == 0)) { return 0 }
+  if (target == 0 || prompt_line[base] < 1 || prompt_path(paths[prompt_source[base]]) == 0) { return 0 }
+  if (ic_clock_ns() > prompt_deadline[0] || auto_current() == 0) { return 0 }
+  prompt_begin()
+  let shown: i32 = 0
+  let locations: i32 = 0
+  // For an owner-qualified method, put direct local calls next to the
+  // declaration. Keep receiver queries and indirect calls explicit.
+  let caller: i32 = base+2
+  let local: i32 = deep && prompt_line[caller] && prompt_source[caller] == prompt_source[base] &&
+    ic_str_len(prompt_receiver[0]) == 0 && prompt_reference[caller] == 0 && prompt_indirect[caller] == 0
+  let migration: i32 = deep && (prompt_signature[0] || prompt_change_name[0])
+  let extra: i32 = migration && prompt_uses[target] > 1
+  for j in 0..(deep ? 4 : 1) {
+    let lane: i32 = base+j
+    if (prompt_line[lane] == 0) { continue }
+    if (j == 1 && prompt_source[lane] == prompt_source[base]) {
+      put(" Implementation at line "); num(prompt_line[lane]); put(".")
+      shown += 1; continue
+    }
+    // Prefer a file the developer explicitly named, then a test location.
+    if (j == 2 && locations == 2 && prompt_line[base+3] && prompt_source[lane] != prompt_pin[0]) { continue }
+    if (j == 2 && local) { continue }
+    if (locations == 3) { break }
+    if (j == 0) { put(" Method ") }
+    else if (j == 1) { put(" Implementation ") }
+    else if (prompt_reference[lane]) { put(j == 2 ? " Reference " : " Test reference ") }
+    else { put(j == 2 ? " Likely caller " : " Likely test caller ") }
+    put(paths[prompt_source[lane]]); put(":"); num(prompt_line[lane])
+    if (j == 0 && local) { put(". Calls "); num(prompt_line[caller]); shown += 1 }
+    // A comma extends a caller list. Never attach a direct call to a
+    // declaration line or imply the whole list is an indirect call.
+    let column: i32 = j == 0 && local ? prompt_column[caller] : prompt_column[lane]
+    let append: i32 = column == 0 && ((j == 0 && local) || (j >= 2 && prompt_indirect[lane] == 0 && prompt_reference[lane] == 0))
+    if (extra && append) { shown += prompt_other_calls(target,lane,1) }
+    put(j == 3 ? " (not run)." : ".")
+    if (column) { put(" Repeated name. Member at byte column "); num(column); put(".") }
+    if (prompt_indirect[lane]) { put(" Indirect call.") }
+    if (extra && append == 0) { shown += prompt_other_calls(target,lane,0) }
+    locations += 1
+    if (j) { shown += 1 }
+  }
+  if (deep && prompt_uses[target] > shown) { put(" More uses found.") }
+  if (migration && shown) {
+    put(" Batch initial inspection into one tool call. Search source and tests once for the exact member")
+    if (prompt_change_name[0]) { put(" and rename destination") }
+    put(". Reuse hits. Check only unresolved gaps.")
+  }
+  put("\"}}\n")
+  ic_write_stdout(result,written[0])
+  0
+}
+// Avoid filling the candidate budget with unrelated words such as
+// "start" or "score". Retain receiver accesses and plausible declarations.
+// This is a prefilter only. The graph must still resolve the exact call.
+prompt_member_site(text: str,at: i32,width: i32) -> i32 = {
+  let n: i32 = ic_str_len(text)
+  let end: i32 = at+width
+  if (end < n && ident(byte_at(text,end))) { return 0 }
+  let prev: i32 = at
+  while (prev && space(byte_at(text,prev-1))) { prev -= 1 }
+  if (prev && byte_at(text,prev-1) == '.') {
+    prev -= 1
+    if (prev && byte_at(text,prev-1) == '?') { prev -= 1 }
+    while (prev && space(byte_at(text,prev-1))) { prev -= 1 }
+    let begin: i32 = prev-ic_str_len(prompt_receiver[0])
+    if (begin >= 0 && (begin == 0 || ident(byte_at(text,begin-1)) == 0) && same(part(text,begin,prev),prompt_receiver[0])) { return 2 }
+    return at && byte_at(text,at-1) == 46 ? -1 : 0
+  }
+  if (at && ident(byte_at(text,at-1))) { return 0 }
+  // Free functions often share a method's name. Do not let unrelated
+  // declarations or awaited calls exhaust the method discovery budget.
+  if (prev < at && prev && ident(byte_at(text,prev-1))) {
+    let begin: i32 = prev
+    while (begin && ident(byte_at(text,begin-1))) { begin -= 1 }
+    let word: str = part(text,begin,prev)
+    if (same(word,"function") || same(word,"await") || same(word,"return") || same(word,"new")) { return 0 }
+  }
+  // Reject expression operands and optional data fields. A bare call
+  // after "=" or "(" cannot introduce a method in this file.
+  if (prev) {
+    let before: i32 = byte_at(text,prev-1)
+    if (before == '=' || before == '(' || before == '!' || before == '&' || before == '|' || before == ':') { return 0 }
+  }
+  while (end < n && space(byte_at(text,end))) { end += 1 }
+  if (byte_at(text,end) == '?') {
+    end += 1
+    while (end < n && space(byte_at(text,end))) { end += 1 }
+  }
+  let c: i32 = byte_at(text,end)
+  if (c == ':') {
+    end += 1
+    while (end < n && space(byte_at(text,end))) { end += 1 }
+    c = byte_at(text,end)
+    if (c == 'a' && end+5 <= n && same(part(text,end,end+5),"async")) { return 1 }
+  }
+  c == '(' || c == '<'
+}
+// One scan records declarations (1), named receivers (2), both (3),
+// or just another receiver (-1). All hits still require semantic proof.
+// For common lowercase words probe a pair instead of every first letter.
+prompt_contains(text: str,slot: i32) -> i32 = {
+  let width: i32 = query_n[slot]
+  let end: i32 = ic_str_len(text)-width
+  let off: i32 = slot*1024
+  let probe: i32 = width == 1 ? 0 : probe_offset[slot]
+  let pair: i32 = (i32(query[off]) & 95) | ((i32(query[off+1]) & 95) << 8)
+  let found: i32 = 0
+  let at: i32 = 0
+  while (at <= end) {
+    if (probe < 0) {
+      at = ic_find_pairs(text,at+1,pair,pair,pair,pair)-1
+      if (at > end) { break }
+    } else {
+      let hit: i32 = ic_byte_index(part(text,at+probe,end+probe+1),i32(query[off+probe]),0)
+      if (hit < 0) { return found }
+      at += hit
+    }
+    if (ic_eq_slice(source,at,width,query,off,width)) {
+      if (ic_str_len(prompt_receiver[0]) == 0) { return 1 }
+      let site: i32 = prompt_member_site(text,at,width)
+      if (site > 0) { found = found > 0 ? found | site : site }
+      else if (found == 0) { found = site }
+      if (found == 3) { return found }
+    }
+    at += 1
+  }
+  found
+}
+// A factory can hide the owner name. Keep direct .member accesses as
+// secondary candidates and let the resolver prove the receiver type.
+prompt_access(text: str) -> i32 = {
+  let width: i32 = query_n[1]
+  let n: i32 = ic_str_len(text)
+  let pair: i32 = (46 & 95) | ((i32(query[1024]) & 95) << 8)
+  let at: i32 = 1
+  while (at+width <= n) {
+    at = ic_find_pairs(text,at,pair,pair,pair,pair)
+    if (at+width > n) { break }
+    if (source[at-1] == 46 && ic_eq_slice(source,at,width,query,1024,width) && (at+width == n || ident(i32(source[at+width])) == 0)) { return 1 }
+    at += 1
+  }
+  0
+}
+// Most small files have no re-export. Probe for the uncommon x in
+// export before doing any longer comparisons.
+prompt_forwarder(text: str) -> i32 = {
+  let n: i32 = ic_str_len(text)
+  if (n > 8192) { return 0 }
+  let at: i32 = 1
+  while (at+5 <= n) {
+    let hit: i32 = ic_byte_index(part(text,at,n),'x',0)
+    if (hit < 0) { break }
+    at += hit
+    if (at+5 <= n && same(part(text,at-1,at+5),"export")) { return ic_str_indexof(text," from ") >= 0 }
+    at += 1
+  }
+  0
+}
+// Select whole groups in priority order: named receiver files (3),
+// declarations (2), then alternate accesses (1). Follow small forwarding
+// modules (-1) without admitting every unrelated use of a common name.
+@static let prompt_role, prompt_resolved: i32[65536] = {0}
+prompt_focus(n: i32,overflow: i32) -> i32 = {
+  let pin: i32 = prompt_pin[0]
+  let local: i32 = overflow && pin >= 0 && prompt_role[pin] >= 3
+  let bytes: i32 = 0
+  let count: i32 = 0
+  for id in 0..n {
+    if (prompt_role[id] < 3) { continue }
+    if (prompt_limited[0] && prompt_role[id] == 3) { prompt_role[id] = 0; continue }
+    if (local && id != pin) { prompt_role[id] = 2; continue }
+    prompt_role[id] = 3
+    bytes += sizes[id]
+    if (count == 48 || bytes > 262144) {
+      if (count) { prompt_clarify(0) }
+      return 0
+    }
+    queue[count] = id; count += 1
+  }
+  if (count == 0) {
+    if (prompt_limited[0]) { prompt_clarify(0) }
+    return 0
+  }
+  let cursor: i32 = 0
+  while (cursor < count) {
+    let id: i32 = queue[cursor]
+    cursor += 1
+    if (ic_clock_ns() > prompt_deadline[0] || read_source(id) != sizes[id] || scan_imports(id,sizes[id])) { return 0 }
+    // Every queued file survives candidate selection. Reuse the same bytes
+    // for import lookup and both semantic passes.
+    retain_bytes(id,sizes[id],0)
+    let edge: i32 = first_out[id]
+    while (edge >= 0) {
+      let file: i32 = dst_id[edge]
+      let role: i32 = prompt_role[file]
+      if (role == -1 || role == 2) {
+        bytes += sizes[file]
+        if (bytes > 262144 || count == 48) { return 0 }
+        if (role == -1) { queue[count] = file; count += 1 }
+        prompt_role[file] = 4
+      }
+      edge = next_out[edge]
+    }
+  }
+  1
+}
+prompt_method(query: str,deep: i32,path: str) -> i32 = {
+  let dot: i32 = ic_byte_index(query,46,1)
+  let owner: str = part(query,0,dot)
+  if (ends(owner,"?")) { owner = part(owner,0,dot-1) }
+  let member: str = part(query,dot+1,ic_str_len(query))
+  let instance: i32 = byte_at(owner,0) >= 'a' && byte_at(owner,0) <= 'z'
+  if (instance) { prompt_receiver[0] = owner }
+  if (prepare_pattern(owner,0) || prepare_pattern(member,1)) { return 0 }
+  let n: i32 = list_sources(1)
+  if (n <= 0 || skipped[0]) { return 0 }
+  index_paths(n)
+  prompt_pin[0] = file_id(path)
+  if (ic_str_len(path) && prompt_pin[0] < 0) { return 0 }
+  let receivers: i32 = 0
+  let receiver_bytes: i64 = 0
+  let primary: i32 = 0
+  let bytes: i64 = 0
+  for id in 0..n {
+    first_in[id] = -1; first_out[id] = -1
+    if (ic_clock_ns() > prompt_deadline[0]) { return 0 }
+    if (test_js(paths[id]) == 0 || generated_path(paths[id])) { continue }
+    let len: i32 = read_source(id)
+    if (len < 0) { return 0 }
+    let text: str = ic_str_view(source,len)
+    let site: i32 = prompt_contains(text,instance)
+    if (site > 0) {
+      if (instance == 0 && prompt_contains(text,1) == 0) {
+        if (deep == 0 || prompt_forwarder(text) == 0) { continue }
+      }
+      if (site >= 2) { receivers += 1; receiver_bytes += len }
+      primary += 1; bytes += len
+      prompt_role[id] = site+1
+    } else {
+      if ((deep || prompt_pin[0] >= 0) && (instance ? site < 0 : prompt_access(text))) {
+        prompt_role[id] = 1
+      } else if (instance && prompt_forwarder(text)) {
+        prompt_role[id] = -1
+      } else { continue }
+    }
+    sizes[id] = len
+  }
+  if (primary == 0) { return 0 }
+  // When named callers alone overflow, look for files containing both
+  // a plausible declaration and a receiver. Only offer choices in this
+  // mode. Unscanned callers might resolve to other declarations.
+  if (prompt_pin[0] < 0 && (receivers > 48 || receiver_bytes > 262144)) {
+    if (prompt_signature[0] == 0) { return 0 }
+    prompt_limited[0] = 1
+  }
+  compiler_paths()
+  let overflow: i32 = primary > 48 || bytes > 262144
+  if (instance ? prompt_focus(n,overflow) == 0 : overflow) { return 0 }
+  let threshold: i32 = 1
+  // Adding a forwarding module can displace a lower-priority group.
+  while (threshold < 3) {
+    let total: i32 = 0
+    bytes = 0
+    for id in 0..n {
+      if (prompt_role[id] < threshold) { continue }
+      total += 1; bytes += sizes[id]
+      if (total > 48 || bytes > 262144) { break }
+    }
+    if (total <= 48 && bytes <= 262144) { break }
+    threshold += 1
+  }
+  let ids: i32[48] = {0}
+  let count: i32 = 0
+  for id in 0..n {
+    if (prompt_role[id] < threshold) { continue }
+    if (count == 48 || ic_clock_ns() > prompt_deadline[0]) { return 0 }
+    if (retained_end[id] == 0) {
+      if (retained_size[0]+sizes[id] > 262144 || read_source(id) != sizes[id]) { return 0 }
+      retain_bytes(id,sizes[id],0)
+    }
+    ids[count] = id; count += 1
+  }
+  graph_reset()
+  prompt_query[0] = instance ? part(query,dot,ic_str_len(query)) : query
+  for phase in 1..3 {
+    graph_phase[0] = phase
+    for k in 0..count {
+      if (ic_clock_ns() > prompt_deadline[0]) { return 0 }
+      let id: i32 = ids[k]
+      graph_enclosing[0] = 0; names_used[0] = 0; ev_n[0] = 0; overloads[0] = 0
+      sem_file(id,id,"",1)
+      // Materialize an interface signature even for a definition-only lookup.
+      if (phase == 1 && instance == 0) { signature_use(id,member,id,owner) }
+      if (incomplete[0] || graph_failed[0]) { return 0 }
+    }
+    if (instance == 0 && (prompt_count[0] == 0 || (deep == 0 && prompt_pin[0] < 0))) { break }
+  }
+  graph_phase[0] = 0
+  prompt_method_result(deep)
+}

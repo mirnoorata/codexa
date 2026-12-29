@@ -1,0 +1,302 @@
+// Optional owner-selected embedding worker. Its argv never comes from project
+// files, an index, or an MCP request. Cache records are data, never commands.
+@static let embed_output: u8[4194304] = {0}
+@static let old_embeddings, new_embeddings: u8[33554433] = {0}
+@static let model_name: u8[256] = {0}
+@static let model_len, dimensions, configured_dims, timeout_ms, batch_size, batch_count, embedding_size, external_provider: i32[1] = {0}
+@static let embedding_query, embedding_value: f64[3072] = {0.0}
+@static let existing: str[65536] = {""}
+@static let pending: str[128] = {""}
+@static let received: i32[128] = {0}
+@static let pending_ids: u8[8192] = {0}
+@static let vector_reply, vector_used: i32[1] = {0}
+@static let vector_start, vector_size: i32[4096] = {0}
+@static let vector_numbers: f64[393216] = {0.0}
+@static let worker_digest: u8[65] = {0}
+vector_document(s: str) -> i32 = {
+  vector_used[0] = 0; vector_reply[0] = 1
+  let doc: i32 = document(s)
+  vector_reply[0] = 0
+  doc
+}
+provider_setting(key: str,env_name: str,fallback: str) -> str = {
+  let setting: str = environment(env_name)
+  opt(key,ic_str_len(setting) ? setting : fallback)
+}
+prepare_provider(indexing: i32) -> i32 = {
+  let backend: str = provider_setting(indexing ? "--provider" : "--semantic-provider","CODEXA_SEMANTIC_PROVIDER","")
+  let hosted: i32 = same(backend,"openai")
+  if (hosted == 0 && same(backend,"local-command") == 0) { return 1 }
+  let cmd: str = opt(indexing ? "--command" : "--semantic-command","")
+  let model: str = provider_setting(indexing ? "--model" : "--semantic-model","CODEXA_SEMANTIC_MODEL",hosted ? "text-embedding-3-small" : "local-command")
+  if (ic_str_len(model) < 1 || ic_str_len(model) > 255 || clean_text(model) == 0) { return 1 }
+  model_len[0] = ic_str_copy(model,model_name,256)
+  let arg: str = indexing ? "--arg" : "--semantic-arg"
+  configured_dims[0] = integer(provider_setting(indexing ? "--dimensions" : "--semantic-dimensions","CODEXA_SEMANTIC_DIMENSIONS","0"))
+  if (configured_dims[0] == 0 && has(indexing ? "--dimensions" : "--semantic-dimensions")) { return 1 }
+  timeout_ms[0] = integer(provider_setting(indexing ? "--timeout-ms" : "--semantic-timeout-ms","CODEXA_SEMANTIC_TIMEOUT_MS","60000"))
+  batch_size[0] = integer(provider_setting(indexing ? "--batch-size" : "--semantic-batch-size","CODEXA_SEMANTIC_BATCH_SIZE","64"))
+  if (configured_dims[0] < 0 || configured_dims[0] > 3072 || timeout_ms[0] < 1 || timeout_ms[0] > 300000 || batch_size[0] < 1 || batch_size[0] > 128) { return 1 }
+  if (hosted) {
+    if (ic_str_len(cmd) || has(arg)) { return 1 }
+    // Leave room for the envelope and decimal float text in a 4 MiB reply.
+    let width: i32 = configured_dims[0] ? configured_dims[0] : 3072
+    let cap: i32 = 4000000/(width*21+128)
+    if (batch_size[0] > cap) { batch_size[0] = cap }
+  } else if (begins(cmd,"/") == 0 || safe_name(cmd) == 0 || ic_process_arg(cmd,1)) { return 1 }
+  ic_hash_begin()
+  ic_hash_add(hosted ? "openai-v2" : "local-v2"); ic_hash_add(cmd)
+  for i in 0..nargs[0] {
+    if (same(keys[i],arg)) {
+      if (ic_process_arg(args[i],0)) { return 1 }
+      ic_hash_add(args[i])
+    }
+  }
+  ic_hash_end(worker_digest)
+  dimensions[0] = configured_dims[0]
+  external_provider[0] = hosted ? 2 : 1
+  0
+}
+embedding_key(id: i32,n: i32) -> str = {
+  ic_hash_begin(); ic_hash_add(ic_str_view(worker_digest,64)); ic_hash_add(paths[id]); ic_hash_add(ic_str_view(source,n))
+  ic_hash_add(ic_str_view(model_name,model_len[0]))
+  let size: u8[16] = {0}
+  let p: i32[1] = {0}
+  ic_buf_i64(size,p,16,i64(configured_dims[0]))
+  ic_hash_add(ic_str_view(size,p[0])); ic_hash_end(hash_buf)
+  ic_str_view(hash_buf,64)
+}
+load_embeddings() -> void = {
+  reused[0] = 0
+  for i in 0..65536 { existing[i] = "" }
+  if (has("--force")) { return }
+  let n: i32 = ic_area_read(repo(),0,"@embeddings1",old_embeddings,33554433)
+  if (n <= 0 || n >= 33554433) { return }
+  let data: str = ic_str_view(old_embeddings,n)
+  let pos: i32 = 0
+  while (pos < n) {
+    let e: i32 = ic_byte_index(part(data,pos,n),10,0)
+    if (e <= 65 || e > 65600 || byte_at(data,pos+64) != 9) { return }
+    let row: str = part(data,pos,pos+e)
+    let slot: i32 = 0
+    for j in 0..4 { slot = (slot*31+byte_at(row,j)) & 65535 }
+    for j in 0..64 {
+      if (ic_str_len(existing[slot]) == 0) { existing[slot] = row; break }
+      slot = (slot+1) & 65535
+    }
+    pos += e+1
+  }
+}
+lookup_embedding(key: str) -> str = {
+  let slot: i32 = 0
+  for j in 0..4 { slot = (slot*31+byte_at(key,j)) & 65535 }
+  for j in 0..64 {
+    let row: str = existing[slot]
+    if (ic_str_len(row) == 0) { break }
+    if (same(part(row,0,64),key)) { return part(row,65,ic_str_len(row)) }
+    slot = (slot+1) & 65535
+  }
+  ""
+}
+decode_embedding(a: i32,packed: i32) -> i32 = {
+  if (kind_of[a] != 91) { return 21 }
+  let n: i32 = packed ? vector_size[a] : after[a]-a-1
+  if (n < 1 || n > 3072 || (dimensions[0] && dimensions[0] != n)) { return 21 }
+  let norm: f64 = 0.0
+  for i in 0..n {
+    let token: i32 = a+1+i
+    if (packed) {
+      if (vector_start[a] == 0) { return 21 }
+      embedding_value[i] = vector_numbers[vector_start[a]-1+i]
+    } else if (kind_of[token] != 48 || ic_decimal(raw[token],embedding_value,i)) { return 21 }
+    norm += embedding_value[i]*embedding_value[i]
+  }
+  if (norm <= 0.0) { return 21 }
+  dimensions[0] = n
+  for i in 0..n { embedding_value[i] = embedding_value[i]/sqrt(norm) }
+  0
+}
+save_embedding(id: str,v: str) -> i32 = {
+  if (ic_str_len(v) >= 65536 || embedding_size[0]+ic_str_len(v)+66 >= 33554432) { return 5 }
+  ic_buf_str(new_embeddings,embedding_size,33554432,id)
+  ic_buf_str(new_embeddings,embedding_size,33554432,"\t")
+  for i in 0..ic_str_len(v) {
+    let c: i32 = byte_at(v,i)
+    if (c > 32) { new_embeddings[embedding_size[0]] = u8(c); embedding_size[0] += 1 }
+  }
+  ic_buf_str(new_embeddings,embedding_size,33554432,"\n")
+  0
+}
+consume_embedding(doc: i32) -> i32 = {
+  let key: str = prop(doc,"id")
+  if (external_provider[0] == 2) {
+    let token: i32 = field(doc,"index")
+    let slot: i32 = integer(raw[token])
+    if (kind_of[token] != 48 || slot < 0 || slot >= batch_count[0]) { return 21 }
+    key = pending[slot]
+  }
+  let array: i32 = field(doc,"embedding")
+  for i in 0..batch_count[0] {
+    if (same(pending[i],key)) {
+      if (received[i] || decode_embedding(array,1)) { return 21 }
+      received[i] = 1
+      if (same(key,"query")) {
+        for j in 0..dimensions[0] { embedding_query[j] = embedding_value[j] }
+        return 0
+      }
+      return save_embedding(key,raw[array])
+    }
+  }
+  21
+}
+send_embeddings() -> i32 = {
+  if (batch_count[0] == 0) { return 0 }
+  if (overflow[0] || written[0] >= 4194304) { return 5 }
+  let hosted: i32 = external_provider[0] == 2
+  let n: i32 = 0
+  let budget: i32 = helper_timeout(timeout_ms[0])
+  if (budget == 0) { return 21 }
+  if (hosted) {
+    put("]}")
+    n = ic_https(1,"/v1/embeddings",output(),embed_output,4194304,budget)
+  } else { n = ic_process_run(output(),embed_output,4194304,budget,"",0) }
+  reset_output()
+  if (n <= 0) { return 21 }
+  let response: str = ic_str_view(embed_output,n)
+  let doc: i32 = vector_document(response)
+  let items: i32 = (kind_of[doc] == 91) ? doc : field(doc,"embeddings")
+  if (hosted) {
+    items = field(doc,"data")
+    if (kind_of[items] != 91) { return 21 }
+  }
+  if (kind_of[items] == 91) {
+    let j: i32 = items+1
+    while (j < after[items]) {
+      let rc: i32 = consume_embedding(j)
+      if (rc) { return rc }
+      j = after[j]
+    }
+  } else {
+    let a: i32 = 0
+    for i in 0..(n+1) {
+      if (i < n && embed_output[i] != 10) { continue }
+      let line: str = strip(part(response,a,i))
+      a = i+1
+      if (ic_str_len(line)) {
+        let rc: i32 = consume_embedding(vector_document(line))
+        if (rc) { return rc }
+      }
+    }
+  }
+  for i in 0..batch_count[0] { if (received[i] == 0) { return 21 } }
+  batch_count[0] = 0
+  0
+}
+queue_embedding(id: str,text: str) -> void = {
+  let j: i32 = batch_count[0]
+  ic_copy_at(pending_ids,j*64,id)
+  let end: i32 = j*64+ic_str_len(id)
+  pending[j] = part(ic_str_view(pending_ids,end),j*64,end)
+  received[j] = 0; batch_count[0] += 1
+  if (external_provider[0] == 2) {
+    if (j == 0) {
+      put("{\"model\":"); quoted(ic_str_view(model_name,model_len[0]))
+      if (configured_dims[0]) { put(",\"dimensions\":"); num(configured_dims[0]) }
+      put(",\"encoding_format\":\"float\",\"input\":[")
+    } else { put(",") }
+    quoted(text)
+    return
+  }
+  put("{\"id\":"); quoted(id); put(",\"text\":"); quoted(text)
+  put(",\"model\":"); quoted(ic_str_view(model_name,model_len[0]))
+  if (configured_dims[0]) { put(",\"dimensions\":"); num(configured_dims[0]) }
+  put("}\n")
+}
+@static let chunk_bytes: u8[32768] = {0}
+hosted_chunk(path: str,text: str) -> str = {
+  let p: i32[1] = {0}
+  ic_buf_str(chunk_bytes,p,32768,"file: "); ic_buf_str(chunk_bytes,p,32768,path)
+  let dir_end: i32 = component_end(path,0)
+  if (begins(path,"src/") && basename_at(path) > 4) { dir_end = component_end(path,4) }
+  ic_buf_str(chunk_bytes,p,32768,"\n\nmodule: ")
+  ic_buf_str(chunk_bytes,p,32768,dir_end == ic_str_len(path) ? "." : part(path,0,dir_end))
+  if (ic_str_len(text)) { ic_buf_str(chunk_bytes,p,32768,"\n\nsource:\n"); ic_buf_str(chunk_bytes,p,32768,text) }
+  ic_str_view(chunk_bytes,p[0])
+}
+// Revalidate the batch before publishing. The provider can take seconds,
+// during which an editor may have saved a different version of a file.
+@static let embedding_inputs: u8[4194304] = {0}
+provider_index() -> i32 = {
+  if (prepare_provider(1)) { return 1 }
+  let n: i32 = discover()
+  let limit: i32 = integer(opt("--max-files","750"))
+  if (limit < 1 || limit > 65536) { return 1 }
+  if (n < 0 || skipped[0]) { return 3 }
+  if (n > limit) { n = limit }
+  load_embeddings()
+  for i in 0..n {
+    let len: i32 = read_source(i)
+    if (len < 0) { return 8 }
+    let key: str = embedding_key(i,len)
+    ic_copy_at(embedding_inputs,i*64,key)
+    let cached: str = lookup_embedding(key)
+    if (ic_str_len(cached) && decode_embedding(document(cached),0) == 0) {
+      if (save_embedding(key,cached)) { return 5 }
+      reused[0] += 1
+      continue
+    }
+    let width: i32 = len > 16000 ? 16000 : len
+    while (width > 0 && width < len && (source[width] & 192) == 128) { width -= 1 }
+    let text: str = ic_str_view(source,width)
+    if (clean_text(text) == 0) { return 8 }
+    if (external_provider[0] == 2 && batch_count[0] && written[0]+width+ic_str_len(paths[i])+128 > 120000) {
+      let flushed: i32 = send_embeddings()
+      if (flushed) { return flushed }
+    }
+    if (external_provider[0] == 2) { text = hosted_chunk(paths[i],text) }
+    queue_embedding(key,text)
+    if (batch_count[0] >= batch_size[0]) {
+      let rc: i32 = send_embeddings()
+      if (rc) { return rc }
+    }
+  }
+  let rc: i32 = send_embeddings()
+  if (rc) { return rc }
+  if (n && reused[0] != n) {
+    let keys: str = ic_str_view(embedding_inputs,n*64)
+    for i in 0..n {
+      let len: i32 = read_source(i)
+      if (len < 0 || same(embedding_key(i,len),part(keys,i*64,i*64+64)) == 0) { return 26 }
+    }
+  }
+  if (n && ic_area_publish(repo(),0,"@embeddings1",new_embeddings,embedding_size[0],1)) { return 15 }
+  put("{\"provider\":"); quoted(external_provider[0] == 2 ? "openai" : "local-command"); put(",\"model\":"); quoted(ic_str_view(model_name,model_len[0]))
+  put(",\"dimensions\":"); num(dimensions[0]); put(",\"indexed\":"); num(n); put(",\"reused\":"); num(reused[0]); put("}\n")
+  0
+}
+provider_query(q: str) -> i32 = {
+  batch_count[0] = 0
+  dimensions[0] = configured_dims[0]
+  load_embeddings()
+  queue_embedding("query",q)
+  let rc: i32 = send_embeddings()
+  if (rc) { return rc }
+  0
+}
+provider_score(id: i32,len: i32) -> void = {
+  affinity[id] = 0.0
+  let row: str = lookup_embedding(embedding_key(id,len))
+  if (ic_str_len(row) == 0 || decode_embedding(document(row),0)) { return }
+  reused[0] += 1
+  for j in 0..dimensions[0] { affinity[id] += embedding_query[j]*embedding_value[j] }
+}
+@static let server_semantic, refresh_calls: i32[1] = {0}
+configure_semantics() -> i32 = {
+  if (has("--semantic") && has("--no-semantic")) { return 1 }
+  if (has("--semantic-provider")) {
+    if (has("--no-semantic")) { return 1 }
+    return prepare_provider(0)
+  }
+  for i in 0..nargs[0] { if (begins(keys[i],"--semantic-")) { return 1 } }
+  0
+}

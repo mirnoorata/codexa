@@ -1,0 +1,286 @@
+// Detailed retrieval uses the same retained bytes and verified graph as
+// symbol navigation. Keep its order independent of the raw hit list.
+@static let lane_exact, lane_bm25, lane_symbol, lane_graph, lane_score: f64[128] = {0.0}
+@static let lane_order, lane_counts: i32[128] = {0}
+@static let lane_reasons: str[1280] = {""}
+@static let lane_pool: u8[24577] = {0}
+@static let lane_used, lane_active, lane_size, lane_groups: i32[1] = {0}
+@static let lane_term: str[8] = {""}
+
+// The label may borrow the JSON decoder. Copy accepted reasons before
+// reading the next fact. Retain the lexicographically first ten per file.
+lane_reason(id: i32,prefix: str,label: str) -> void = {
+  let n: i32 = ic_str_len(prefix)+ic_str_len(label)
+  let a: i32 = lane_used[0]
+  if (n >= 24577-a) { lane_used[0] = 24577; return }
+  ic_copy_at(lane_pool,a,prefix)
+  ic_copy_at(lane_pool,a+ic_str_len(prefix),label)
+  let reason: str = part(ic_str_view(lane_pool,a+n),a,a+n)
+  let start: i32 = id*10
+  let end: i32 = start+lane_counts[id]
+  let j: i32 = start
+  while (j < end && compare_path(lane_reasons[j],reason) < 0) { j += 1 }
+  if (j == start+10 || (j < end && same(lane_reasons[j],reason))) { return }
+  if (lane_counts[id] < 10) { lane_counts[id] += 1 } else { end -= 1 }
+  while (end > j) { lane_reasons[end] = lane_reasons[end-1]; end -= 1 }
+  lane_reasons[j] = reason
+  lane_used[0] += n
+}
+@static let lane_vocab: u8[512] = {0}
+@static let lane_terms, lane_vocab_len, lane_path, lane_anchor_limit: i32[1] = {0}
+@static let lane_mask: i32[128] = {0}
+lane_eligible(q: str,path: i32) -> i32 = {
+  if (response_format[0] != 2 || capture[0] || pattern_count[0] || semantic[0] || rerank_enabled[0] || literal_only[0]) { return 0 }
+  if (file_count[0] > 64 || ic_str_len(q) > 128 || intent_mask(q) || lsp_timeout[0]) { return 0 }
+  if (path == 0 && (sem_word(q) == 0 || same(ic_str_view(tool_bytes,tool_length[0]),"workflow_path"))) { return 0 }
+  for i in 0..ic_str_len(q) {
+    if (byte_at(q,i) >= 128 || (path == 0 && ident(byte_at(q,i)) == 0)) { return 0 }
+  }
+  // Test relationships require their own ranking pass.
+  for id in 0..file_count[0] { if (is_test(paths[id])) { return 0 } }
+  lane_path[0] = path; lane_terms[0] = 0; lane_vocab_len[0] = 0
+  for i in 0..word_count[0] {
+    if (retrieval_term(word[i]) == 0) { continue }
+    let n: i32 = lane_terms[0]
+    if (n == 8) { return 0 }
+    while (n && compare_path(lane_term[n-1],word[i]) > 0) { lane_term[n] = lane_term[n-1]; n -= 1 }
+    lane_term[n] = word[i]; lane_terms[0] += 1
+  }
+  for i in 0..lane_terms[0] {
+    if (i) { ic_buf_str(lane_vocab,lane_vocab_len,512," ") }
+    ic_buf_str(lane_vocab,lane_vocab_len,512,lane_term[i])
+  }
+  lane_terms[0] > 0
+}
+lane_keywords(mask: i32,reason: i32) -> void = {
+  let emitted: i32 = 0
+  for i in 0..lane_terms[0] {
+    if ((mask & (1 << i)) == 0) { continue }
+    if (emitted) { put(",") }
+    if (reason) { put("\"matched "); put_escaped(lane_term[i]); put("\"") } else { quoted(lane_term[i]) }
+    emitted += 1
+    if (reason && emitted == 6) { break }
+  }
+}
+lane_module_mask(name: str) -> i32 = {
+  let mask: i32 = 0
+  for i in 0..lane_size[0] {
+    let id: i32 = lane_order[i]
+    if (same(group_name(paths[id]),name)) { mask = mask | lane_mask[id] }
+  }
+  mask
+}
+lane_scores(id: i32,labels: i32) -> void = {
+  let n: i32 = 0
+  for i in 0..4 {
+    let weight: f64 = i == 0 ? lane_exact[id] : i == 1 ? lane_symbol[id] : i == 2 ? lane_bm25[id] : lane_graph[id]
+    if (weight <= 0.0) { continue }
+    if (n) { put(",") }
+    quoted(i == 0 ? "exact" : i == 1 ? "symbol" : i == 2 ? "bm25" : "graph")
+    if (labels == 0) { put(":"); rank_number(weight) }
+    n += 1
+  }
+}
+lane_prepare(q: str,count: i32,limit: i32) -> i32 = {
+  if (count == 0 || count != match_count[0] || retained_size[0] > 2097152 || skipped[0] || graph_available() == 0) { return 0 }
+  lane_used[0] = 0
+  for id in 0..file_count[0] {
+    rank_file(id)
+    if (rank_git[0] == 0 || checkout_delta[0] || rank_done[id] != 1) { return 0 }
+    lane_exact[id] = 0.0; lane_mask[id] = 0
+    lane_bm25[id] = 0.0; lane_symbol[id] = 0.0; lane_graph[id] = 0.0
+    lane_score[id] = 0.0; lane_counts[id] = 0
+  }
+  let query_copy: u8[256] = {0}
+  ic_copy_at(query_copy,0,q)
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let ok: i32 = lane_documents(ic_str_view(query_copy,ic_str_len(q))) && lane_fuse()
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+  if (ok == 0 || lane_used[0] > 24576) { return 0 }
+  // Context can include graph-only neighbors. They are never promoted
+  // into the raw hits, editable targets or the natural task focus.
+  let found: i32 = 0
+  for id in 0..file_count[0] {
+    if (lane_score[id] <= 0.0) { continue }
+    let j: i32 = found
+    while (j && lane_before(id,lane_order[j-1],lane_score)) { lane_order[j] = lane_order[j-1]; j -= 1 }
+    lane_order[j] = id; found += 1
+  }
+  if (found < count) { return 0 }
+  for i in 0..count { if (lane_score[ranked[i]] <= 0.0) { return 0 } }
+  lane_size[0] = found < limit ? found : limit
+  // Preserve the lexical evidence as a whole if truncation would remove
+  // one of its requested declarations from the context.
+  for i in lane_size[0]..found {
+    let id: i32 = lane_order[i]
+    if (lane_path[0] ? lane_exact[id] > 0.0 : (hits[id] || definition[id] || task_decl[id])) { return 0 }
+    lane_score[id] = 0.0
+  }
+  lane_anchor_limit[0] = limit < 4 ? 4 : limit > 12 ? 12 : limit
+  lane_groups[0] = limit < 3 ? 3 : limit > 8 ? 8 : limit
+  facts_live[0] = 1
+  1
+}
+@static let lane_names: str[64] = {""}
+lane_modules(count: i32) -> void = {
+  let scores: f64[64] = {0.0}
+  let order: i32[64] = {0}
+  let groups: i32 = 0
+  for i in 0..count {
+    let id: i32 = lane_order[i]
+    let name: str = group_name(paths[id])
+    let j: i32 = 0
+    while (j < groups && same(lane_names[j],name) == 0) { j += 1 }
+    if (j == groups) { lane_names[j] = name; groups += 1 }
+    scores[j] += lane_score[id]
+  }
+  for i in 0..groups {
+    let j: i32 = i
+    while (j) {
+      let k: i32 = order[j-1]
+      if (scores[k] > scores[i] || (scores[k] == scores[i] && compare_path(lane_names[k],lane_names[i]) < 0)) { break }
+      order[j] = k; j -= 1
+    }
+    order[j] = i
+  }
+  put("[")
+  for i in 0..groups {
+    if (i >= lane_groups[0]) { break }
+    if (i) { put(",") }
+    let name: str = lane_names[order[i]]
+    put("{\"name\":"); quoted(name); put(",\"score\":"); rank_number(scores[order[i]])
+    put(",\"files\":[")
+    let files: i32 = 0
+    for id in 0..file_count[0] {
+      if (lane_score[id] <= 0.0 || same(group_name(paths[id]),name) == 0) { continue }
+      if (files) { put(",") }
+      quoted(paths[id]); files += 1
+    }
+    put("],\"reasons\":[")
+    lane_keywords(lane_module_mask(name),1)
+    put("]}")
+  }
+  put("]")
+}
+lane_matches(count: i32,compact: i32) -> void = {
+  for i in 0..count {
+    if (i) { put(",") }
+    let id: i32 = lane_order[i]
+    put("{\"file\":")
+    if (compact) { compact_file(id,0) } else { mcp_file(id) }
+    put(",\"score\":"); rank_number(lane_score[id])
+    put(",\"reasons\":[")
+    for k in 0..lane_counts[id] {
+      if (k) { put(",") }
+      quoted(lane_reasons[id*10+k])
+    }
+    put("],\"matchedTerms\":[")
+    lane_keywords(lane_mask[id],0)
+    put("]")
+    if (compact == 0) {
+      put(",\"lanes\":{")
+      lane_scores(id,0)
+      put("}")
+    }
+    put("}")
+  }
+}
+
+// A packet anchor has already matched the exact requested declaration.
+// Add export and kind boosts only when its full symbol identity agrees.
+lane_anchor(id: i32,key: str) -> i32 = {
+  let name: str = pattern_at(0)
+  let symbol: i32 = fact_symbol(id,name)
+  if (symbol < 0 || ic_str_len(fact_id[symbol]) != 18 || same(part(fact_id[symbol],1,17),key) == 0) { return 0 }
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let doc: i32 = store_doc(fact_body[symbol])
+  let boost: i32 = lane_boost(doc)
+  let authoritative: i32 = facts_live[0] && same(prop(doc,"confidence"),"authoritative")
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+  if (doc == 0) { return 0 }
+  lane_anchor_tail(id,name,lane_score[id]+14.0*1.8+f64(boost),authoritative)
+  1
+}
+lane_boost(doc: i32) -> i32 = {
+  let kind: str = prop(doc,"kind")
+  let boost: i32 = same(raw[field(doc,"exported")],"true") ? 5 : 0
+  if (same(kind,"route") || same(kind,"class") || same(kind,"function") || same(kind,"method") || same(kind,"node")) { boost += 4 }
+  boost
+}
+lane_anchor_tail(id: i32,name: str,rating: f64,authoritative: i32) -> void = {
+  put(",\"score\":"); rank_number(rating)
+  put(",\"confidence\":"); quoted(authoritative ? "authoritative" : "derived")
+  put(",\"lanes\":[")
+  lane_scores(id,1)
+  put("],\"reasons\":[")
+  let buf: u8[288] = {0}
+  let reason: str = "ranked file anchor"
+  if (ic_str_len(name) && ic_str_len(name) <= 256) {
+    ic_copy_at(buf,0,"ranked symbol "); ic_copy_at(buf,14,name)
+    reason = ic_str_view(buf,14+ic_str_len(name))
+  }
+  let cursor: i32 = 0
+  let pending: i32 = ic_str_len(name) <= 256
+  for i in 0..8 {
+    if (cursor == lane_counts[id] && pending == 0) { break }
+    if (i) { put(",") }
+    if (pending && (cursor == lane_counts[id] || compare_path(reason,lane_reasons[id*10+cursor]) < 0)) {
+      quoted(reason); pending = 0
+    } else { quoted(lane_reasons[id*10+cursor]); cursor += 1 }
+  }
+  put("]}")
+}
+
+// File queries can match several declarations. Keep the highest-scoring
+// anchors without retaining any decoder-backed strings between rows.
+lane_path_anchors(count: i32) -> void = {
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let rows, lines: i32[13] = {0}
+  let ratings: f64[13] = {0.0}
+  let n: i32 = 0
+  for i in 0..facts_count[0] {
+    let id: i32 = fact_from[i]
+    if (fact_kind[i] != -1 || id < 0 || id >= file_count[0] || lane_score[id] <= 0.0) { continue }
+    let doc: i32 = store_doc(fact_body[i])
+    if (doc == 0 || same(prop(doc,"kind"),"test") || same(prop(doc,"kind"),"fixture")) { continue }
+    let weight: f64 = lane_max4(lane_match(prop(doc,"name")),lane_match(prop(doc,"qualifiedName")),0.0,0.0)
+    let rating: f64 = lane_score[id]+weight*1.8+f64(lane_boost(doc))
+    let line: i32 = integer(raw[field(field(doc,"range"),"startLine")])
+    let j: i32 = n
+    while (j) {
+      let cmp: i32 = compare_path(paths[fact_from[rows[j-1]]],paths[id])
+      if (ratings[j-1] > rating || (ratings[j-1] == rating && (cmp < 0 || (cmp == 0 && lines[j-1] <= line)))) { break }
+      rows[j] = rows[j-1]; ratings[j] = ratings[j-1]; lines[j] = lines[j-1]
+      j -= 1
+    }
+    rows[j] = i; ratings[j] = rating; lines[j] = line
+    if (n < lane_anchor_limit[0]) { n += 1 }
+  }
+  put("[")
+  for j in 0..n {
+    let i: i32 = rows[j]
+    let id: i32 = fact_from[i]
+    let doc: i32 = store_doc(fact_body[i])
+    let label: str = prop(doc,"qualifiedName")
+    if (j) { put(",") }
+    put("{\"kind\":\"symbol\",\"label\":"); quoted(label); put(",\"path\":"); quoted(paths[id])
+    if (lines[j] > 0) { put(",\"line\":"); num(lines[j]) }
+    put(",\"symbolId\":"); put(fact_id[i])
+    lane_anchor_tail(id,label,ratings[j],same(prop(doc,"confidence"),"authoritative"))
+  }
+  if (n == 0) {
+    for j in 0..count {
+      if (j >= lane_anchor_limit[0]) { break }
+      if (j) { put(",") }
+      let id: i32 = lane_order[j]
+      put("{\"kind\":\"file\",\"path\":"); quoted(paths[id]); put(",\"label\":"); quoted(paths[id])
+      let doc: i32 = store_doc(facts_file[id])
+      lane_anchor_tail(id,"",lane_score[id],graph_source[0] == 1 ? same(prop(doc,"confidence"),"authoritative") : file_observed(id))
+    }
+  }
+  put("]")
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+}

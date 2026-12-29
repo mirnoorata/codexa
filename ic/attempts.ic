@@ -1,0 +1,441 @@
+// Request-local scratch. Only a validated, explicit task can publish a journal.
+// Each row records a distinct patch, its plan revision and its review status.
+@static let attempt_file, attempt_next: u8[262145] = {0}
+@static let attempt_size, attempt_stop: i32[1] = {0}
+@static let attempt_keys: str[31] = {""}
+@static let attempt_rev, attempt_open, attempt_clean, attempt_result: i32[31] = {0}
+@static let footprint_sha, attempt_sha: u8[41] = {0}
+
+id_separator() -> void = {
+  if (written[0] >= 8388608) { overflow[0] = 1; return }
+  result[written[0]] = 0; written[0] += 1
+}
+
+// Keep the same stable ID for a clean checkout. For dirty trees include
+// actual content, even when Git cannot supply line or symbol deltas.
+review_footprint() -> i32 = {
+  let n: i32 = open_history() ? -1 : ic_git_diff("HEAD","",delta_buf,8388608)
+  let count: i32 = 0
+  let added: i32 = 0
+  let pos: i32 = 0
+  let gaps: i32 = 0
+  let bytes: i32 = 0
+  put(",\"diffFootprint\":{\"schemaVersion\":1,\"contentHashes\":{")
+  let start: i32 = written[0]
+  ic_hash_begin()
+  if (n >= 0) {
+    let entries: str = ic_str_view(delta_buf,n)
+    while (pos < n) {
+      let status: i32 = delta_buf[pos]
+      pos += 1
+      let a: i32 = pos
+      while (pos < n && delta_buf[pos]) { pos += 1 }
+      let path: str = part(entries,a,pos)
+      pos += 1
+      if (begins(path,".codex/")) { continue }
+      if (safe_name(path) == 0 || pos > n) { n = -1; break }
+      // Hash only status rows that count toward the review. Journal writes
+      // must never turn an identical retry into another patch.
+      ic_hash_add(part(entries,a-1,pos-1))
+      count += 1
+      if (status == '?') { added += 1 }
+      if (count > 64 || bytes >= 1048576 || written[0]-start > 32768) { gaps += 1; continue }
+      let size: i32 = ic_read_beneath(repo(),path,dirty_bytes,262145)
+      if (size < 0 || size > 262144 || size+bytes > 1048576) { gaps += 1; continue }
+      bytes += size
+      if (written[0] > start) { put(",") }
+      quoted(path); put(":"); quoted(digest(ic_str_view(dirty_bytes,size)))
+    }
+  }
+  ic_hash_end(hash_buf)
+  let clean: i32 = n >= 0 && count == 0 && changed[0] == 0
+  let mark: i32 = written[0]
+  if (clean) {
+    put("diff-footprint-v1"); id_separator(); id_separator(); id_separator(); num(0); id_separator(); id_separator()
+  } else {
+    put("native-footprint-v1"); id_separator()
+    if (n >= 0) { put(head_oid()); put(ic_str_view(hash_buf,64)) }
+    put(digest(part(output(),start,mark)))
+    // Covers non-Git projects and files that exceed the content budget.
+    ic_hash_begin()
+    let stamp: u8[32] = {0}
+    let p: i32[1] = {0}
+    for i in 0..file_count[0] {
+      p[0] = 0; ic_buf_i64(stamp,p,32,stamps[i])
+      ic_hash_add(paths[i]); ic_hash_add(":"); ic_hash_add(ic_str_view(stamp,p[0])); ic_hash_add("\n")
+    }
+    ic_hash_end(hash_buf); put(ic_str_view(hash_buf,64))
+  }
+  ic_sha1_text(part(output(),mark,written[0]),footprint_sha)
+  written[0] = mark
+  put("},\"fingerprint\":"); quoted(ic_str_view(footprint_sha,16))
+  put(",\"changedFileCount\":"); num(n < 0 ? changed[0] : count)
+  put(",\"untrackedFileCount\":"); if (n < 0) { put("null") } else { num(added) }
+  if (clean) { put(",\"trackedInsertions\":0,\"trackedDeletions\":0,\"modifiedSymbolCount\":0") }
+  else { put(",\"trackedInsertions\":null,\"trackedDeletions\":null,\"modifiedSymbolCount\":null") }
+  put(",\"degradedReasons\":[")
+  if (clean == 0) { quoted(n < 0 ? "Git unavailable. Using snapshot changes." : "Line and symbol deltas unavailable.") }
+  put("],\"contentHashDegradedReasons\":[")
+  if (gaps || n < 0) { quoted("Some changed files were unavailable or exceeded the hash budget.") }
+  put("]}")
+  clean
+}
+
+@static let sorted_artifacts: str[256] = {""}
+attempt_identity(task: str) -> void = {
+  let mark: i32 = written[0]
+  put("task-loop-attempt-v1"); id_separator(); put(task); id_separator()
+  num(plan_revision[0]); id_separator(); put(ic_str_view(footprint_sha,16)); id_separator()
+  let count: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--artifact-id") == 0) { continue }
+    let j: i32 = count
+    while (j && compare_path(sorted_artifacts[j-1],args[i]) > 0) { sorted_artifacts[j] = sorted_artifacts[j-1]; j -= 1 }
+    sorted_artifacts[j] = args[i]; count += 1
+  }
+  for i in 0..count {
+    if (i && same(sorted_artifacts[i],sorted_artifacts[i-1])) { continue }
+    if (i) { put("\n") }
+    put(sorted_artifacts[i])
+  }
+  ic_sha1_text(part(output(),mark,written[0]),attempt_sha)
+  written[0] = mark
+}
+
+// LOOP2 retains the verdict and footprint of each distinct patch. LOOP1
+// rows carry code zero and no fingerprint. Neither format grants test credit.
+@static let attempt_fp: str[31] = {""}
+@static let review_sections: i32[6] = {0}
+valid_short_hash(s: str) -> i32 = {
+  if (ic_str_len(s) != 16) { return 0 }
+  for i in 0..16 {
+    let c: i32 = byte_at(s,i)
+    if ((c < 48 || c > 57) && (c < 97 || c > 102)) { return 0 }
+  }
+  1
+}
+// LOOP3 embeds a bounded record in the existing checksummed transaction.
+// It is historical evidence only. Never replay it as current verification.
+@static let attempt_detail: str[31] = {""}
+valid_attempt_detail(doc: i32,fp: str) -> i32 = {
+  if (manifest_keys(doc,"createdAt changedFiles failureSignals diffFootprint") == 0 || ic_iso_date(prop(doc,"createdAt")) == 0 || store_strings(doc,"changedFiles") == 0) { return 0 }
+  let files: i32 = field(doc,"changedFiles")
+  for j in (files+1)..after[files] { if (safe_name(value[j]) == 0) { return 0 } }
+  let signals: i32 = field(doc,"failureSignals")
+  if (kind_of[signals] != 91) { return 0 }
+  let i: i32 = signals+1
+  while (i < after[signals]) {
+    if (manifest_keys(i,"class fingerprint targets") == 0 || manifest_string(field(i,"class"),64) == 0 || valid_short_hash(prop(i,"fingerprint")) == 0 || store_strings(i,"targets") == 0) { return 0 }
+    i = after[i]
+  }
+  let d: i32 = field(doc,"diffFootprint")
+  if (manifest_keys(d,"schemaVersion fingerprint contentHashes trackedInsertions trackedDeletions changedFileCount modifiedSymbolCount untrackedFileCount degradedReasons contentHashDegradedReasons") == 0 || same(prop(d,"fingerprint"),fp) == 0 || same(raw[field(d,"schemaVersion")],"1") == 0) { return 0 }
+  if (store_strings(d,"degradedReasons") == 0 || store_strings(d,"contentHashDegradedReasons") == 0) { return 0 }
+  let hashes: i32 = field(d,"contentHashes")
+  if (kind_of[hashes] != 123) { return 0 }
+  i = hashes+1
+  while (i < after[hashes]) {
+    if (safe_name(value[i]) == 0 || kind_of[i+1] != 34 || hex_digest(value[i+1]) == 0) { return 0 }
+    i += 2
+  }
+  for j in 0..5 {
+    let key: str = j == 0 ? "changedFileCount" : j == 1 ? "trackedInsertions" : j == 2 ? "trackedDeletions" : j == 3 ? "modifiedSymbolCount" : "untrackedFileCount"
+    let id: i32 = field(d,key)
+    if (id == 0 || (manifest_number(id) == 0 && (j == 0 || same(raw[id],"null") == 0))) { return 0 }
+  }
+  1
+}
+check_attempt_detail(body: str,fp: str) -> i32 = {
+  let size: i32 = ic_str_len(body)
+  if (size < 2 || size > 8192 || byte_at(body,0) != 123 || byte_at(body,size-1) != 125) { return 0 }
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let ok: i32 = valid_attempt_detail(store_doc(body),fp)
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+  ok
+}
+write_attempt_detail(footprint: str) -> void = {
+  let stamp: u8[32] = {0}
+  if (ic_timestamp(stamp) != 20) { return }
+  put("{\"createdAt\":"); quoted(ic_str_view(stamp,20))
+  put(",\"changedFiles\":["); failure_targets(5,1)
+  put("],\"failureSignals\":"); outcome_failure_signals()
+  put(footprint); put("}")
+}
+attempt_summary(code: i32,key: str,fp: str,body: str) -> void = {
+  put(",\"outcomeId\":"); quoted(key)
+  put(",\"verdict\":"); quoted(code == 4 ? "replan" : code == 3 ? "run_tests" : "inspect")
+  put(",\"completionAuthority\":"); quoted(code == 4 ? "replan_required" : code == 3 ? "tests_required" : code == 2 ? "blocking_inspect" : "advisory_inspect")
+  if (ic_str_len(body)) { put(","); put(part(body,1,ic_str_len(body)-1)) }
+  else { put(",\"detailUnavailable\":true,\"diffFootprint\":{\"schemaVersion\":1,\"fingerprint\":"); quoted(fp); put("}") }
+}
+read_attempts(task: str) -> i32 = {
+  if (legacy_review[0]) { attempt_stop[0] = legacy_stop[0]; return legacy_count[0] }
+  let size: i32 = ic_area_read(repo(),0,leaf_name("@loop-",task),attempt_file,262145)
+  attempt_stop[0] = 0
+  if (size == -1) { return 0 }
+  if (size < 64 || size > 262144) { return -1 }
+  let data: str = ic_str_view(attempt_file,size)
+  if (same(part(data,0,64),digest(part(data,64,size))) == 0) { return -1 }
+  cursor_pos[0] = 64
+  let version: str = take_field(data,9)
+  let detailed: i32 = same(version,"LOOP3")
+  let extended: i32 = detailed || same(version,"LOOP2")
+  if ((extended == 0 && same(version,"LOOP1") == 0) || same(take_field(data,9),task) == 0) { return -1 }
+  let stop: i32 = integer(take_field(data,10))
+  if (stop < 0 || stop > plan_revision[0]) { return -1 }
+  attempt_stop[0] = stop == plan_revision[0]
+  let count: i32 = 0
+  while (cursor_pos[0] < size) {
+    if (count >= 30) { return -1 }
+    let key: str = take_field(data,9)
+    let rev: i32 = integer(take_field(data,9))
+    let unresolved: i32 = integer(take_field(data,9))
+    let clean: i32 = integer(take_field(data,extended ? 9 : 10))
+    if (valid_short_hash(key) == 0 || rev < 1 || rev > plan_revision[0] || unresolved < 0 || unresolved > 1 || clean < 0 || clean > 1) { return -1 }
+    attempt_detail[count] = ""; attempt_result[count] = 0; attempt_fp[count] = ""
+    if (extended) {
+      let code: i32 = integer(take_field(data,9))
+      let fp: str = take_field(data,detailed ? 9 : 10)
+      if (detailed) {
+        let body: str = take_field(data,10)
+        if (ic_str_len(body) && (code == 0 || check_attempt_detail(body,fp) == 0)) { return -1 }
+        attempt_detail[count] = body
+      }
+      if (code < 0 || code > 4 || (code ? valid_short_hash(fp) == 0 : ic_str_len(fp) != 0)) { return -1 }
+      if ((code == 1 && unresolved) || (code >= 2 && unresolved == 0)) { return -1 }
+      attempt_result[count] = code; attempt_fp[count] = fp
+    }
+    for i in 0..count { if (same(attempt_keys[i],key) || rev < attempt_rev[i]) { return -1 } }
+    attempt_keys[count] = key; attempt_rev[count] = rev
+    attempt_open[count] = unresolved; attempt_clean[count] = clean
+    count += 1
+  }
+  cursor_pos[0] == size && count ? count : -1
+}
+
+review_attempt(task: str,authority: str) -> i32 = {
+  let before: i32 = written[0]
+  let clean: i32 = review_footprint()
+  let footprint: str = part(output(),before,written[0])
+  attempt_identity(task)
+  let key: str = ic_str_view(attempt_sha,16)
+  let count: i32 = read_attempts(task)
+  if (count < 0) { return 12 }
+  let unresolved: i32 = same(authority,"advisory_inspect") == 0
+  attempt_keys[count] = key; attempt_rev[count] = plan_revision[0]
+  attempt_open[count] = unresolved; attempt_clean[count] = clean
+  let skip: i32 = count == 30 ? 0 : -1
+  for i in 0..count { if (same(attempt_keys[i],key)) { skip = i } }
+  let since: i32 = 0
+  let streak: i32 = 0
+  let complete: i32 = 1
+  let first: i32 = 0
+  for i in 0..count+1 {
+    if (i == skip || attempt_rev[i] != plan_revision[0]) { continue }
+    if (since == 0) { first = attempt_clean[i] }
+    since += 1
+    streak = attempt_open[i] ? streak+1 : 0
+    if (attempt_clean[i] == 0) { complete = 0 }
+  }
+  if (streak >= 3 || since >= 5 || same(authority,"replan_required")) { attempt_stop[0] = 1 }
+  if (attempt_stop[0]) { unresolved = 1; attempt_open[count] = 1 }
+  attempt_result[count] = attempt_stop[0] ? 4 : same(authority,"tests_required") ? 3 : unresolved ? 2 : 1
+  attempt_fp[count] = ic_str_view(footprint_sha,16)
+  if (legacy_review[0] == 0 && allow_snapshots[0] && valid_id(opt("--task-id","")) && same(task,opt("--task-id",""))) {
+    let mark: i32 = written[0]
+    put("LOOP3\t"); put(task); put("\t"); num(attempt_stop[0] ? plan_revision[0] : 0); put("\n")
+    for i in 0..count+1 {
+      if (i == skip) { continue }
+      put(attempt_keys[i]); put("\t"); num(attempt_rev[i]); put("\t")
+      num(attempt_open[i]); put("\t"); num(attempt_clean[i]); put("\t")
+      num(attempt_result[i]); put("\t"); put(attempt_fp[i]); put("\t")
+      if (i == count) {
+        let start: i32 = written[0]
+        write_attempt_detail(footprint)
+        if (check_attempt_detail(part(output(),start,written[0]),attempt_fp[i]) == 0) { written[0] = start }
+      } else { put(attempt_detail[i]) }
+      put("\n")
+    }
+    let payload: str = part(output(),mark,written[0])
+    if (overflow[0] || ic_str_len(payload) > 262080) { return 5 }
+    ic_copy_at(attempt_next,0,digest(payload)); ic_copy_at(attempt_next,64,payload)
+    attempt_size[0] = 64+ic_str_len(payload)
+    written[0] = mark
+  }
+  put(",\"loopReview\":{\"policyVersion\":\"task-loop-v1\",\"attemptId\":"); quoted(key)
+  put(",\"attemptStatus\":"); quoted(unresolved ? "unresolved" : "resolved")
+  put(",\"totalDistinctAttempts\":"); num(skip < 0 ? count+1 : count)
+  put(",\"attemptsSincePlan\":"); num(since)
+  put(",\"unresolvedAttemptsSincePlan\":"); num(streak)
+  put(",\"recurringFailures\":[],\"cumulativeDiffGrowth\":{\"firstTrackedLines\":"); put(first ? "0" : "null")
+  put(",\"currentTrackedLines\":"); put(clean ? "0" : "null")
+  put(",\"peakTrackedLines\":"); put(complete ? "0" : "null")
+  put(",\"newFilesSinceFirstAttempt\":"); put(complete ? "0" : "null")
+  put(",\"peakModifiedSymbols\":"); put(complete ? "0" : "null")
+  put("},\"status\":"); quoted(attempt_stop[0] ? "replan-required" : "within-budget")
+  put(",\"reasons\":[")
+  if (attempt_stop[0]) { quoted("Review requires a new plan revision.") }
+  put("]}")
+  0
+}
+
+proof_attempts(count: i32) -> void = {
+  put(",\"attempts\":[")
+  for i in 0..count {
+    if (i) { put(",") }
+    put("{\"attemptId\":"); quoted(attempt_keys[i])
+    put(",\"planRevision\":"); num(attempt_rev[i])
+    put(",\"attemptStatus\":"); quoted(attempt_open[i] ? "unresolved" : "resolved")
+    if (attempt_result[i]) { attempt_summary(attempt_result[i],attempt_keys[i],attempt_fp[i],attempt_detail[i]) }
+    put("}")
+  }
+  put("],\"replanRequired\":"); boolean(attempt_stop[0])
+}
+
+outcome_arguments(key: str,documents: i32) -> void = {
+  put("[")
+  let count: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],key) == 0) { continue }
+    if (count) { put(",") }
+    if (documents) { canonical(document(args[i])) } else { quoted(args[i]) }
+    count += 1
+  }
+  put("]")
+}
+outcome_artifacts() -> void = {
+  put("[")
+  let count: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--artifact-id") == 0) { continue }
+    if (count) { put(",") }
+    quoted(args[i]); count += 1
+  }
+  put("]")
+}
+outcome_verdict() -> str = {
+  let violated: i32 = 0
+  for i in 0..inv_count[0] { if (inv_status[i] == 2) { violated = 1 } }
+  if (attempt_stop[0] || legacy_review[0] || unplanned[0] >= 3 || violated) { return "replan" }
+  if (inv_blocked[0] || unplanned[0]) { return "inspect" }
+  if (failed_reports[0] || (changed[0] && passed_reports[0] == 0)) { return "run_tests" }
+  "inspect"
+}
+outcome_missing_tests() -> i32 = {
+  let missing: i32 = 0
+  for j in 0..plan_extent[0] {
+    let path: str = paths[queue[j]]
+    if (is_test(path) == 0) { continue }
+    let found: i32 = 0
+    for k in 0..reports[0] {
+      if (review_test[k] == 0) { continue }
+      let name: str = review_label[k]
+      if (begins(name,"./")) { name = part(name,2,ic_str_len(name)) }
+      if (same(name,path)) { found = 1; break }
+    }
+    if (found == 0) { missing += 1 }
+  }
+  missing
+}
+failure_target_count(kind: i32) -> i32 = {
+  let count: i32 = 0
+  if (kind == 1 || kind == 5) {
+    for i in 0..file_count[0] { if (affected[i] && (kind == 5 || in_scope[i] == 0)) { count += 1 } }
+  } else if (kind == 2 || kind == 3) {
+    for i in 0..inv_count[0] { if (inv_status[i] == (kind == 2 ? 0 : 2)) { count += 1 } }
+  } else {
+    for i in 0..reports[0] { if (review_code[i] > 0) { count += 1 } }
+  }
+  count
+}
+failure_targets(kind: i32,json: i32) -> void = {
+  let count: i32 = 0
+  if (kind == 1 || kind == 5) {
+    for i in 0..file_count[0] {
+      if (affected[i] == 0 || (kind == 1 && in_scope[i])) { continue }
+      if (count) { put(json ? "," : "\n") }; if (json) { quoted(paths[i]) } else { put(paths[i]) }; count += 1
+    }
+  } else if (kind == 2 || kind == 3) {
+    for i in 0..inv_count[0] {
+      if (inv_status[i] != (kind == 2 ? 0 : 2)) { continue }
+      if (count) { put(json ? "," : "\n") }; if (json) { quoted(inv_name[i]) } else { put(inv_name[i]) }; count += 1
+    }
+  } else {
+    for i in 0..reports[0] {
+      if (review_code[i] <= 0) { continue }
+      if (count) { put(json ? "," : "\n") }; if (json) { quoted(review_label[i]) } else { put(review_label[i]) }; count += 1
+    }
+  }
+}
+failure_signal(kind: i32,label: str,index: i32) -> i32 = {
+  if (failure_target_count(kind) == 0) { return index }
+  let mark: i32 = written[0]
+  put("task-loop-failure-v1"); id_separator(); put(label); id_separator(); failure_targets(kind,0)
+  let sha: u8[41] = {0}
+  ic_sha1_text(part(output(),mark,written[0]),sha); written[0] = mark
+  if (index) { put(",") }
+  put("{\"class\":"); quoted(label); put(",\"fingerprint\":"); quoted(ic_str_view(sha,16))
+  put(",\"targets\":["); failure_targets(kind,1); put("]}")
+  index+1
+}
+outcome_failure_signals() -> void = {
+  put("[")
+  let count: i32 = failure_signal(1,"plan-drift",0)
+  count = failure_signal(2,"invariant-unreviewed",count)
+  count = failure_signal(3,"invariant-violated",count)
+  count = failure_signal(4,"verification-failed",count)
+  if (changed[0] && passed_reports[0] == 0 && failed_reports[0] == 0) { count = failure_signal(5,"verification-missing",count) }
+  put("]")
+}
+outcome_compatibility_fields() -> void = {
+  let verdict: str = outcome_verdict()
+  put(",\"invariants\":["); emit_invariants(-1,1); put("]")
+  put(",\"invariantReviews\":"); outcome_arguments("--invariant-review",1)
+  put(",\"failureSignals\":"); outcome_failure_signals()
+  put(",\"verificationArtifacts\":"); outcome_artifacts()
+  put(",\"driftReasons\":[")
+  if (unplanned[0]) { quoted("edited files differ from the saved plan") }
+  put("],\"calibrationLabels\":[")
+  if (same(verdict,"inspect")) {
+    quoted((inv_blocked[0] || unplanned[0]) ? "blocking-inspection" : "advisory-inspection")
+    put(","); quoted("requires-inspection")
+  }
+  if (same(verdict,"replan")) { quoted("requires-replan") }
+  put("],\"testsNotRun\":[],\"missedLikelyTests\":[]")
+  put(",\"ranTests\":"); outcome_arguments("--ran-test",0)
+  put(",\"ranCommands\":"); outcome_arguments("--ran-command",0)
+  put(",\"ranCommandReports\":"); outcome_arguments("--ran-command-report",1)
+  put(",\"commandEnvelopes\":[],\"waivedChecks\":"); outcome_arguments("--waive-check",0)
+  put(",\"waivers\":"); outcome_arguments("--waiver",1)
+  put(",\"verificationCoverage\":[],\"waivedVerification\":[],\"modifiedPublicSymbols\":[]")
+  put(",\"hookSummary\":{\"verdict\":"); quoted(verdict)
+  put(",\"changedFiles\":"); num(changed[0]); put(",\"unplannedEditedFiles\":"); num(unplanned[0])
+  put(",\"modifiedSymbols\":0,\"missedLikelyTests\":"); num(outcome_missing_tests())
+  put(",\"riskIncreases\":0,\"requiredChecksMissing\":0,\"nextAction\":")
+  quoted(same(verdict,"replan") ? "replan before continuing" : same(verdict,"run_tests") ? "run or account for targeted tests" : "inspect drift before completion")
+  put("}")
+}
+
+review_outcome(task: str) -> void = {
+  if (overflow[0]) { return }
+  let data: str = output()
+  put(",\"outcome\":{\"outcomeId\":"); quoted(ic_str_view(attempt_sha,16))
+  put(",\"persisted\":"); boolean(attempt_size[0] > 0 && allow_snapshots[0])
+  put(",\"summaryPersisted\":"); boolean(attempt_size[0] > 0)
+  if (attempt_size[0]) {
+    put(",\"persistenceScope\":\"attempt-summary\",\"path\":\".codex/cache/codexa-ic/@loop-"); put(task); put("\"")
+  }
+  put(",\"planRevision\":"); num(plan_revision[0])
+  // Reuse serialized evidence without another status scan or journal read.
+  // Degrade the nested copy first. Never truncate the top-level evidence.
+  let remaining: i32 = 522240-written[0]
+  for i in 0..3 {
+    let a: i32 = review_sections[4-2*i]
+    let b: i32 = review_sections[5-2*i]
+    if (b-a > remaining) { put(",\"evidenceOmitted\":true"); break }
+    put(part(data,a,b)); remaining -= b-a
+  }
+  outcome_compatibility_fields()
+  put("}")
+}

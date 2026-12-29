@@ -1,0 +1,161 @@
+// Forward immutable JS value bindings only after parameter shadowing is known.
+// A new alias updates its own declaration slot, never a later nested binding.
+@static let alias_slot: i32[65552] = {0}
+@static let alias_link: i32[65536] = {0}
+@static let alias_next: i32[513] = {0}
+@static let alias_spelling: str[513] = {""}
+@static let alias_used, default_only, default_origin: i32[1] = {0}
+alias_end(i: i32,n: i32) -> i32 = {
+  if (i >= n || same(sx[i],";") || same(sx[i],",") || same(sx[i],"}")) { return 1 }
+  sl[i] > sl[i-1] && sem_word(sx[i]) && same(sx[i],"as") == 0 && same(sx[i],"satisfies") == 0 && same(sx[i],"instanceof") == 0 && same(sx[i],"in") == 0
+}
+alias_target(dest: i32,origin: i32,name: str) -> i32 = {
+  if (dest < 0 || ic_str_len(name) == 0) { return 0 }
+  if (dest == origin && same(name,"default")) { return default_origin[0] }
+  if (same(name,reexport_name[dest])) { return dest != origin || default_only[0] == 0 }
+  let slot: i32 = alias_link[dest]
+  while (slot) {
+    if (same(name,alias_spelling[slot])) { return 1 }
+    slot = alias_next[slot]
+  }
+  0
+}
+alias_star(id: i32,dest: i32,origin: i32) -> void = {
+  if (id == dest) { return }
+  if ((dest != origin || default_only[0] == 0) && same(reexport_name[dest],"default") == 0) { sem_forward(id,reexport_name[dest]) }
+  let slot: i32 = alias_link[dest]
+  while (slot) {
+    if (same(alias_spelling[slot],"default") == 0) { sem_forward(id,alias_spelling[slot]) }
+    slot = alias_next[slot]
+  }
+}
+alias_export(id: i32,origin: i32,local: i32,exported: str) -> void = {
+  let ref: i32 = sem_lookup(local)
+  if (ref == 0) { return }
+  let local_origin: i32 = id == origin && binding_to[ref] == origin && same(bound_name[ref],reexport_name[origin])
+  if (local_origin == 0 && alias_target(binding_to[ref],origin,bound_name[ref]) == 0) { return }
+  if (id == origin && same(exported,"default")) { default_origin[0] = 1 }
+  else if (id == origin && same(exported,reexport_name[origin])) { default_only[0] = 0 }
+  else { sem_forward(id,exported) }
+}
+// Preserve the original signature only through type-only operators that
+// refer to this exact binding. An arbitrary cast can erase callability.
+alias_suffix(start: i32,end: i32,n: i32) -> i32 = {
+  let i: i32 = end
+  while (i < n && i-end < 32) {
+    if (same(sx[i],"!") && same(sx[i+1],"=") == 0 && sl[i] == sl[i-1]) { i += 1 }
+    else if ((same(sx[i],"as") || same(sx[i],"satisfies")) && same(sx[i+1],"typeof") && same(sx[i+2],sx[start])) { i += 3 }
+    else { break }
+  }
+  i
+}
+alias_values(id: i32,n: i32,origin: i32,focus: str) -> void = {
+  for i in 5..n {
+    if (sem_steps[0] > 1000000 || bind_n[0] >= 8192) { incomplete[0] = 1; return }
+    if (same(sx[i-1],"export") && outer_scope[i] == 0 && ic_str_len(focus)) {
+      if (same(sx[i],"default")) {
+        let start: i32 = same(sx[i+1],"async") ? i+2 : i+1
+        if (same(sx[start],"function") || same(sx[start],"class")) {
+          if (id == origin && same(sx[start+1],focus)) { default_origin[0] = 1; default_only[0] = 1 }
+        } else if (start < n && alias_end(start+1,n)) { alias_export(id,origin,start,"default") }
+      } else if (same(sx[i],"{") && pair_at[i] && same(sx[pair_at[i]+1],"from") == 0) {
+        let j: i32 = i+1
+        while (j < pair_at[i]) {
+          if (same(sx[j],"type")) { while (j < pair_at[i] && same(sx[j],",") == 0) { j += 1 } }
+          else if (same(sx[j+1],"as") && j+2 < pair_at[i]) { alias_export(id,origin,j,sx[j+2]); j += 3 }
+          else { if (sem_word(sx[j])) { alias_export(id,origin,j,sx[j]) }; j += 1 }
+        }
+      }
+    }
+    if (same(sx[i-1],"const") == 0 || ignore_at[i-1]) { continue }
+    let destructure: i32 = same(sx[i],"{") && pair_at[i] > i
+    let assign: i32 = destructure ? pair_at[i]+1 : i+1
+    if (same(sx[assign],":")) { assign = alias_assignment(assign,n) }
+    if (same(sx[assign],"=") == 0 || assign+1 >= n) { continue }
+    let start: i32 = assign+1
+    while (same(sx[start],"(") && pair_at[start] > start && start-assign <= 32) { start += 1 }
+    if (sem_word(sx[start]) == 0) {
+      let slot: i32 = alias_slot[i]
+      if (slot && assign == i+1 && start == assign+1) {
+        let after_key: i32 = start+1
+        if (same(sx[after_key],"as") && same(sx[after_key+1],"const")) { after_key += 2 }
+        if (alias_end(after_key,n)) { literal_key[slot] = literal_member(sx[start]) }
+      }
+      continue
+    }
+    let rhs: i32 = sem_lookup(start)
+    if (rhs == 0 || binding_to[rhs] < 0 || same(bound_name[rhs],"type-namespace")) { continue }
+    let dest: i32 = binding_to[rhs]
+    let name: str = bound_name[rhs]
+    let end: i32 = start+1
+    if (destructure) {
+      if (same(name,"*") == 0 || alias_end(end,n) == 0) { continue }
+      let scope: i32 = outer_scope[i]
+      let pos: i32 = i+1
+      while (pos < assign-1) {
+        let local: i32 = same(sx[pos+1],":") ? pos+2 : pos
+        if (local >= assign-1 || sem_word(sx[pos]) == 0 || sem_word(sx[local]) == 0 || (local+1 < assign-1 && same(sx[local+1],",") == 0)) { break }
+        sem_bind(sx[local],sx[pos],dest,end,scope ? pair_at[scope] : n)
+        ignore_at[local] = 1; ignore_at[pos] = 1
+        pos = local+2
+      }
+      continue
+    }
+    let b: i32 = alias_slot[i]
+    if (b == 0 || b == rhs) { continue }
+    if (same(name,"*") && same(sx[end],".") && sem_word(sx[end+1])) {
+      name = sx[end+1]; end += 2
+    } else if (same(name,"*") && same(sx[end],"[")) {
+      name = namespace_key(end)
+      if (ic_str_len(name) == 0) { continue }
+      end += 3
+    }
+    end = alias_suffix(start,end,n)
+    let left: i32 = start-1
+    while (left > assign && pair_at[left] == end) { left -= 1; end = alias_suffix(start,end+1,n) }
+    if (left != assign) { continue }
+    if (alias_end(end,n) == 0) {
+      // A known function declaration is truthy and non-null. Do not
+      // generalize this to optional variables or computed results.
+      let fallback: i32 = same(sx[end],"|") || same(sx[end],"?")
+      if (ic_str_len(focus) == 0 || fallback == 0 || same(sx[end],sx[end+1]) == 0 || same(decl_kind[0],"function") == 0 || alias_target(dest,origin,name) == 0) { continue }
+    }
+    binding_to[b] = dest; bound_name[b] = name; binding_start[b] = end
+    if (outer_scope[i] == 0 && same(sx[i-2],"export") && ic_str_len(focus)) {
+      if ((id == origin && dest == origin && same(name,focus)) || alias_target(dest,origin,name)) { sem_forward(id,sx[i]) }
+    }
+  }
+}
+
+// Only a single literal property key can select a namespace export.
+// Resolve const keys through the same lexical binding table as calls.
+@static let literal_key: str[8193] = {""}
+literal_member(s: str) -> str = {
+  let n: i32 = ic_str_len(s)
+  if (n < 3 || n > 1026 || (byte_at(s,0) != 34 && byte_at(s,0) != 39) || byte_at(s,n-1) != byte_at(s,0)) { return "" }
+  for j in 1..n-1 {
+    let c: i32 = byte_at(s,j)
+    if (ident(c) == 0 && c != 36 && c != 45) { return "" }
+  }
+  part(s,1,n-1)
+}
+namespace_key(i: i32) -> str = {
+  if (same(sx[i],"[") == 0 || pair_at[i] != i+2) { return "" }
+  if (sem_word(sx[i+1]) == 0) { return literal_member(sx[i+1]) }
+  let b: i32 = sem_lookup(i+1)
+  literal_key[b]
+}
+// Skip a simple type annotation only when a real initializer follows.
+// A type annotation by itself never supplies a runtime binding.
+alias_assignment(colon: i32,n: i32) -> i32 = {
+  let i: i32 = colon+1
+  if (same(sx[i],"(") && same(sx[i+1],"typeof") && pair_at[i] == i+3) { i += 4 }
+  else {
+    if (same(sx[i],"typeof")) { i += 1 }
+    if (i >= n || sem_word(sx[i]) == 0) { return colon }
+    i += 1
+  }
+  if (i < n && same(sx[i],".") && sem_word(sx[i+1])) { i += 2 }
+  else if (i < n && same(sx[i],"[") && pair_at[i] == i+2) { i += 3 }
+  i < n ? i : colon
+}

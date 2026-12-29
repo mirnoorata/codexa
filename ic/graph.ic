@@ -1,0 +1,305 @@
+// Import graph. Files are sorted before resolving specifiers. Store both
+// adjacency lists so reverse impact and forward dependency walks share BFS.
+@static let first_in, first_out, degree, visited, parent, queue: i32[65536] = {0}
+@static let src_id, dst_id, next_in, next_out: i32[524288] = {0}
+@static let edges: i32[1] = {0}
+
+@static let module_buf: u8[4096] = {0}
+try_module(stem: str, ext: str) -> i32 = {
+  let p: i32[1] = {0}
+  if (ic_str_len(stem)+ic_str_len(ext) >= 4096) { return -1 }
+  ic_buf_str(module_buf,p,4096,stem)
+  ic_buf_str(module_buf,p,4096,ext)
+  file_id(ic_str_view(module_buf,p[0]))
+}
+// TypeScript substitutes source and declaration extensions before the
+// JavaScript output path, even when emitted JS exists alongside the source.
+substitute_js(stem: str,owner: i32) -> i32 = {
+  let n: i32 = ic_str_len(stem)
+  let plain: i32 = ends(stem,".js")
+  let module: i32 = ends(stem,".mjs")
+  let common: i32 = ends(stem,".cjs")
+  if (plain == 0 && module == 0 && common == 0 && ends(stem,".jsx") == 0) { return -1 }
+  let base: str = part(stem,0,n-(plain ? 3 : 4))
+  let k: i32 = module_extension(base,module ? ".mts" : common ? ".cts" : ".ts",owner)
+  if (k < 0 && module == 0 && common == 0) { k = module_extension(base,".tsx",owner) }
+  if (k < 0) { k = module_extension(base,module ? ".d.mts" : common ? ".d.cts" : ".d.ts",owner) }
+  if (k < 0) { k = owner ? module_extension(base,part(stem,ic_str_len(base),n),owner) : file_id(stem) }
+  if (k < 0 && plain) { k = module_extension(base,".jsx",owner) }
+  k
+}
+@static let module_path: u8[4096] = {0}
+resolve_module(owner: str,spec: str,py: i32) -> i32 = {
+  let n: i32 = ic_str_len(spec)
+  if (n < 1 || n > 2048 || begins(spec,"/")) { return -1 }
+  let base: i32 = basename_at(owner)
+  let start: i32 = 0
+  if (py) {
+    if (byte_at(spec,0) == '.') {
+      start = 1
+      while (start < n && byte_at(spec,start) == '.') {
+        if (base == 0) { return -1 }
+        base = basename_at(part(owner,0,base-1))
+        start += 1
+      }
+    } else { base = 0 }
+  } else {
+    while (start < n) {
+      if (same(part(spec,start,start+2),"./")) { start += 2 }
+      else if (same(part(spec,start,start+3),"../")) {
+        if (base == 0) { return -1 }
+        base = basename_at(part(owner,0,base-1))
+        start += 3
+      } else { break }
+    }
+  }
+  if (base+n >= 4096 || start >= n) { return -1 }
+  let pos: i32 = ic_str_copy(part(owner,0,base),module_path,4096)
+  if (py) {
+    for i in start..n {
+      let c: i32 = byte_at(spec,i)
+      module_path[pos] = c == 46 ? u8(47) : u8(c)
+      pos += 1
+    }
+    let py_path: str = ic_str_view(module_path,pos)
+    let file: i32 = try_module(py_path,".py")
+    if (file >= 0) { return file }
+    return try_module(py_path,"/__init__.py")
+  }
+  let tail: str = part(spec,start,n)
+  ic_copy_at(module_path,pos,tail)
+  let stem: str = ic_str_view(module_path,pos+n-start)
+  // Only the specifier can introduce dot components. Keep normalized
+  // directory names intact and handle simple siblings with a bulk copy.
+  let k: i32 = ic_byte_index(tail,47,0)
+  while (k >= 0 && k+1 < n-start) {
+    let c: i32 = byte_at(tail,k+1)
+    if (c == 46 || c == 47) {
+      stem = project_path("",stem)
+      if (ic_str_len(stem) == 0) { return -1 }
+      break
+    }
+    let next: i32 = ic_byte_index(part(tail,k+1,n-start),47,0)
+    if (next < 0) { break }
+    k += next+1
+  }
+  if (ends(stem,".js") || ends(stem,".mjs") || ends(stem,".cjs") || ends(stem,".jsx")) { return substitute_js(stem,0) }
+  let id: i32 = file_id(stem)
+  if (id >= 0) { return id }
+  if (ends(spec,".ic") || ends(spec,".h")) { return file_id(spec) }
+  id = try_module(stem,".ts")
+  if (id < 0) { id = try_module(stem,".tsx") }
+  if (id < 0) { id = try_module(stem,".d.ts") }
+  if (id < 0) { id = try_module(stem,".js") }
+  if (id < 0) { id = try_module(stem,".jsx") }
+  if (id < 0) { id = try_module(stem,"/index.ts") }
+  if (id < 0) { id = try_module(stem,"/index.tsx") }
+  if (id < 0) { id = try_module(stem,"/index.d.ts") }
+  if (id < 0) { id = try_module(stem,"/index.js") }
+  if (id < 0) { id = try_module(stem,"/index.jsx") }
+  id
+}
+
+add_import(id: i32, path: str, py: i32) -> i32 = {
+  let dest: i32 = resolve_module(paths[id],path,py)
+  if (dest < 0 || dest == id) { return 0 }
+  connect_files(id,dest)
+}
+connect_files(id: i32,dest: i32) -> i32 = {
+  let j: i32 = first_out[id]
+  while (j >= 0) {
+    if (dst_id[j] == dest) { return 0 }
+    j = next_out[j]
+  }
+  append_edge(id,dest)
+}
+append_edge(id: i32,dest: i32) -> i32 = {
+  let e: i32 = edges[0]
+  if (e >= 524288) { return -1 }
+  edges[0] += 1
+  src_id[e] = id
+  dst_id[e] = dest
+  next_in[e] = first_in[dest]
+  first_in[dest] = e
+  next_out[e] = first_out[id]
+  first_out[id] = e
+  degree[dest] += 1
+  0
+}
+
+skip_space(i: i32,n: i32) -> i32 = {
+  let j: i32 = i
+  while (j < n && source[j] <= 32) { j += 1 }
+  j
+}
+python_imports(id: i32,a: i32,n: i32,from_clause: i32) -> i32 = {
+  let text: str = ic_str_view(source,n)
+  let i: i32 = skip_space(a,n)
+  let prefix: str = ""
+  if (from_clause) {
+    let start: i32 = i
+    while (i < n && (ident(i32(source[i])) || source[i] == '.')) { i += 1 }
+    prefix = part(text,start,i)
+    if (add_import(id,prefix,1) < 0) { return -1 }
+    i = skip_space(i,n)
+    if (ic_starts_lit(source,i,n,"import") == 0) { return i }
+    i = skip_space(i+6,n)
+    if (i < n && source[i] == '(') { i = skip_space(i+1,n) }
+  }
+  while (i < n) {
+    let start: i32 = i
+    while (i < n && (ident(i32(source[i])) || source[i] == '.')) { i += 1 }
+    if (start == i) { break }
+    let name: str = part(text,start,i)
+    if (from_clause) {
+      let buf: u8[4096] = {0}
+      let pos: i32[1] = {0}
+      if (ic_str_len(prefix)+ic_str_len(name) > 2048) { return i }
+      ic_buf_str(buf,pos,4096,prefix)
+      if (ends(prefix,".") == 0) { ic_buf_str(buf,pos,4096,".") }
+      ic_buf_str(buf,pos,4096,name)
+      name = ic_str_view(buf,pos[0])
+      if (add_import(id,name,1) < 0) { return -1 }
+    } else if (add_import(id,name,1) < 0) { return -1 }
+    while (i < n && space(i32(source[i]))) { i += 1 }
+    if (ic_starts_lit(source,i,n,"as ")) {
+      i = skip_space(i+3,n)
+      while (i < n && ident(i32(source[i]))) { i += 1 }
+      while (i < n && space(i32(source[i]))) { i += 1 }
+    }
+    if (i >= n || source[i] != ',') { break }
+    i = skip_space(i+1,n)
+  }
+  i
+}
+// Inspect the syntax immediately before a quoted module specifier. This
+// handles line breaks and multiple statements without tokenizing every word.
+module_prefix(text: str, quote: i32, js: i32, ic: i32) -> i32 = {
+  let end: i32 = quote
+  while (end > 0 && source[end-1] <= 32) { end -= 1 }
+  let call: i32 = (end > 0 && source[end-1] == '(') ? 1 : 0
+  if (call) {
+    end -= 1
+    while (end > 0 && source[end-1] <= 32) { end -= 1 }
+  }
+  if (js) {
+    // Match only complete keywords. Bound the backwards probe even for
+    // very long identifiers and avoid allocating a token per candidate.
+    let last: i32 = byte_at(text,end-1)
+    let width: i32 = last == 116 ? 6 : call ? 7 : 4
+    let start: i32 = end-width
+    if (start < 0) { return 0 }
+    let prev: i32 = byte_at(text,start-1)
+    if (ident(prev) || prev == '.' || prev == '$') { return 0 }
+    if (width == 6) { return ic_starts_lit(source,start,end,"import") ? (call ? 3 : 1) : 0 }
+    if (call) { return ic_starts_lit(source,start,end,"require") ? 2 : 0 }
+    return ic_starts_lit(source,start,end,"from")
+  }
+  let start: i32 = end
+  while (start > 0 && ident(i32(source[start-1]))) { start -= 1 }
+  let token: str = part(text,start,end)
+  let prev: i32 = byte_at(text,start-1)
+  if (ic) { return prev == '@' && same(token,"use") }
+  prev == '#' && same(token,"include")
+}
+scan_imports(id: i32,n: i32) -> i32 = {
+  let path: str = paths[id]
+  let py: i32 = ends(path,".py")
+  let js: i32 = ends(path,".ts") || ends(path,".tsx") || ends(path,".js") || ends(path,".jsx") || ends(path,".mts") || ends(path,".cts") || ends(path,".cjs") || ends(path,".mjs")
+  let ic: i32 = ends(path,".ic")
+  if (js == 0 && py == 0 && ic == 0 && ends(path,".c") == 0 && ends(path,".h") == 0 && ends(path,".cc") == 0 && ends(path,".cpp") == 0 && ends(path,".hpp") == 0 && ends(path,".hh") == 0 && ends(path,".cxx") == 0 && ends(path,".hxx") == 0) { return 0 }
+  let text: str = ic_str_view(source,n)
+  // Without compiler mappings, JS imports must start with a quoted dot. Most files
+  // place the last such literal near the top. Skip lexing the entire tail.
+  let stop: i32 = n
+  let project: i32 = js ? nearest_project(path) : 0
+  let mapped: i32 = project_done[project] == 1 && (inherited_paths[project] || ic_str_len(project_base[project]))
+  if (js && mapped == 0 && nearest_package(path) >= 0) { mapped = 1 }
+  if (js && mapped == 0) {
+    // Probe only plausible imports. Advance the lexer lazily to each
+    // candidate so comments, templates and strings cannot create edges.
+    let pos: i32 = 1
+    let cursor: i32 = 0
+    let single: i32 = (39 & 95) | ((46 & 95) << 8)
+    let double_quote: i32 = (34 & 95) | ((46 & 95) << 8)
+    while (pos < n) {
+      pos = ic_find_pairs(text,pos,single,double_quote,single,double_quote)
+      if (pos >= n) { break }
+      let quote: i32 = pos-1
+      pos += 1
+      if (source[quote+1] != 46 || (source[quote] != 34 && source[quote] != 39) || module_prefix(text,quote,1,0) == 0) { continue }
+      while (cursor < quote) {
+        cursor = ic_find_four(text,cursor,quote,34,39,96,47)
+        if (cursor >= quote) { break }
+        let end: i32 = skip_literal(cursor,n,0)
+        cursor = end > cursor ? end : cursor+1
+      }
+      if (cursor == quote) {
+        cursor = skip_literal(quote,n,0)
+        if (cursor > quote+2 && source[cursor-1] == source[quote]) {
+          let dest: i32 = resolve_js(path,part(text,quote+1,cursor-1),project,0)
+          if (dest >= 0 && dest != id && connect_files(id,dest) < 0) { return -1 }
+        }
+      }
+      if (cursor >= pos) { pos = cursor+1 }
+    }
+    return 0
+  }
+  let i: i32 = 0
+  while (i < stop) {
+    if (py) {
+      if (i == 0 || source[i-1] == 10 || source[i-1] == ';') {
+        i = skip_space(i,n)
+        if (ic_starts_lit(source,i,n,"from ")) { i = python_imports(id,i+5,n,1) }
+        else if (ic_starts_lit(source,i,n,"import ")) { i = python_imports(id,i+7,n,0) }
+        if (i < 0) { return -1 }
+        if (i >= n) { break }
+      }
+    } else {
+      i = ic_find_four(text,i,stop,34,39,96,47)
+      if (i >= stop) { break }
+    }
+    let p: i32 = i
+    let end: i32 = skip_literal(i,n,py)
+    i = (end > p) ? end : p+1
+    if (py || (source[p] != 34 && source[p] != 39) || i <= p+2 || source[i-1] != source[p]) { continue }
+    if (js) {
+      let prefix: i32 = module_prefix(text,p,js,ic)
+      if (prefix) {
+        let dest: i32 = resolve_js(path,part(text,p+1,i-1),project,prefix == 3 ? 1 : prefix == 2 ? 2 : 0)
+        if (dest >= 0 && dest != id && connect_files(id,dest) < 0) { return -1 }
+      }
+      continue
+    }
+    if (module_prefix(text,p,js,ic) && add_import(id,part(text,p+1,i-1),0) < 0) { return -1 }
+  }
+  0
+}
+
+walk(start: i32, forward: i32, depth: i32) -> i32 = {
+  for i in 0..file_count[0] { visited[i] = -1 }
+  visited[start] = 0
+  queue[0] = start
+  expand_walk(1,forward,depth)
+}
+expand_walk(seeds: i32,forward: i32,depth: i32) -> i32 = {
+  let count: i32 = seeds
+  let cursor: i32 = 0
+  while (cursor < count) {
+    let id: i32 = queue[cursor]
+    cursor += 1
+    if (visited[id] >= depth) { continue }
+    let e: i32 = forward ? first_out[id] : first_in[id]
+    while (e >= 0) {
+      let dest: i32 = forward ? dst_id[e] : src_id[e]
+      if (visited[dest] < 0) {
+        visited[dest] = visited[id]+1
+        parent[dest] = id
+        queue[count] = dest
+        count += 1
+      }
+      e = forward ? next_out[e] : next_in[e]
+    }
+  }
+  count
+}

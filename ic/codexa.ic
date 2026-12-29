@@ -1,0 +1,204 @@
+@use "ic/calendar.ic"
+@use "ic/freshness.ic"
+@use "ic/rerank.ic"
+@use "ic/retrieval.ic"
+@use "ic/files.ic"
+@use "ic/lex.ic"
+@use "ic/search.ic"
+@use "ic/graph.ic"
+@use "ic/aliases.ic"
+@use "ic/analysis.ic"
+@use "ic/members.ic"
+@use "ic/dispatch.ic"
+@use "ic/inference.ic"
+@use "ic/callback.ic"
+@use "ic/compiler.ic"
+@use "ic/modules.ic"
+@use "ic/packages.ic"
+@use "ic/lsp.ic"
+@use "ic/cache.ic"
+@use "ic/placeholders.ic"
+@use "ic/placeholder_rank.ic"
+@use "ic/placeholder_scan.ic"
+@use "ic/placeholder_report.ic"
+@use "ic/invariants.ic"
+@use "ic/test_plan.ic"
+@use "ic/review.ic"
+@use "ic/brief.ic"
+@use "ic/commands.ic"
+@use "ic/json.ic"
+@use "ic/views.ic"
+@use "ic/view_evidence.ic"
+@use "ic/decision.ic"
+@use "ic/retrieval_lanes.ic"
+@use "ic/retrieval_documents.ic"
+@use "ic/retrieval_graph.ic"
+@use "ic/retrieval_clusters.ic"
+@use "ic/contract.ic"
+@use "ic/roles.ic"
+@use "ic/intent.ic"
+@use "ic/selection.ic"
+@use "ic/prompt_hook.ic"
+@use "ic/prompt_methods.ic"
+@use "ic/selection_metrics.ic"
+@use "ic/playbooks.ic"
+@use "ic/file_rank.ic"
+@use "ic/focus_evidence.ic"
+@use "ic/packets.ic"
+@use "ic/packet_guidance.ic"
+@use "ic/attempts.ic"
+@use "ic/review_packets.ic"
+@use "ic/quality.ic"
+@use "ic/delivery.ic"
+@use "ic/mcp.ic"
+@use "ic/transport.ic"
+@use "ic/workspace.ic"
+@use "ic/options.ic"
+@use "ic/setup.ic"
+@use "ic/history.ic"
+@use "ic/legacy_review.ic"
+@use "ic/session.ic"
+@use "ic/session_compat.ic"
+@use "ic/replay.ic"
+@use "ic/verify.ic"
+@use "ic/evidence.ic"
+@use "ic/policy.ic"
+@use "ic/manifest.ic"
+@use "ic/scip.ic"
+@use "ic/facts.ic"
+@use "ic/graph_endpoints.ic"
+@use "ic/graph_risks.ic"
+@use "ic/symbol_risks.ic"
+@use "ic/graph_docs.ic"
+@use "ic/native_graph.ic"
+@use "ic/scip_wire.ic"
+@use "ic/scanners.ic"
+@use "ic/concepts.ic"
+@use "ic/provider.ic"
+@use "ic/taskpack.ic"
+@use "ic/guidance.ic"
+@use "ic/ops.ic"
+@use "ic/advanced.ic"
+
+native_version() -> str = { "0.20.2" } // x-release-please-version
+
+@static let cmd_arg: u8[4096] = {0}
+fail(code: i32) -> i32 = {
+  ic_eprint_s(problem(code))
+  ic_eprint_s("\n")
+  2
+}
+main() -> i32 = {
+  if (ic_argv_eq(1,"--version") || ic_argv_eq(1,"-V")) {
+    ic_print_s("Codexa IC "); ic_print_s(native_version()); ic_print_s("-alpha\n")
+    return 0
+  }
+  let help: i32 = ic_argv_eq(1,"help")
+  if (ic_argc() == 1 || ic_argv_eq(1,"-h") || ic_argv_eq(1,"--help") || (help && (ic_argc() == 2 || ic_argv_eq(2,"--help") || ic_argv_eq(2,"-h") || ic_argv_eq(2,"help")))) {
+    ic_print_s("Usage: codexa-ic <command> [repo] [--json] [--limit 1..1000] [--depth 1..64]\n")
+    ic_print_s("  help <command>                      Options and examples for one command\n")
+    ic_print_s("  index | reindex | status | repo-map   Live source inventory and import graph\n")
+    ic_print_s("  search | find-context --query TEXT    [--pattern TEXT...] [--exact|--semantic] [--no-raw]\n")
+    ic_print_s("  brief | context-pack --task TEXT      Ranked files and related tests\n")
+    ic_print_s("  explain | impact | callers | callees | test-plan --file PATH or --symbol NAME\n")
+    ic_print_s("  dependency-path --from-file PATH --to-file PATH [--max-depth N]\n")
+    ic_print_s("                  Use --from-symbol NAME or --to-symbol NAME for either endpoint\n")
+    ic_print_s("  placeholder-report [--include-tests] [--include-docs] [--include-generated] [--limit N] [--budget N]   Rank stubs, dummy data and TODOs\n")
+    ic_print_s("  change-plan --task TEXT | --file PATH... | --symbol NAME [--save-snapshot] [--task-id ID]\n")
+    ic_print_s("  post-edit-review [--task-id ID]       Compare live source against a saved plan\n")
+    ic_print_s("  select-context [repo] --task TEXT [--file PATH]   Choose minimal local evidence\n")
+    ic_print_s("  auto --under ABSOLUTE_DIRECTORY [--json]   Project-aware stdio MCP or selection check\n")
+    ic_print_s("  install-hook --client codex|claude --under ABSOLUTE_DIRECTORY [--dry-run|--remove]\n")
+    ic_print_s("  hook-prompt --under ABSOLUTE_DIRECTORY    Read UserPromptSubmit JSON on stdin\n")
+    ic_print_s("  serve [repo] [--tools core|full] [--transport stdio|http] [--host HOST --port PORT --endpoint PATH]\n    [--use-graph|--use-facts] [--read-session ID] [--allow-snapshots] [--allow-guidance] [--allow-memory [--record-views ID] [--allow-view-topics]] [--workspace-focus-file PATH --workspace-session ID]\n")
+    ic_print_s("  init | worktree-receipt issue/validate | autonomy | watch | doctor | policy-init\n")
+    ic_print_s("  session-start | hook-pre-edit | hook-post-edit | hook-review-state\n")
+    ic_print_s("  focus-brief | session-context | session-memory | workflow-path | semantic-index | eval\n")
+    ic_print_s("  diff-impact | review | static-analysis | verification-artifact | prove\n")
+    ic_print_s("  github-sync-check --no-network | github-release --dry-run\n")
+    ic_print_s("  Queries accept --workspace-focus-file PATH --workspace-session ID and --auto-refresh\n")
+    ic_print_s("  Local embeddings use --semantic-provider local-command --semantic-command ABSOLUTE_PATH\n")
+    ic_print_s("  Optional network access: --semantic-provider openai or --typesafe sends source data\n")
+    ic_print_s("  Optional LSP assist: explain --symbol NAME --lsp or serve --lsp\n")
+    ic_print_s("  github-release publishes by default with GH_TOKEN or GITHUB_TOKEN. Preview with --dry-run.\n")
+    ic_print_s("Native preview. Graph relationships are file imports.\n")
+    return 0
+  }
+  let index: i32 = help ? 2 : 1
+  if (ic_argv_len(index) >= 4096) { return fail(1) }
+  let cmd: str = ic_str_view(cmd_arg,ic_argv_copy(index,cmd_arg,4096))
+  let spec: str = options(cmd)
+  if (ic_str_len(spec) == 0) { return fail(1) }
+  if (help || ic_argv_eq(ic_argc()-1,"--help") || ic_argv_eq(ic_argc()-1,"-h")) { return command_help(cmd,spec) }
+  operations(cmd,spec)
+}
+
+// All commands share the same parsed arguments. Validate selectors before
+// an optional refresh can change the checkout.
+query_command(cmd: str,mode: i32,limit: i32) -> i32 = {
+  let report: i32 = same(cmd,"placeholder-report")
+  let json: i32 = has("--json")
+  let q: str = opt("--query",opt("--task",opt("--symbol",opt("--from-symbol",""))))
+  let file: str = opt("--file",opt("--from-file",""))
+  let dest: str = opt("--to-file","")
+  let snippets: i32 = has("--no-snippets") == 0 && has("--no-raw") == 0
+  if (has("--query") && has("--task")) { return 1 }
+  if (has("--file") && has("--from-file")) { return 1 }
+  if (has("--depth") && has("--max-depth")) { return 1 }
+  if (has("--raw") && snippets == 0) { return 1 }
+  if (ic_str_len(file) >= 4096 || ic_str_len(dest) >= 4096 || ic_str_len(opt("--language","")) >= 64) { return 1 }
+  if (mode >= 6 && (ic_str_len(q) > 0) == (ic_str_len(file) > 0)) { return 1 }
+  if (mode == 10 && has("--to-symbol") == has("--to-file")) { return 1 }
+  if ((mode == 4 && ic_str_len(q) == 0) || ic_str_len(q) > 1024) { return 2 }
+  let fallback: str = mode == 10 ? "64" : mode == 11 ? "1" : "3"
+  if (mode == 8) {
+    let hops: i32 = change_depth(1)
+    if (hops < 1) { return 1 }
+    fallback = hops > 1 ? "2" : "1"
+  }
+  let depth: i32 = integer(opt("--depth",opt("--max-depth",fallback)))
+  if (depth < 1 || depth > 64) { return 1 }
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--pattern") || same(keys[i],"--to-symbol")) {
+      if (pattern_count[0] >= 7 || ic_str_len(args[i]) > 1024) { return 1 }
+      patterns[pattern_count[0]] = args[i]; pattern_count[0] += 1
+    }
+  }
+  semantic[0] = external_provider[0] || has("--semantic")
+  literal_only[0] = has("--exact")
+  if (semantic[0] && literal_only[0]) { return 1 }
+  if (report) {
+    include_tests[0] = has("--include-tests")
+    include_docs[0] = has("--include-docs")
+    include_generated[0] = has("--include-generated")
+  }
+  if (has("--auto-refresh")) {
+    let status: i32 = refresh_inventory()
+    if (status) { return status }
+  }
+  let initialized: i32 = (mode == 1 || mode == 2) && ic_area_read(repo(),0,"@index",saved_hash,65) == 64
+  if (mode == 2 && initialized) {
+    let status: i32 = scan_state()
+    if (status) { return status }
+    let label: str = same(ic_str_view(saved_hash,64),state()) ? "fresh" : "stale"
+    if (json) {
+      put("{\"engine\":\"instacalc\",\"command\":\"status\",\"files\":"); num(file_count[0])
+      put(",\"skipped\":0,\"results\":[],\"matchedFiles\":0,\"truncated\":false,\"index\":"); quoted(label)
+      put(",\"workspaceStateDigest\":"); quoted(state()); put("}\n")
+    } else { put("Codexa IC | "); num(file_count[0]); put(" source files | "); put(label); put("\n") }
+    return 0
+  }
+  if (mode == 1 && has("--graph")) { return graph_publish(json) }
+  let update: i32 = mode == 1 && initialized
+  if (update) { ic_hash_begin(); capture[0] = 2 }
+  let rc: i32 = 0
+  if (report) { rc = placeholder_report(limit,json) }
+  else { rc = run_query(cmd,q,file,dest,limit,depth,json,snippets) }
+  if (rc) { return rc }
+  if (update) {
+    ic_hash_end(state_hash)
+    if (skipped[0]) { return 13 }
+    if (publish_index()) { return 15 }
+  }
+  0
+}

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { standalonePath } from "./instacalc.js";
 import { Command } from "commander";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,7 +61,7 @@ const program = new Command();
 // stays reachable on the unsupported major.
 const NODE_GUARD_QUIET_COMMANDS = new Set(["session-start", "hook-pre-edit", "hook-post-edit", "hook-review-state"]);
 program.hook("preAction", (_thisCommand, actionCommand) => {
-  if (nodeSupported()) {
+  if (standalonePath || nodeSupported()) {
     return;
   }
   const commandName = actionCommand.name();
@@ -72,7 +73,7 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
     console.error(`Warning: ${nodeVersionComplaint()}`);
   }
 });
-const cliModulePath = fileURLToPath(import.meta.url);
+const cliModulePath = standalonePath ?? fileURLToPath(import.meta.url);
 const defaultCliPath = cliModulePath.endsWith(`${path.sep}src${path.sep}cli.ts`)
   ? path.resolve(path.dirname(cliModulePath), "../dist/cli.js")
   : cliModulePath;

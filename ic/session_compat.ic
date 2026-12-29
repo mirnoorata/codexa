@@ -1,0 +1,238 @@
+// Explicit CLI interchange. A foreign snapshot is historical evidence. Never
+// attach a current workspace digest or replace divergent native history.
+@static let store_input: u8[1048577] = {0}
+@static let store_mode: i32[1] = {0}
+store_doc(s: str) -> i32 = {
+  store_mode[0] = 1
+  let doc: i32 = document(s)
+  store_mode[0] = 0
+  doc
+}
+store_strings(doc: i32,key: str) -> i32 = {
+  let a: i32 = field(doc,key)
+  if (kind_of[a] != 91) { return 0 }
+  for i in (a+1)..after[a] {
+    if (kind_of[i] != 34 || ic_str_len(value[i]) > 1024) { return 0 }
+  }
+  1
+}
+store_assertion(doc: i32) -> i32 = {
+  let provenance: str = prop(doc,"provenance")
+  let tier: str = prop(doc,"evidenceTier")
+  let confidence: str = prop(doc,"confidence")
+  if (same(provenance,"codexa-derived") == 0 && same(provenance,"agent-asserted") == 0 && same(provenance,"user-asserted") == 0) { return 0 }
+  if (same(confidence,"authoritative") == 0 && same(confidence,"derived") == 0 && same(confidence,"heuristic") == 0) { return 0 }
+  if (same(tier,"authoritative") == 0 && same(tier,"derived") == 0 && same(tier,"heuristic") == 0 && same(tier,"fallback") == 0) { return 0 }
+  kind_of[field(doc,"id")] == 34 && kind_of[field(doc,"source")] == 34 && kind_of[field(doc,"snapshotId")] == 34 && kind_of[field(doc,"indexedAt")] == 34
+}
+store_entry(doc: i32,session: str) -> i32 = {
+  if (same(prop(doc,"sessionId"),session) == 0 || same(prop(doc,"type"),"SessionMemoryEntry") == 0 || store_assertion(doc) == 0) { return 0 }
+  if (memory_kind(prop(doc,"kind")) == 0 || ic_str_len(prop(doc,"summary")) < 1 || ic_str_len(prop(doc,"summary")) > 4096) { return 0 }
+  if (field(doc,"digest") || field(doc,"stale") || kind_of[field(doc,"key")] != 34 || kind_of[field(doc,"createdAt")] != 34 || kind_of[field(doc,"updatedAt")] != 34) { return 0 }
+  if (field(doc,"taskId") && kind_of[field(doc,"taskId")] != 34) { return 0 }
+  let status: str = prop(doc,"status")
+  if (same(status,"active") == 0 && same(status,"stale") == 0 && same(status,"superseded") == 0 && same(status,"resolved") == 0 && same(status,"rejected") == 0) { return 0 }
+  let scope: i32 = field(doc,"scope")
+  if (store_strings(scope,"files") == 0 || store_strings(scope,"symbols") == 0 || store_strings(scope,"topics") == 0 || store_strings(scope,"tests") == 0 || store_strings(scope,"workflows") == 0) { return 0 }
+  if (store_strings(doc,"supersedes") == 0 || store_strings(doc,"staleBecause") == 0) { return 0 }
+  let refs: i32 = field(scope,"refs")
+  let evidence: i32 = field(doc,"evidence")
+  if (kind_of[refs] != 91 || kind_of[evidence] != 91) { return 0 }
+  let j: i32 = refs+1
+  while (j < after[refs]) {
+    if (ref_valid(j) == 0) { return 0 }
+    j = after[j]
+  }
+  j = evidence+1
+  while (j < after[evidence]) {
+    let head: i32 = field(j,"headCommit")
+    if (store_assertion(j) == 0 || kind_of[field(j,"sourceRef")] != 34 || (kind_of[head] != 34 && same(raw[head],"null") == 0)) { return 0 }
+    j = after[j]
+  }
+  1
+}
+store_read(session: str,file: str) -> i32 = {
+  let path: u8[256] = {0}
+  let p: i32[1] = {0}
+  ic_buf_str(path,p,256,".codex/cache/codexa-session-memory/sessions/")
+  ic_buf_str(path,p,256,session); ic_buf_str(path,p,256,file)
+  ic_read_beneath(repo(),ic_str_view(path,p[0]),store_input,1048577)
+}
+store_import(session: str,name: str,expected: i32,prior: str) -> i32 = {
+  if (has("--events-only")) { return replay_import(0,session,name,0,expected,prior) }
+  let n: i32 = store_read(session,"/memory.json")
+  if (n < 1 || n > 1048576) { return 17 }
+  let doc: i32 = store_doc(ic_str_view(store_input,n))
+  if (same(raw[field(doc,"schemaVersion")],"1") == 0 || same(prop(doc,"sessionId"),session) == 0 || same(prop(doc,"repoRoot"),".") == 0) { return 17 }
+  let entries: i32 = field(doc,"entries")
+  let revision: i32 = integer(raw[field(doc,"revision")])
+  let comp: i32 = field(doc,"compaction")
+  if (kind_of[entries] != 91 || revision < 0 || kind_of[field(doc,"createdAt")] != 34 || kind_of[field(doc,"updatedAt")] != 34) { return 17 }
+  if (integer(raw[field(comp,"sourceEventCount")]) < 0 || integer(raw[field(comp,"retainedEntryCount")]) < 0 || integer(raw[field(comp,"droppedEntryCount")]) < 0) { return 17 }
+  if (field(comp,"compactedAt") && kind_of[field(comp,"compactedAt")] != 34) { return 17 }
+  if (field(doc,"activeTaskId") && kind_of[field(doc,"activeTaskId")] != 34) { return 17 }
+  replay_import(doc,session,name,revision,expected,prior)
+}
+store_field(doc: i32,key: str) -> void = {
+  put(","); quoted(key); put(":")
+  let a: i32 = field(doc,key)
+  if (kind_of[a] == 91) { canonical(a) } else { put("[]") }
+}
+store_emit(doc: i32,session: str,now: str,stale: i32) -> void = {
+  if (same(prop(doc,"type"),"SessionMemoryEntry")) {
+    put("{")
+    let i: i32 = doc+1
+    let emitted: i32 = 0
+    while (i < after[doc]) {
+      if (same(value[i],"digest") == 0) {
+        if (emitted) { put(",") }
+        quoted(value[i]); put(":")
+        if (stale && same(value[i],"status") && same(value[i+1],"active")) { put("\"stale\"") }
+        else if (serving[0] && same(value[i],"source") && same(value[i+1],"instacalc") && begins(prop(doc,"digest"),"-") == 0 && same(prop(field(doc,"evidence")+1,"source"),"mcp_tool")) { quoted("mcp-tool") }
+        else { canonical(i+1) }
+        emitted = 1
+      }
+      i = after[i+1]
+    }
+    put("}")
+    return
+  }
+  let key: str = part(digest(raw[doc]),0,16)
+  let stamp: str = prop(doc,"createdAt")
+  if (ic_str_len(stamp) == 0) { stamp = now }
+  put("{\"type\":\"SessionMemoryEntry\",\"source\":\"instacalc\",\"confidence\":\"derived\",\"id\":"); quoted(key)
+  put(",\"key\":"); quoted(key); put(",\"sessionId\":"); quoted(session)
+  if (ic_str_len(prop(doc,"taskId"))) { put(",\"taskId\":"); quoted(prop(doc,"taskId")) }
+  put(",\"snapshotId\":"); quoted(part(prop(doc,"digest"),0,16))
+  put(",\"kind\":"); quoted(prop(doc,"kind")); put(",\"summary\":"); quoted(prop(doc,"summary"))
+  put(",\"createdAt\":"); quoted(stamp); put(",\"updatedAt\":"); quoted(stamp); put(",\"indexedAt\":"); quoted(stamp)
+  put(",\"status\":"); quoted(stale ? "stale" : "active")
+  put(",\"provenance\":\"agent-asserted\",\"evidenceTier\":\"derived\",\"scope\":{\"tests\":[],\"workflows\":[]")
+  store_field(doc,"files"); store_field(doc,"symbols"); store_field(doc,"topics"); store_field(doc,"refs")
+  put("},\"evidence\":[],\"supersedes\":[],\"staleBecause\":[]}")
+}
+store_export(session: str,revision: i32,count: i32,header: str) -> i32 = {
+  let buf: u8[32] = {0}
+  if (ic_timestamp(buf) != 20) { return 15 }
+  let now: str = ic_str_view(buf,20)
+  put("{\"schemaVersion\":1,\"sessionId\":"); quoted(session)
+  put(",\"repoRoot\":\".\"")
+  if (ic_str_len(header)) {
+    let h: i32 = document(header)
+    if (kind_of[field(h,"createdAt")] != 34 || kind_of[field(h,"updatedAt")] != 34 || kind_of[field(h,"compaction")] != 123) { return 17 }
+    put(",\"createdAt\":"); canonical(field(h,"createdAt")); put(",\"updatedAt\":"); canonical(field(h,"updatedAt"))
+    if (field(h,"activeTaskId")) { put(",\"activeTaskId\":"); canonical(field(h,"activeTaskId")) }
+    put(",\"compaction\":"); canonical(field(h,"compaction"))
+  } else {
+    put(",\"createdAt\":"); quoted(now); put(",\"updatedAt\":"); quoted(now)
+    put(",\"compaction\":{\"sourceEventCount\":0,\"droppedEntryCount\":0,\"retainedEntryCount\":"); num(count); put("}")
+  }
+  put(",\"revision\":"); num(revision); put(",\"entries\":[")
+  for i in 0..count {
+    if (i) { put(",") }
+    let doc: i32 = document(entry_rows[i])
+    store_emit(doc,session,now,same(prop(doc,"digest"),state()) == 0)
+  }
+  put("]}\n")
+  if (overflow[0]) { return 5 }
+  0
+}
+
+// Generate one public record per selected row, then index its bytes by kind.
+// The legacy shape and the native entries obey the same filters and budget.
+@static let bucket_rows: str[50] = {""}
+@static let bucket_kind, bucket_stale, bucket_order: i32[50] = {0}
+memory_category(kind: str) -> i32 = {
+  if (same(kind,"viewed")) { return 1 }
+  if (same(kind,"claim")) { return 2 }
+  if (same(kind,"ruled_out")) { return 3 }
+  if (same(kind,"open_question")) { return 4 }
+  if (same(kind,"next_read")) { return 5 }
+  if (same(kind,"decision")) { return 6 }
+  if (same(kind,"verification")) { return 7 }
+  if (same(kind,"risk")) { return 8 }
+  9
+}
+memory_bucket(label: str,kind: i32,count: i32) -> void = {
+  put(","); quoted(label); put(":[")
+  let n: i32 = 0
+  for j in 0..count {
+    if (kind == 10 ? bucket_stale[j] : bucket_kind[j] == kind) {
+      if (n) { put(",") }
+      put(bucket_rows[j]); n += 1
+    }
+  }
+  put("]")
+}
+memory_buckets(session: str,count: i32) -> void = {
+  let buf: u8[32] = {0}
+  let size: i32 = ic_timestamp(buf)
+  let now: str = size == 20 ? ic_str_view(buf,20) : ""
+  put(",\"memory\":{\"entries\":[")
+  for j in 0..count {
+    if (j) { put(",") }
+    let start: i32 = written[0]
+    let doc: i32 = document(entry_rows[bucket_order[j]])
+    bucket_kind[j] = memory_category(prop(doc,"kind"))
+    bucket_stale[j] = same(prop(doc,"digest"),state()) == 0
+    store_emit(doc,session,now,bucket_stale[j])
+    bucket_rows[j] = part(output(),start,written[0])
+  }
+  put("]")
+  memory_bucket("viewed",1,count); memory_bucket("claims",2,count)
+  memory_bucket("ruledOut",3,count); memory_bucket("openQuestions",4,count)
+  memory_bucket("nextReads",5,count); memory_bucket("decisions",6,count)
+  memory_bucket("verification",7,count); memory_bucket("risks",8,count)
+  memory_bucket("constraints",9,count); memory_bucket("staleEntries",10,count)
+  put("}")
+}
+
+// The detailed result already carries entries by both time and category.
+// Render each entry once for readers, including its assertion boundary.
+memory_preview(session: str,task: str,revision: i32,count: i32) -> void = {
+  let mark: i32 = written[0]
+  put("Codexa session memory (read)\nSession: "); put(session)
+  if (ic_str_len(task)) { put("\nTask: "); put(task) }
+  put("\nRevision: "); num(revision); put("\n")
+  if (count == 0) { put("\nNo session memory entries matched.") }
+  for j in 0..count {
+    let doc: i32 = document(bucket_rows[j])
+    if (doc == 0) { written[0] = mark; return }
+    let provenance: str = prop(doc,"provenance")
+    let trusted: i32 = same(provenance,"codexa-derived") && bucket_stale[j] == 0 && same(prop(doc,"source"),"mcp-tool")
+    put("\n- "); put(prop(doc,"kind")); put(": ")
+    if (trusted == 0) { put("untrusted "); put(provenance); put(" note: \"") }
+    let text: str = prop(doc,"summary")
+    let start: i32 = -1
+    let space: i32 = 0
+    let skip: i32 = 0
+    for i in 0..(ic_str_len(text)+1) {
+      if (i < skip) { continue }
+      let c: i32 = i < ic_str_len(text) ? byte_at(text,i) : 0
+      // NEL, Unicode line/paragraph separators and bidi overrides must
+      // not turn an untrusted note into multiple apparent records.
+      if (c == 194 && i+1 < ic_str_len(text) && byte_at(text,i+1) == 133) { skip = i+2 }
+      if (c == 226 && i+2 < ic_str_len(text)) {
+        let b: i32 = byte_at(text,i+1)
+        let d: i32 = byte_at(text,i+2)
+        if ((b == 128 && d >= 168 && d <= 174) || (b == 129 && d >= 166 && d <= 169)) { skip = i+3 }
+      }
+      if (c <= 32 || c == 127 || skip > i) {
+        if (start >= 0) {
+          if (trusted) { put(part(text,start,i)) } else { put_escaped(part(text,start,i)) }
+          start = -1; space = 1
+        }
+      } else if (start < 0) {
+        if (space) { put(" ") }
+        start = i
+      }
+    }
+    if (trusted == 0) { put("\"") }
+    put(" ("); put(provenance); put("; "); put(prop(doc,"evidenceTier")); put("/")
+    put(prop(doc,"confidence")); put("; "); put(prop(doc,"status")); put("; ")
+    let id: str = prop(doc,"id")
+    // Foreign IDs remain intact in structured data only.
+    put(valid_id(id) ? id : "[see structured ID]"); put(")")
+  }
+  capture_text(mark)
+}

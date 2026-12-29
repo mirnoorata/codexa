@@ -1,4 +1,5 @@
 export type LanguageId =
+  | "instacalc"
   | "typescript"
   | "javascript"
   | "python"

@@ -1,0 +1,257 @@
+// A selector shares the live scan with search and brief, then stops before
+// either builds its full report. No plan, external model or persistent state.
+@static let selection_count: i32[1] = {0}
+@static let selection_token: u8[1026] = {0}
+@static let selection_subject: u8[1025] = {0}
+@static let subject_size, subject_exact: i32[1] = {0}
+selection_reason(task: str,flags: i32,hook: i32) -> str = {
+  subject_size[0] = 0; subject_exact[0] = 0
+  let local: i32 = 0
+  let preserve: i32 = 0
+  prompt_lookup[0] = 0; prompt_change_name[0] = 0
+  let debugging: i32 = flags & 4
+  let edit: i32 = flags & 256
+  let risk: i32 = flags & 128
+  let rename: i32 = 0
+  prompt_signature[0] = 0
+  let i: i32 = 0
+  while (i < ic_str_len(task)) {
+    if (intent_word(byte_at(task,i)) == 0) { i += 1; continue }
+    let start: i32 = i
+    let mixed: i32 = 0
+    let lower: i32 = 0
+    while (i < ic_str_len(task) && intent_word(byte_at(task,i))) {
+      let c: i32 = byte_at(task,i)
+      if (lower && (c == 95 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))) { mixed = 1 }
+      if (c >= 97 && c <= 122) { lower = 1 }
+      selection_token[i-start+1] = u8(c >= 65 && c <= 90 ? c+32 : c)
+      i += 1
+    }
+    selection_token[0] = 124; selection_token[i-start+1] = 124
+    let token: str = ic_str_view(selection_token,i-start+2)
+    if (ic_str_indexof("|where|find|locate|defined|explain|trace|debug|test|verify|",token) >= 0) { prompt_lookup[0] = 1 }
+    // "Keep formatting" is a constraint on an edit, not its subject.
+    if (ic_str_indexof("|typo|typos|spelling|whitespace|formatting|comment|comments|",token) >= 0) {
+      if (preserve == 0 || subject_exact[0] == 0 || edit == 0) { local = 1 }
+    }
+    preserve = hook && ic_str_indexof("|keep|preserve|retain|",token) >= 0
+    if (ic_str_indexof("|rename|delete|remove|refactor|migrate|migration|breaking|calls|callers|references|used|uses|dependents|consumers|importers|impact|shared|permissions|auth|schema|contract|",token) >= 0) { risk = 1 }
+    if (ic_str_indexof("|fail|fails|failed|failing|buggy|wrong|crash|crashes|regressed|",token) >= 0) { debugging = 1; continue }
+    if (hook && (start == 0 || byte_at(task,start-1) != 46)) {
+      if (ic_str_indexof("|rename|remove|delete|",token) >= 0) { prompt_change_name[0] = 1 }
+      if (ic_str_indexof("|api|public|interface|export|exports|override|callback|dependencies|dependency|",token) >= 0) { risk = 1 }
+      // Removing an argument changes the invocation, not the member name.
+      if (ic_str_indexof("|argument|arguments|parameter|parameters|signature|",token) >= 0) { prompt_signature[0] = 1 }
+    }
+    if (same(token,"|rename|")) { rename = 1 }
+    if (rename && subject_size[0] && same(token,"|to|")) { break }
+    if (ic_str_indexof(intent_terms(8),token) >= 0) { edit = 1; continue }
+    // Prefer the original name in "rename oldName to longerNewName".
+    if (subject_exact[0]) { continue }
+    if (ic_str_indexof("|a|an|and|are|at|can|code|could|defined|does|file|find|for|from|function|how|i|in|is|it|line|locate|look|me|my|of|on|please|show|that|the|this|to|up|work|what|where|which|who|why|with|would|you|calls|callers|used|uses|references|impact|",token) >= 0) { continue }
+    if (hook && mixed == 0 && ic_str_indexof("|also|any|been|being|can|could|did|do|doing|explain|find|has|have|its|just|not|only|our|should|some|such|than|then|there|these|they|too|was|we|were|when|whether|will|without|your|debug|trace|verify|",token) >= 0) { continue }
+    if (mixed) { subject_exact[0] = 1; subject_size[0] = 0 }
+    if (subject_size[0]) { ic_buf_str(selection_subject,subject_size,1025," ") }
+    ic_buf_str(selection_subject,subject_size,1025,part(task,start,i))
+  }
+  if (prompt_signature[0]) { prompt_change_name[0] = 0 }
+  if (risk) { return "shared-or-sensitive" }
+  if (local) { prompt_lookup[0] = 0; return "" }
+  if (flags & 520) { return "verification" }
+  if (debugging) { return "debugging" }
+  if (edit) { return "behavior-change" }
+  if (flags & 2) { return "workflow" }
+  ""
+}
+dot_call(path: str,next: i32) -> i32 = {
+  if (next <= 32 || (next >= '0' && next <= '9')) { return 0 }
+  let dot: i32 = ic_byte_index(path,46,0)
+  if (dot <= 0 || dot+1 >= ic_str_len(path)) { return 0 }
+  for i in 0..ic_str_len(path) {
+    if (i != dot && ident(byte_at(path,i)) == 0) { return 0 }
+  }
+  1
+}
+// A single plain repository path is a useful hint. Never guess between
+// several files. Quoted paths with whitespace can use the explicit file.
+selection_file(task: str,hook: i32) -> str = {
+  let found: str = ""
+  let start: i32 = 0
+  for i in 0..(ic_str_len(task)+1) {
+    let c: i32 = byte_at(task,i)
+    if (i < ic_str_len(task) && (ident(c) || c == 45 || c == 46 || c == 47)) { continue }
+    let path: str = part(task,start,i)
+    start = i+1
+    // An explicit call can share a source extension (response.json(),
+    // router.go()). Preserve directory paths and file(line) diagnostics.
+    if (hook && c == '(' && dot_call(path,byte_at(task,i+1))) { continue }
+    if (begins(path,"./")) { path = part(path,2,ic_str_len(path)) }
+    if (ends(path,".")) { path = part(path,0,ic_str_len(path)-1) }
+    let dot: i32 = ic_byte_index(path,46,1)
+    if (dot < 1 || task_path(path) == 0) { continue }
+    let n: i32 = ic_str_copy(path,selection_token,1025)
+    if (source_ext(selection_token,dot+1,n) == 0) { continue }
+    if (ic_str_len(found) && same(found,path) == 0) { return "/" }
+    found = path
+  }
+  found
+}
+selection_row(id: i32,role: str,depth: i32,show: i32) -> void = {
+  put("{\"role\":"); quoted(role); put(",\"path\":"); quoted(paths[id])
+  if (depth) { put(",\"importDepth\":"); num(depth) }
+  if (show && line_no[id]) {
+    put(",\"line\":"); num(line_no[id])
+    put(",\"text\":"); quoted(snippet[id])
+  }
+  put("}")
+}
+// Rank by the existing BM25 scores, but never promote a lexical fragment
+// above a real declaration. Two declarations require a choice of file.
+selection_targets(count: i32,flags: i32,hook: i32) -> i32 = {
+  let first: i32 = -1
+  let second: i32 = -1
+  let exported: i32 = -1
+  let strong: i32 = 0
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    if (generated_path(paths[id]) || (is_test(paths[id]) && (flags & 520) == 0)) { continue }
+    if (subject_exact[0] && hits[id] == 0) { continue }
+    let decl: i32 = definition[id] || task_decl[id]
+    if (hook && decl && exported < 0 && (begins(snippet[id],"export ") || begins(snippet[id],"pub ") || begins(snippet[id],"public "))) { exported = id }
+    if (first < 0 || (decl && strong == 0)) {
+      first = id; strong = decl; second = -1
+    } else if (decl || (strong == 0 && points[id] >= points[first]*0.9)) {
+      if (second < 0) { second = id }
+    }
+  }
+  if (first < 0) { return 0 }
+  ranked[0] = first
+  if (second < 0) { return 1 }
+  // Keep a public declaration visible even when private helpers have
+  // more mentions. Multiple definitions are still ambiguous.
+  if (exported >= 0 && first != exported) { ranked[0] = exported; second = first }
+  ranked[1] = second
+  2
+}
+select_context(task: str,file: str,hook: i32) -> i32 = {
+  let start: i64 = ic_clock_ns()
+  if (ic_str_len(task) == 0 || ic_str_len(task) > 1024 || clean_text(task) == 0) { return 2 }
+  let meaningful: i32 = 0
+  for i in 0..ic_str_len(task) { if (byte_at(task,i) > 32) { meaningful = 1; break } }
+  if (meaningful == 0) { return 2 }
+  let path: str = ic_str_len(file) ? file : selection_file(task,hook)
+  let multiple: i32 = ic_str_len(file) == 0 && same(path,"/")
+  let pinned: i32 = ic_str_len(path) > 0 && multiple == 0
+  if (pinned && task_path(path) == 0) { return 1 }
+  // Path segments like tests/ and auth/ are not instructions.
+  let words: u8[1025] = {0}
+  let nwords: i32 = ic_str_copy(task,words,1025)
+  if (pinned) {
+    let at: i32 = ic_str_indexof(task,path)
+    if (at >= 0) { for j in at..(at+ic_str_len(path)) { words[j] = 32 } }
+  }
+  let prompt: str = ic_str_view(words,nwords)
+  let flags: i32 = intent_mask(prompt)
+  let reason: str = selection_reason(prompt,flags,hook)
+  let deep: i32 = ic_str_len(reason) > 0
+  let subject: str = ic_str_view(selection_subject,subject_size[0])
+  let direct: i32 = pinned && deep == 0
+  let count: i32 = 0
+  let no_target: i32 = multiple || (pinned == 0 && subject_size[0] == 0)
+  let phrase: i32 = hook && pinned == 0 && subject_exact[0] == 0 && ic_byte_index(subject,32,0) >= 0
+  if (hook) {
+    let method: str = multiple || (deep == 0 && prompt_lookup[0] == 0) ? "" : prompt_method_name(prompt)
+    if (same(method,"/")) { return 0 }
+    // A routine edit needs evidence beyond a single obvious location.
+    // Keep explicit lookups, migrations, impact and verification requests.
+    prompt_routine[0] = prompt_lookup[0] == 0 && prompt_signature[0] == 0 && (flags & 520) == 0 &&
+      (same(reason,"behavior-change") || (pinned && same(reason,"debugging")))
+    if (prompt_routine[0] && pinned && ic_str_len(method) == 0 && prompt_eligible(deep,0,subject) == 0) { return 0 }
+    if (ic_str_len(method) == 0 && (direct || no_target || prompt_eligible(deep,pinned,subject) == 0)) { return 0 }
+    if (same(auto_select(opt("--under","")),"git-worktree") == 0) { return 0 }
+    auto_mode[0] = 1; subject_exact[0] = 1-phrase
+    prompt_deadline[0] = start+25000000
+    if (ic_str_len(method)) { return prompt_method(method,deep,path) }
+    if (phrase) { deep = 0 }
+  }
+  skipped[0] = 0
+  if (direct) {
+    let n: i32 = discover()
+    if (n < 0) { return 3 }
+    index_paths(n)
+    ranked[0] = file_id(path)
+    if (ranked[0] >= 0) { count = 1 }
+  } else if (no_target == 0) {
+    literal_only[0] = subject_exact[0]
+    // File-only scans do not populate symbol hits. For a routine pinned
+    // edit, check the named symbol in both files before suggesting a use.
+    let focused: i32 = hook && prompt_routine[0] && pinned
+    let rc: i32 = run_query("select-context",subject,focused ? "" : path,"",32,deep ? 2 : 1,0,0)
+    literal_only[0] = 0
+    if (rc && rc != 8) { return rc }
+    if (phrase) { return prompt_phrase(selection_count[0]) }
+    if (pinned) {
+      ranked[0] = file_id(path)
+      if (ranked[0] >= 0 && sizes[ranked[0]] >= 0 && (focused == 0 || hits[ranked[0]])) { count = 1 }
+    } else { count = selection_targets(selection_count[0],flags,hook) }
+  }
+  let origin: i32 = count ? ranked[0] : -1
+  let importer: i32 = -1
+  let test: i32 = -1
+  let related: i32 = 0
+  let best_test: i32 = -1
+  let best_importer: i32 = -1
+  if (deep && count == 1) {
+    let n: i32 = walk(origin,0,2)
+    related = n-1
+    for i in 1..n {
+      let id: i32 = queue[i]
+      if (sizes[id] < 0 || generated_path(paths[id])) { continue }
+      if (hook && prompt_routine[0] && hits[id] == 0) { continue }
+      // Prefer files mentioning the target over unrelated imports of a barrel.
+      let score: i32 = (pinned == 0 && hits[id] ? 4 : 0) + 2-visited[id]
+      if (plan_test(paths[id])) {
+        // A test importing a barrel may cover a completely different export.
+        if (hook && visited[id] > 1 && (pinned || hits[id] == 0)) { continue }
+        if (score > best_test || (score == best_test && compare_path(paths[id],paths[test]) < 0)) { test = id; best_test = score }
+      } else if (visited[id] == 1 && is_test(paths[id]) == 0) {
+        if (score > best_importer || (score == best_importer && compare_path(paths[id],paths[importer]) < 0)) { importer = id; best_importer = score }
+      }
+    }
+    // Keep a transitive test connected to the intermediate file it covers.
+    if (test >= 0 && visited[test] == 2 && is_test(paths[parent[test]]) == 0 && generated_path(paths[parent[test]]) == 0) { importer = parent[test] }
+  }
+  if (hook) {
+    if (prompt_routine[0] && count == 1 && importer < 0 && test < 0) { return 0 }
+    return prompt_locations(count,pinned,importer,test,0)
+  }
+  let route: str = count != 1 ? "clarify" : direct ? "direct" : deep ? "impact" : "lookup"
+  if (count == 0) { reason = multiple ? "multiple-files" : pinned ? "file-unavailable" : "no-match" }
+  else if (count == 2) { reason = "ambiguous-target" }
+  else if (deep == 0) { reason = direct ? "known-file" : "single-match" }
+  reset_output()
+  put("{\"route\":"); quoted(route); put(",\"reason\":"); quoted(reason)
+  put(",\"repoRoot\":"); quoted(repo())
+  put(",\"evidence\":[")
+  let begin: i32 = written[0]
+  for i in 0..count {
+    if (i) { put(",") }
+    let id: i32 = ranked[i]
+    let role: str = count == 2 ? "candidate" : pinned ? "file" : (definition[id] || task_decl[id]) ? "declaration" : "match"
+    selection_row(id,role,0,pinned == 0)
+  }
+  if (importer >= 0) { put(","); selection_row(importer,"importer",1,0) }
+  if (test >= 0) { put(","); selection_row(test,"test",visited[test],0) }
+  let bytes: i32 = written[0]-begin+2
+  put("],\"next\":")
+  quoted(count != 1 ? "specify-file" : skipped[0] ? "check-skipped-files" : deep ? (test >= 0 || plan_test(paths[origin]) ? "review-and-run-test" : "review-and-find-tests") : "read-source")
+  if (deep && count == 1) { put(",\"relatedFiles\":"); num(related) }
+  put(",\"skipped\":"); num(skipped[0])
+  put(",\"metrics\":{\"scannedFiles\":"); num((direct || no_target) ? 0 : file_count[0])
+  put(",\"evidenceBytes\":"); num(bytes)
+  let cost: i64 = (ic_clock_ns()-start)/1000
+  put(",\"selectionUs\":"); num(cost); put("}")
+  if (serving[0]) { selection_record(route,cost,bytes,importer >= 0,test >= 0,count) }
+  put("}")
+  0
+}

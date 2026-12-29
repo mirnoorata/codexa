@@ -1,0 +1,197 @@
+// SCIP Index (scip.proto). Read borrowed views, bounded by the enclosing
+// length even when a child is malformed. Never load a producer's project root.
+@static let wire_data: u8[16777217] = {0}
+@static let wire_pos: i32[1] = {0}
+@static let wire_keys, wire_names: str[4096] = {""}
+@static let wire_used: i32[4096] = {0}
+@static let wire_size: i32[1] = {0}
+
+// Known scalar values are nonnegative int32s. For unknown varints validate
+// the full uint64 wire representation without ever accumulating it in i32.
+wire_uint(stop: i32,skip: i32) -> i32 = {
+  let n: i32 = 0
+  let scale: i32 = 1
+  for i in 0..10 {
+    if (wire_pos[0] >= stop) { return -1 }
+    let c: i32 = wire_data[wire_pos[0]]
+    wire_pos[0] += 1
+    if (i == 9 && c > 1) { return -1 }
+    if (skip == 0) {
+      if (i == 4 && c > 7) { return -1 }
+      n += (c%128)*scale
+      if (i < 4) { scale *= 128 }
+    }
+    if (c < 128) { return n }
+  }
+  -1
+}
+wire_end(stop: i32) -> i32 = {
+  let n: i32 = wire_uint(stop,0)
+  if (n < 0 || n > stop-wire_pos[0]) { return -1 }
+  wire_pos[0]+n
+}
+wire_skip(tag: i32,stop: i32) -> i32 = {
+  if (tag < 8) { return 17 }
+  let kind: i32 = tag%8
+  if (kind == 0) { return wire_uint(stop,1) < 0 ? 17 : 0 }
+  if (kind == 2) {
+    let end: i32 = wire_end(stop)
+    if (end < 0) { return 17 }
+    wire_pos[0] = end
+  } else if (kind == 1 || kind == 5) {
+    wire_pos[0] += kind == 1 ? 8 : 4
+    if (wire_pos[0] > stop) { return 17 }
+  } else { return 17 }
+  0
+}
+wire_text(end: i32) -> str = {
+  let start: i32 = wire_pos[0]
+  wire_pos[0] = end
+  part(ic_str_view(wire_data,end),start,end)
+}
+wire_slot(key: str) -> i32 = {
+  let slot: i32 = sem_slot(key)
+  for i in 0..4096 {
+    if (ic_str_len(wire_keys[slot]) == 0 || same(wire_keys[slot],key)) { return slot }
+    slot = (slot+1)%4096
+  }
+  -1
+}
+wire_info(stop: i32) -> i32 = {
+  let key: str = ""
+  let name: str = ""
+  while (wire_pos[0] < stop) {
+    let tag: i32 = wire_uint(stop,0)
+    if (tag == 10 || tag == 50) {
+      let end: i32 = wire_end(stop)
+      if (end < 0) { return 17 }
+      if (tag == 10) { key = wire_text(end) }
+      else { name = wire_text(end) }
+    } else if (wire_skip(tag,stop)) { return 17 }
+  }
+  if (ic_str_len(name) && ic_str_len(key) && begins(key,"local ") == 0) {
+    if (safe_name(name) == 0 || safe_name(key) == 0) { return 17 }
+    let slot: i32 = wire_slot(key)
+    if (slot < 0) { return 5 }
+    if (ic_str_len(wire_keys[slot]) == 0) {
+      wire_used[wire_size[0]] = slot
+      wire_size[0] += 1
+    }
+    wire_keys[slot] = key
+    wire_names[slot] = name
+  }
+  0
+}
+wire_typed(stop: i32,size: i32) -> i32 = {
+  for i in 0..size { scip_range[i] = 0 }
+  while (wire_pos[0] < stop) {
+    let tag: i32 = wire_uint(stop,0)
+    if (tag >= 8 && tag <= size*8 && tag%8 == 0) {
+      let n: i32 = wire_uint(stop,0)
+      if (n < 0) { return 17 }
+      scip_range[tag/8-1] = n
+    } else if (wire_skip(tag,stop)) { return 17 }
+  }
+  0
+}
+wire_occurrence(path: str,stop: i32,encoding: i32) -> i32 = {
+  let key: str = ""
+  let flags: i32 = 0
+  let size: i32 = 0
+  let typed: i32 = 0
+  while (wire_pos[0] < stop) {
+    let tag: i32 = wire_uint(stop,0)
+    if (tag == 18) {
+      let end: i32 = wire_end(stop)
+      if (end < 0) { return 17 }
+      key = wire_text(end)
+    } else if (tag == 24) {
+      flags = wire_uint(stop,0)
+      if (flags < 0) { return 17 }
+    } else if (tag == 66 || tag == 74) {
+      let end: i32 = wire_end(stop)
+      typed = tag == 66 ? 3 : 4
+      if (end < 0 || wire_typed(end,typed)) { return 17 }
+    } else if (tag == 8 || tag == 10) {
+      let end: i32 = tag == 8 ? stop : wire_end(stop)
+      if (end < 0 || (tag == 8 && wire_pos[0] == end)) { return 17 }
+      while (wire_pos[0] < end) {
+        let n: i32 = wire_uint(end,0)
+        if (n < 0 || size == 4) { return 17 }
+        if (typed == 0) { scip_range[size] = n }
+        size += 1
+        if (tag == 8) { break }
+      }
+    } else if (wire_skip(tag,stop)) { return 17 }
+  }
+  if (ic_str_len(key) == 0 || begins(key,"local ")) { return 0 }
+  let name: str = ""
+  if (flags & 1) {
+    let slot: i32 = wire_slot(key)
+    if (slot >= 0 && ic_str_len(wire_keys[slot])) { name = wire_names[slot] }
+    else { name = scip_fallback(key) }
+  }
+  scip_emit(path,key,name,flags,typed ? typed : size,encoding)
+}
+// Document fields may arrive in any order. Collect display names once before
+// resolving occurrences. Clear only occupied slots between documents.
+wire_document(stop: i32) -> i32 = {
+  let start: i32 = wire_pos[0]
+  let path: str = ""
+  let encoding: i32 = 0
+  for j in 0..wire_size[0] { wire_keys[wire_used[j]] = "" }
+  wire_size[0] = 0
+  for pass in 0..2 {
+    wire_pos[0] = start
+    while (wire_pos[0] < stop) {
+      let tag: i32 = wire_uint(stop,0)
+      if ((pass == 0 && (tag == 10 || tag == 26)) || (pass && tag == 18)) {
+        let end: i32 = wire_end(stop)
+        if (end < 0) { return 17 }
+        if (tag == 10) {
+          if (ic_str_len(path)) { return 17 }
+          path = wire_text(end)
+        } else {
+          let rc: i32 = pass ? wire_occurrence(path,end,encoding) : wire_info(end)
+          if (rc) { return rc }
+        }
+      } else if (tag == 48 && pass == 0) {
+        encoding = wire_uint(stop,0)
+        if (encoding < 0 || encoding > 3) { return 17 }
+      } else if (wire_skip(tag,stop)) { return 17 }
+    }
+    if (pass == 0 && (ic_str_len(path) == 0 || safe_name(path) == 0 || file_id(path) < 0)) { return 4 }
+  }
+  0
+}
+scip_read(file: str) -> i32 = {
+  scip_last[0] = ""
+  let n: i32 = ic_read_document(file,wire_data,16777217)
+  if (n < 1 || n > 16777216) { return 17 }
+  let s: str = ic_str_view(wire_data,n)
+  offset[0] = 0
+  if (white(s) == 123 && n <= 1048576 && clean_text(s)) {
+    let doc: i32 = store_doc(s)
+    return doc ? scip_items(doc) : 17
+  }
+  wire_pos[0] = 0
+  if (wire_uint(n,0) != 10) { return 17 }
+  let end: i32 = wire_end(n)
+  if (end < 0) { return 17 }
+  while (wire_pos[0] < end) {
+    let tag: i32 = wire_uint(end,0)
+    if (wire_skip(tag,end)) { return 17 }
+  }
+  let docs: i32 = 0
+  while (wire_pos[0] < n) {
+    let tag: i32 = wire_uint(n,0)
+    if (tag == 18) {
+      let stop: i32 = wire_end(n)
+      if (stop < 0) { return 17 }
+      let rc: i32 = wire_document(stop)
+      if (rc) { return rc }
+      docs += 1
+    } else if (tag < 16 || wire_skip(tag,n)) { return 17 }
+  }
+  docs ? 0 : 17
+}

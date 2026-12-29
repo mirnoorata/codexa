@@ -1,0 +1,109 @@
+// Policies are untrusted evidence. Never interpret a required command as argv.
+@static let policy_line: u8[256] = {0}
+@static let policy_keys: u8[1280] = {0}
+@static let seen_limits: str[16] = {""}
+policy_text(s: str,cap: i32) -> str = {
+  let n: i32 = 0
+  let gap: i32 = 0
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if (c <= 32 || c == 127) { gap = n > 0; continue }
+    if (gap) { policy_line[n] = 32; n += 1; gap = 0 }
+    policy_line[n] = u8(c); n += 1
+    if (n > cap) {
+      n = cap-3
+      while (n > 0 && (policy_line[n] & 192) == 128) { n -= 1 }
+      for j in 0..3 { policy_line[n+j] = 46 }
+      n += 3; break
+    }
+  }
+  ic_str_view(policy_line,n)
+}
+policy_list(doc: i32,key: str,cap: i32) -> void = {
+  put(","); quoted(key); put(":[")
+  let arr: i32 = field(doc,key)
+  let count: i32 = 0
+  if (kind_of[arr] == 91) {
+    let i: i32 = arr+1
+    while (i < after[arr] && count < 16) {
+      if (kind_of[i] == 34) {
+        let s: str = policy_text(value[i],cap)
+        if (ic_str_len(s)) {
+          if (count) { put(",") }
+          quoted(s); count += 1
+        }
+      }
+      i = after[i]
+    }
+  }
+  put("]")
+}
+// Distinguish absent files from unreadable, oversized and invalid policies.
+// CLI keeps its keyed object. MCP exposes the policy pack contract.
+proof_policy(name: str,kind: str,found: i32) -> i32 = {
+  let n: i32 = ic_area_read(repo(),2,name,config_buf,65536)
+  if (serving[0] == 0) { quoted(kind); put(":") }
+  if (n == -1) { if (serving[0] == 0) { quoted("missing") }; return 0 }
+  let id: i32 = 0
+  if (n > 0 && n < 65536) { id = document(ic_str_view(config_buf,n)) }
+  if (same(raw[field(id,"schemaVersion")],"1") == 0 || same(prop(id,"kind"),kind) == 0 || kind_of[field(id,"rules")] != 91 || kind_of[field(id,"purpose")] != 34) {
+    if (serving[0] == 0) { quoted("invalid") }; return -1
+  }
+  if (serving[0] && found) { put(",") }
+  put("{\"kind\":"); quoted(kind); put(",\"path\":\".codex/policies/"); put(name); put("\",\"purpose\":")
+  quoted(policy_text(prop(id,"purpose"),240))
+  policy_list(id,"rules",240)
+  policy_list(id,"requiredCommands",220)
+  policy_list(id,"advisoryCommands",220)
+  put(",\"limits\":{")
+  let obj: i32 = field(id,"limits")
+  let count: i32 = 0
+  if (kind_of[obj] == 123) {
+    let i: i32 = obj+1
+    while (i < after[obj] && count < 16) {
+      let k: str = policy_text(value[i],80)
+      let ok: i32 = ic_str_len(k) > 0
+      for j in 0..count { if (same(k,seen_limits[j])) { ok = 0 } }
+      let v: i32 = i+1
+      if (ok && (kind_of[v] == 34 || kind_of[v] == 48 || same(raw[v],"true") || same(raw[v],"false"))) {
+        let pos: i32 = count*80
+        ic_copy_at(policy_keys,pos,k)
+        seen_limits[count] = part(ic_str_view(policy_keys,1280),pos,pos+ic_str_len(k))
+        if (count) { put(",") }
+        quoted(k); put(":")
+        if (kind_of[v] == 34) { quoted(policy_text(value[v],240)) } else { put(raw[v]) }
+        count += 1
+      }
+      i = after[v]
+    }
+  }
+  put("}}")
+  1
+}
+proof_policies() -> void = {
+  let status: i32[3] = {0}
+  let found: i32 = 0
+  put(",\"policies\":{")
+  if (serving[0]) { put("\"directory\":\".codex/policies\",\"policies\":[") }
+  for i in 0..3 {
+    if (i && serving[0] == 0) { put(",") }
+    let name: str = i == 0 ? "verification.json" : i == 1 ? "complexity.json" : "security.json"
+    status[i] = proof_policy(name,part(name,0,ic_str_len(name)-5),found)
+    if (status[i] == 1) { found += 1 }
+  }
+  if (serving[0]) {
+    for pass in 0..2 {
+      put(pass ? "],\"warnings\":[" : "],\"missing\":[")
+      let shown: i32 = 0
+      for i in 0..3 {
+        if (status[i] != -pass) { continue }
+        if (shown) { put(",") }
+        put("\""); put(i == 0 ? "verification" : i == 1 ? "complexity" : "security")
+        if (pass) { put(" policy is invalid or unreadable") }
+        put("\""); shown += 1
+      }
+    }
+    put("]")
+  }
+  put("}")
+}

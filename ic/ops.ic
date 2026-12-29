@@ -1,0 +1,96 @@
+operations(cmd: str,spec: str) -> i32 = {
+  let i: i32 = 2
+  let issue: i32 = 0
+  if (same(cmd,"worktree-receipt")) {
+    issue = ic_argv_eq(i,"issue")
+    if (issue == 0 && ic_argv_eq(i,"validate") == 0) { return fail(1) }
+    i += 1
+  }
+  root_size[0] = ic_str_copy(".",root_path,4096)
+  if (i < ic_argc() && ic_argv_byte(i,0) != '-') {
+    if (ic_argv_len(i) == 0 || ic_argv_len(i) >= 3800) { return fail(1) }
+    root_size[0] = ic_argv_copy(i,root_path,4096)
+    i += 1
+  }
+  // Exit 2 blocks a prompt in the hook protocol, even for a stale flag.
+  if (same(cmd,"hook-prompt")) {
+    if (i != 2 || parse_options(spec,i)) { return 0 }
+    return prompt_hook()
+  }
+  if (parse_options(spec,i)) {
+    ic_eprint_s("Invalid or repeated option. Run codexa-ic ")
+    ic_eprint_s(cmd); ic_eprint_s(" --help\n")
+    return 2
+  }
+  if (same(cmd,"install-hook")) {
+    if (i != 2) { return fail(1) }
+    return install_prompt_hook()
+  }
+  if (same(cmd,"auto")) {
+    if (i != 2) { return fail(1) }
+    return auto_server()
+  }
+  if (route_workspace()) { return fail(4) }
+  let mode: i32 = command_id(cmd)
+  let server: i32 = same(cmd,"serve")
+  let report: i32 = same(cmd,"placeholder-report")
+  let limit: i32 = integer(opt("--limit",report ? "40" : "12"))
+  if (limit < 1 || limit > 1000 || configure_semantics()) { return fail(1) }
+  if ((server || mode == 4 || mode == 5) && configure_reranking()) { return fail(1) }
+  if ((server || mode == 5 || mode == 11 || same(cmd,"change-plan")) && configure_lsp()) { return fail(1) }
+  if (has("--read-session")) {
+    let session: str = opt("--read-session","")
+    let action: str = opt("--action","read")
+    if (valid_id(session) == 0 || has("--allow-memory") || has("--record-views") || has("--auto-refresh")) { return fail(1) }
+    if (same(action,"read") == 0 && same(action,"summary") == 0) { return fail(1) }
+    store_session_size[0] = ic_str_copy(session,store_session,65)
+  }
+  if (server) { return start_server() }
+  let rc: i32 = 0
+  if (same(cmd,"select-context")) {
+    rc = select_context(opt("--task",""),opt("--file",""),0); put("\n")
+  } else if (report || (mode && mode != 5 && mode != 9)) {
+    rc = query_command(cmd,mode,limit)
+  } else {
+    if (has("--auto-refresh") && same(cmd,"init") == 0 && same(cmd,"session-start") == 0) {
+      let refresh: i32 = refresh_inventory()
+      if (refresh) { return fail(refresh) }
+    }
+    rc = dispatch(cmd,issue,limit)
+  }
+  if (rc) { return fail(rc) }
+  if (overflow[0]) { return fail(5) }
+  ic_write_stdout(result,written[0])
+  exit_status[0]
+}
+dispatch(cmd: str,issue: i32,limit: i32) -> i32 = {
+  if (same(cmd,"change-plan") || same(cmd,"post-edit-review") || same(cmd,"post-edit") || same(cmd,"test-plan")) {
+    return plan_command(cmd,limit)
+  }
+  if (same(cmd,"review") || same(cmd,"diff-impact") || begins(cmd,"github-")) {
+    if (open_history()) { return 18 }
+    if (begins(cmd,"github-")) { return github(same(cmd,"github-release")) }
+    return git_review(same(cmd,"review"))
+  }
+  if (begins(cmd,"hook-")) { return hooks(cmd) }
+  if (same(cmd,"session-memory")) {
+    if (has("--limit") == 0) { limit = 20 }
+    let action: str = opt("--action","summary")
+    if (same(action,"remember") || same(action,"compact") || same(action,"import") || same(action,"sync")) {
+      let lock: i32 = ic_lock_area(repo(),0)
+      if (lock < 0) { return 15 }
+      let rc: i32 = session_memory(limit)
+      ic_unlock_area(lock)
+      return rc
+    }
+    return session_memory(limit)
+  }
+  if (same(cmd,"static-analysis") || same(cmd,"verification-artifact") || same(cmd,"prove")) { return evidence(cmd) }
+  if (same(cmd,"semantic-index")) { return semantic_index() }
+  semantic[0] = has("--no-semantic") == 0 && (has("--semantic") || external_provider[0] || server_semantic[0])
+  if (command_id(cmd) == 5) { return brief_command(cmd,limit) }
+  if (same(cmd,"workflow-path")) { return workflow(limit) }
+  if (same(cmd,"focus-brief") || same(cmd,"session-context")) { return focus(same(cmd,"session-context"),limit) }
+  if (same(cmd,"eval")) { return evaluate(limit) }
+  setup(cmd,issue)
+}

@@ -8,6 +8,10 @@
       "package-name": "@mirnoorata/codexa",
       "extra-files": [
         {
+          "type": "generic",
+          "path": "ic/codexa.ic"
+        },
+        {
           "type": "json",
           "path": "server.json",
           "jsonpath": "$.version"

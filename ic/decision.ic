@@ -1,0 +1,570 @@
+// Summarize only data delivered for this call. Never promote a compact
+// resource link or borrow a previous call's targets, counts or verdict.
+@static let kernel_doc, checkout_delta: i32[1] = {0}
+decision_count(doc: i32,key: str) -> i32 = {
+  let arr: i32 = field(doc,key)
+  if (kind_of[arr] != 91) { return 0 }
+  let i: i32 = arr+1
+  let n: i32 = 0
+  while (i < after[arr]) { n += 1; i = after[i] }
+  n
+}
+decision_field(doc: i32,key: str,label: str) -> void = {
+  let item: i32 = field(doc,key)
+  if (item && ic_str_len(raw[item]) <= 2048) {
+    if (result[written[0]-1] != 123) { put(",") }
+    quoted(label); put(":"); put(raw[item])
+  }
+}
+decision_total(doc: i32,key: str,label: str) -> void = {
+  if (result[written[0]-1] != 123) { put(",") }
+  quoted(label); put(":"); num(decision_count(doc,key))
+}
+decision_array(doc: i32,key: str,label: str) -> void = {
+  if (kind_of[field(doc,key)] == 91) { decision_total(doc,key,label) }
+}
+// Project a bounded subset of the current tool body. Never copy arbitrary
+// nested evidence, persisted text or the entire snapshot into a decision.
+decision_keys(doc: i32,keys: str) -> void = {
+  let n: i32 = ic_str_len(keys)
+  let pos: i32 = 0
+  while (pos < n) {
+    let end: i32 = pos
+    while (end < n && byte_at(keys,end) != 32) { end += 1 }
+    let key: str = part(keys,pos,end)
+    decision_field(doc,key,key)
+    pos = end+1
+  }
+}
+decision_object(doc: i32,key: str,keys: str) -> void = {
+  let item: i32 = field(doc,key)
+  if (kind_of[item] == 123) {
+    put(","); quoted(key); put(":{"); decision_keys(item,keys); put("}")
+  }
+}
+decision_summary(text: str,key: str,limit: i32) -> void = {
+  let buf: u8[880] = {0}
+  let n: i32 = 0
+  let spaces: i32 = 0
+  let units: i32 = 0
+  for j in 0..ic_str_len(text) {
+    let c: i32 = byte_at(text,j)
+    if (c <= 32 || c == 127) { spaces = n > 0; continue }
+    if (spaces && units < limit) { buf[n] = 32; n += 1; units += 1; spaces = 0 }
+    if (c < 128 || c >= 192) {
+      units += c >= 240 ? 2 : 1
+      if (units > limit) { break }
+    }
+    buf[n] = u8(c); n += 1
+  }
+  if (n) { put(","); quoted(key); put(":"); quoted(ic_str_view(buf,n)) }
+}
+decision_loop(item: i32) -> void = {
+  if (kind_of[item] != 123) { return }
+  put(",\"loop\":{")
+  decision_keys(item,"status attemptStatus totalDistinctAttempts attemptsSincePlan unresolvedAttemptsSincePlan")
+  let growth: i32 = field(item,"cumulativeDiffGrowth")
+  if (growth) {
+    put(",\"growth\":[")
+    for j in 0..5 {
+      if (j) { put(",") }
+      let name: str = j == 0 ? "firstTrackedLines" : j == 1 ? "currentTrackedLines" : j == 2 ? "peakTrackedLines" : j == 3 ? "newFilesSinceFirstAttempt" : "peakModifiedSymbols"
+      let k: i32 = field(growth,name)
+      put(k ? raw[k] : "null")
+    }
+    put("]")
+  }
+  put("}")
+}
+// The compact review protocol distinguishes an unknown record ID
+// from an attempt ID. Preserve the latter in the full review body.
+decision_identity(doc: i32,key: str,keys: str) -> void = {
+  let item: i32 = field(doc,key)
+  if (kind_of[item] != 123) { return }
+  put(","); quoted(key); put(":{\"taskId\":")
+  if (field(item,"taskId")) { quoted(prop(item,"taskId")) } else { quoted("unknown") }
+  put(",\"id\":"); quoted(field(item,"id") ? prop(item,"id") : "unknown")
+  decision_keys(item,keys); put("}")
+}
+decision_categories(doc: i32) -> void = {
+  if (kind_of[doc] != 123) { return }
+  let counts: i32[6] = {0}
+  for c in 0..6 {
+    let token: i32 = field(doc,ph_name(c))
+    if (token) { counts[c] = integer(raw[token]) }
+  }
+  for j in 0..3 {
+    let best: i32 = 0
+    for c in 1..6 { if (counts[c] > counts[best]) { best = c } }
+    if (counts[best] <= 0) { if (j) { put("]") }; return }
+    if (j == 0) {
+      if (result[written[0]-1] != 123) { put(",") }
+      put("\"categories\":[")
+    } else { put(",") }
+    put("{\"name\":"); quoted(ph_name(best)); put(",\"count\":"); num(counts[best]); put("}")
+    counts[best] = 0
+  }
+  put("]")
+}
+decision_top(doc: i32,key: str,label: str,keys: str,limit: i32) -> void = {
+  let arr: i32 = field(doc,key)
+  if (kind_of[arr] != 91 || after[arr] <= arr+1) { return }
+  if (result[written[0]-1] != 123) { put(",") }
+  quoted(label); put(":[")
+  let i: i32 = arr+1
+  let count: i32 = 0
+  while (i < after[arr] && count < limit) {
+    if (count) { put(",") }
+    if (kind_of[i] == 123) {
+      let item: i32 = kind_of[field(i,"file")] == 123 ? field(i,"file") : i
+      put("{")
+      if (same(keys,"file")) {
+        decision_keys(item,"path language rank")
+        decision_field(item,"riskScore","risk")
+        decision_keys(i,"count score status reason")
+        decision_field(field(i,"confidence") ? i : item,"confidence","confidence")
+        if (same(key,"affectedFiles")) { decision_field(i,"depth","depth"); decision_top(i,"reasons","reasons","",2) }
+      } else if (same(key,"requiredDependencyChecks")) {
+        decision_keys(i,keys)
+        if (field(i,"confidence") == 0 && count < check_total[0]) {
+          put(",\"confidence\":"); quoted(check_direct[count] ? "authoritative" : "derived")
+        }
+      } else if (same(keys,"finding")) {
+        decision_keys(i,"path line score confidence")
+        decision_field(i,"signal","name"); decision_field(i,"category","kind")
+      } else if (same(keys,"memory")) {
+        decision_keys(i,"id kind status provenance")
+        put(",\"trust\":"); quoted(same(prop(i,"provenance"),"codexa-derived") ? "derived" : "untrusted")
+        decision_summary(prop(i,"summary"),"summary",180)
+      } else if (same(keys,"edge")) {
+        decision_field(i,field(i,"edgeKind") ? "edgeKind" : "kind","kind")
+        decision_field(i,field(i,"fromPath") ? "fromPath" : "fromId","from")
+        decision_field(i,field(i,"toPath") ? "toPath" : "toId","to")
+        decision_keys(i,"confidence reason")
+      } else if (same(keys,"module")) {
+        decision_keys(i,"name rank"); decision_total(i,"files","fileCount")
+      } else { decision_keys(item,keys) }
+      put("}")
+    } else if (ic_str_len(raw[i]) <= 2048) {
+      if (same(keys,"file") && kind_of[i] == 34) { put("{\"path\":"); put(raw[i]); put("}") }
+      else { put(raw[i]) }
+    }
+    else { put("null") }
+    i = after[i]; count += 1
+  }
+  put("]")
+}
+decision_artifact_top(doc: i32,key: str,label: str,limit: i32) -> void = {
+  let arr: i32 = field(doc,key)
+  if (kind_of[arr] != 91 || after[arr] <= arr+1) { return }
+  if (result[written[0]-1] != 123) { put(",") }
+  quoted(label); put(":[")
+  let i: i32 = arr+1
+  let count: i32 = 0
+  while (i < after[arr] && count < limit) {
+    if (count) { put(",") }
+    put("{")
+    decision_field(i,"artifactId","id")
+    decision_field(i,"status","status")
+    put("}")
+    i = after[i]; count += 1
+  }
+  put("]")
+}
+decision_status_count(doc: i32,key: str,status: str) -> i32 = {
+  let arr: i32 = field(doc,key)
+  if (kind_of[arr] != 91) { return 0 }
+  let i: i32 = arr+1
+  let count: i32 = 0
+  while (i < after[arr]) {
+    if (same(prop(i,"status"),status)) { count += 1 }
+    i = after[i]
+  }
+  count
+}
+decision_proof_artifacts(verification: i32) -> void = {
+  let artifacts: i32 = field(verification,"artifacts")
+  if (kind_of[artifacts] != 123) { return }
+  put(",\"artifacts\":{")
+  decision_array(artifacts,"selected","selectedCount")
+  decision_artifact_top(artifacts,"selected","selected",4)
+  decision_array(artifacts,"accepted","acceptedCount")
+  decision_artifact_top(artifacts,"accepted","accepted",4)
+  decision_array(artifacts,"rejected","rejectedCount")
+  decision_artifact_top(artifacts,"rejected","rejected",4)
+  if (result[written[0]-1] != 123) { put(",") }
+  put("\"nonPassingCount\":"); num(decision_status_count(artifacts,"rejected","non_passing"))
+  decision_array(artifacts,"ledgerEvidence","ledgerEvidenceCount")
+  decision_top(artifacts,"ledgerEvidence","ledgerEvidence","target kind status",4)
+  put("}")
+}
+decision_gaps(doc: i32,status: str) -> void = {
+  let count: i32 = decision_count(doc,"gaps")
+  let stale: i32 = same(status,"fresh") == 0 && count == 0
+  put(",\"gapCount\":"); num(count+stale)
+  put(",\"gapsOmitted\":"); num(count > 6 ? count-6 : 0)
+  if (stale) { put(",\"gaps\":[\"Check workspace freshness before acting.\"]") }
+  else { decision_top(doc,"gaps","gaps","reason message",6) }
+}
+decision_worktree(doc: i32,git: i32,status: str) -> void = {
+  let tree: i32 = field(doc,"worktree")
+  if (kind_of[tree] == 123) {
+    decision_object(doc,"worktree","knownClean degraded dirtyFileCount degradedReasons warnings provenance repoRoot gitHead routingSource workspaceSessionId")
+    return
+  }
+  // The brief's live worktree check runs after rendering the cached body.
+  if ((field(doc,"loopReview") || (field(doc,"focusFiles") && rpc_changes[0])) && checkout_delta[0] >= 0) {
+    put(",\"worktree\":{\"knownClean\":"); boolean(checkout_delta[0] == 0)
+    put(",\"degraded\":false,\"dirtyFileCount\":"); num(checkout_delta[0]); put(",\"degradedReasons\":[]}")
+    return
+  }
+  put(",\"worktree\":{\"repoRoot\":"); quoted(rpc_checkout())
+  put(",\"routingSource\":\"configured-root\"")
+  if (git) { put(",\"gitHead\":"); quoted(head_oid()) }
+  if (checkout_delta[0] >= 0) { put(",\"dirtyFileCount\":"); num(checkout_delta[0]) }
+  put(",\"warnings\":[")
+  if (rpc_scanned[0] == 0) { quoted("No inventory freshness check for this call.") }
+  put("],\"provenance\":"); rpc_provenance(status,git,0); put("}")
+}
+decision_roles(doc: i32) -> void = {
+  let roles: i32 = field(doc,"targetRoles")
+  if (roles == 0) { return }
+  decision_array(roles,"editableTargets","editableTargetCount")
+  decision_top(roles,"editableTargets","editableTargets","path",6)
+  decision_array(roles,"readDependencies","readDependencyCount")
+  decision_array(roles,"excludedTargets","excludedTargetCount")
+  decision_keys(roles,"hasReferenceCue unresolvedReferenceCue")
+}
+decision_search(doc: i32) -> void = {
+  put(",\"search\":{")
+  decision_roles(doc)
+  decision_field(field(doc,"raw"),"sufficient","rawSufficient")
+  decision_keys(doc,"rawExactHitCount rawExactFileCount")
+  decision_array(doc,"patterns","patternCount")
+  decision_top(doc,"patterns","patterns","pattern",5)
+  decision_top(field(doc,"raw"),"hits","rawHits","path line",5)
+  decision_top(field(doc,"raw"),"files","rawFiles","path",5)
+  decision_array(doc,"files","fileCount")
+  decision_array(doc,"symbols","symbolCount")
+  decision_array(doc,"usageSites","usageCount")
+  decision_array(field(doc,"diagnostics") ? doc : field(doc,"retrieval"),"diagnostics","diagnosticCount")
+  decision_top(doc,"files","files","id path confidence",3)
+  decision_top(doc,"symbols","symbols","id name kind path confidence",3)
+  put("}")
+}
+decision_group(name: str,doc: i32) -> void = {
+  let brief: i32 = field(doc,"focusFiles")
+  let plan: i32 = same(name,"change_plan")
+  let post: i32 = same(name,"post_edit_review")
+  let proof: i32 = same(name,"proof_card")
+  let tests: i32 = same(name,"test_plan")
+  if (brief) {
+    put(",\"scope\":{\"focusFileCount\":"); num(decision_count(doc,"focusFiles"))
+    decision_top(doc,"focusFiles","focusFiles","path",6)
+    if (same(name,"session_context") || same(name,"focus_brief")) { put(",\"nextReadCount\":0") }
+    else { decision_total(doc,"nextReads","nextReadCount"); decision_field(doc,"nextReads","nextReads") }
+    decision_total(doc,"boundedPlanTargets","boundedPlanTargetCount")
+    decision_top(doc,"boundedPlanTargets","boundedPlanTargets","path",6)
+    decision_total(doc,"changedFiles","changedFileCount")
+    decision_total(doc,"workflows","workflowCount")
+    if (same(prop(field(doc,"nextCall"),"tool"),"source") && decision_count(doc,"focusFiles")) {
+      put(",\"nextCall\":{\"tool\":\"source\",\"status\":\"source-ready\"}")
+    } else { decision_object(doc,"nextCall","tool status") }
+    decision_roles(doc)
+    put("}")
+  } else if (plan || post || tests) {
+    if (tests) {
+      put(",\"scope\":{\"targetFileCount\":"); num(decision_count(doc,"targetFiles"))
+      decision_field(doc,"targetFiles","targetFiles")
+      decision_total(doc,"unindexedTargetFiles","unindexedTargetFileCount")
+      decision_total(doc,"rejectedTargetFiles","rejectedTargetFileCount")
+      decision_total(doc,"changedFiles","changedFileCount")
+    } else {
+      put(",\"scope\":{\"fileCount\":"); num(decision_count(doc,"files"))
+      decision_field(doc,"files","files")
+      if (post) {
+        decision_total(doc,"files","filesCount")
+        decision_total(doc,"reviewTargets","reviewTargetsCount")
+        decision_total(doc,"reviewTargets","reviewTargetCount")
+        decision_total(doc,"changedSinceSnapshot","changedSinceSnapshotCount")
+        decision_total(doc,"unplannedEditedFiles","unplannedEditedFileCount")
+      }
+      decision_field(doc,"reviewTargets","reviewTargets")
+      if (plan) { decision_total(doc,"plannedEditTargets","plannedEditTargetCount") }
+      decision_field(doc,"plannedEditTargets","plannedEditTargets")
+      decision_roles(doc)
+      if (plan) { decision_total(doc,"targetCandidates","targetCandidateCount") }
+      decision_field(doc,"reviewOwner","reviewOwner")
+    }
+    put("}")
+  }
+  if (brief || plan || post || proof || tests || same(name,"search")) {
+    put(",\"verification\":{")
+    if (post == 0) {
+      decision_total(doc,"tests","testCount")
+      let limit: i32 = same(name,"search") ? 5 : brief ? 6 : 8
+      decision_top(doc,"tests","tests","path kind confidence",limit)
+      if (same(name,"search")) {
+        let n: i32 = decision_count(doc,"tests")
+        put(",\"testsOmitted\":"); num(n > limit ? n-limit : 0)
+      }
+    }
+    if (brief || tests) {
+      decision_total(doc,"verificationCommands","commandCount")
+      decision_top(doc,"verificationCommands","commands","command kind reason",tests ? 8 : 5)
+    }
+    if (plan) {
+      decision_total(doc,"requiredWorkflowChecks","workflowCheckCount")
+      decision_total(doc,"requiredDependencyChecks","dependencyCheckCount")
+      decision_top(doc,"requiredWorkflowChecks","workflowChecks","target kind reason confidence",5)
+      decision_top(doc,"requiredDependencyChecks","dependencyChecks","target kind reason confidence",5)
+    }
+    if (tests || post) {
+      decision_total(doc,"testsNotRun","testsNotRunCount")
+      decision_top(doc,"testsNotRun","testsNotRun","path reason",6)
+      let ledger: str = tests ? "verificationLedgerPreview" : "verificationLedger"
+      decision_total(doc,ledger,"ledgerCount")
+      decision_top(doc,ledger,"ledger","target kind status",post ? 2 : 6)
+      if (post) {
+        let n: i32 = decision_count(doc,ledger)
+        if (n > 2) { put(",\"ledgerOmitted\":"); num(n-2) }
+        decision_total(doc,"missedLikelyTests","missedLikelyTestCount")
+        decision_field(doc,"riskEscalationsNeedInspection","riskEscalationsNeedInspection")
+      }
+    }
+    if (proof) {
+      let verification: i32 = field(doc,"verification")
+      let reported: i32 = field(verification,"reported")
+      decision_array(verification,"recommendedCommands","recommendedCommandCount")
+      if (kind_of[reported] == 123) {
+        put(",\"reported\":{")
+        decision_field(reported,"hasEvidence","hasEvidence")
+        decision_top(reported,"testsNotRun","testsNotRun","path reason",5)
+        decision_top(reported,"ledger","ledger","target kind status reason",5)
+        put("}")
+      }
+      decision_proof_artifacts(verification)
+    }
+    decision_array(doc,"nextCommands","nextCommandCount")
+    decision_field(doc,"nextCommands","nextCommands")
+    put("}")
+    decision_field(doc,"verificationProvenance","verificationProvenance")
+    decision_field(doc,"reviewCoverage","reviewCoverage")
+    if (post) { decision_loop(field(doc,"loopReview")) }
+    else { decision_field(doc,"loopReview","loop") }
+    if (proof) {
+      decision_lifecycle(field(doc,"lifecycle"))
+      decision_object(doc,"decisionLog","status sessionId baselineRevision currentRevision baselineIntact summaryHashValid warnings")
+    } else {
+      decision_field(doc,"lifecycle","lifecycle")
+      decision_field(doc,"decisionLog","decisionLog")
+    }
+    if (plan && field(doc,"nextTools") == 0 && same(raw[field(doc,"snapshotSaved")],"true") && same(prop(field(doc,"editReadiness"),"status"),"edit-ready")) {
+      put(",\"nextTools\":[\"post_edit_review\"]")
+    } else { decision_field(doc,"nextTools","nextTools") }
+    let outcome: i32 = field(doc,"outcome")
+    if (post) { decision_identity(doc,"outcome","outcomeId path persisted planRevision") }
+    else { decision_object(doc,"outcome","taskId outcomeId path persisted planRevision") }
+    decision_array(field(doc,"failureSignals") ? doc : outcome,"failureSignals","failureSignalCount")
+    decision_array(field(doc,"invariants") ? doc : outcome,"invariants","invariantCount")
+    if (same(name,"search")) { decision_search(doc) }
+    if (brief) {
+      put(",\"guidance\":{\"skillCount\":"); num(decision_count(doc,"applicableSkills"))
+      decision_top(doc,"applicableSkills","skills","name matchedGlob matchedPath",4)
+      put(",\"playbookCount\":")
+      if ((same(name,"task_brief") || same(name,"context_pack")) && packet_book_total[0] && packet_book_end[0] <= written[0]) {
+        num(packet_book_total[0])
+        put(",\"playbooks\":["); put(part(output(),packet_book_start[0],packet_book_end[0])); put("]")
+      } else {
+        num(decision_count(doc,"targetPlaybooks"))
+        decision_top(doc,"targetPlaybooks","playbooks","module uri path",4)
+      }
+      put("}")
+    }
+    if (same(name,"context_pack") == 0 && same(name,"focus_brief") == 0) { return }
+  }
+  decision_advanced(name,doc)
+}
+
+// Some operations return an array, others publish the source count beside
+// a truncated array. Prefer an explicit count when it is available.
+decision_metric(doc: i32,key: str,label: str) -> void = {
+  let item: i32 = field(doc,key)
+  if (kind_of[item] == 48) { decision_field(doc,key,label); return }
+  if (result[written[0]-1] != 123) { put(",") }
+  quoted(label); put(":"); num(decision_count(doc,key))
+}
+decision_status(name: str,doc: i32) -> str = {
+  if (same(raw[field(doc,"ambiguous")],"true")) { return "ambiguous" }
+  if (same(name,"change_review")) {
+    let verdict: i32 = field(doc,"verdict")
+    if (same(raw[field(verdict,"blocking")],"true")) { return "blocked" }
+    if (ic_str_len(prop(verdict,"status"))) { return prop(verdict,"status") }
+    return decision_count(doc,"changes") ? "review" : "clean"
+  }
+  if (same(name,"diff_impact")) {
+    let tree: i32 = field(doc,"worktree")
+    if (same(raw[field(tree,"degraded")],"true")) { return "degraded" }
+    return decision_count(doc,"changes") ? "dirty" : "clean"
+  }
+  if (same(name,"placeholder_report")) { return integer(raw[field(doc,"totalFindings")]) > 0 ? "findings" : "clear" }
+  if (same(name,"dependency_path")) {
+    if (kind_of[field(doc,"from")] != 123 || kind_of[field(doc,"to")] != 123) { return "needs_target" }
+    return decision_count(doc,"path") ? "resolved" : "no_path"
+  }
+  if (same(name,"symbol_context")) { return kind_of[field(doc,"symbol")] == 123 ? "resolved" : "not_found" }
+  if (same(name,"callers") || same(name,"callees")) { return kind_of[field(doc,"target")] == 123 ? "resolved" : "needs_target" }
+  if (same(name,"session_memory")) { return decision_count(field(doc,"memory"),"entries") ? "resolved" : "empty" }
+  if (same(name,"workflow_path")) { return decision_count(doc,"workflows") ? "resolved" : "empty" }
+  if (field(doc,"affectedFiles")) { return kind_of[field(doc,"target")] == 123 || decision_count(doc,"affectedFiles") ? "resolved" : "not_found" }
+  if (field(doc,"focusFiles")) { return decision_count(doc,"focusFiles") || decision_count(doc,"nextReads") ? "resolved" : "empty" }
+  decision_count(doc,"files") || decision_count(doc,"modules") || decision_count(doc,"symbols") || decision_count(doc,"usageSites") ? "resolved" : "empty"
+}
+decision_advanced(name: str,doc: i32) -> void = {
+  let path: i32 = same(name,"dependency_path")
+  let symbol: i32 = same(name,"symbol_context")
+  let target: i32 = field(doc,"target")
+  let memory: i32 = field(doc,"memory")
+  let radius: i32 = field(doc,"impactRadius")
+  let edges: str = path ? "path" : "edges"
+  let files: str = "file"
+  put(",\"advanced\":{\"status\":"); quoted(decision_status(name,doc))
+  if (field(doc,"focusFiles")) { decision_field(doc,"task","query") }
+  else if (same(name,"workflow_path")) { decision_field(doc,"query","query") }
+  if (path) {
+    put(",\"target\":{")
+    decision_field(field(doc,"from"),"label","from")
+    decision_field(field(doc,"to"),"label","to")
+    put("},\"detail\":{\"pathFound\":"); boolean(decision_count(doc,"path") > 0); put("}")
+  } else if (symbol) {
+    put(",\"target\":{"); decision_keys(field(doc,"symbol"),"id name path kind confidence")
+    put("},\"detail\":{"); decision_field(radius,"depth","depth"); put("}")
+  } else if (memory) {
+    put(",\"target\":{"); decision_keys(doc,"sessionId taskId")
+    put("},\"detail\":{"); decision_keys(doc,"action revision"); put("}")
+  } else if (same(name,"diff_impact")) {
+    put(",\"detail\":{"); decision_keys(field(doc,"worktree"),"knownClean degraded"); put("}")
+  } else if (same(name,"change_review")) {
+    put(",\"detail\":{"); decision_field(doc,"policyMode","policyMode")
+    decision_field(field(doc,"plan"),"conformance","planConformance")
+    decision_field(field(doc,"verdict"),"blocking","blocking"); put("}")
+  } else if (kind_of[target] == 123) {
+    put(",\"target\":{"); decision_field(target,"label","label")
+    decision_field(field(target,"file"),"path","file")
+    decision_field(field(target,"symbol"),"name","symbol"); put("}")
+    if (field(doc,"depth")) { put(",\"detail\":{"); decision_keys(doc,"changeType depth"); put("}") }
+  }
+  put(",\"counts\":{")
+  if (memory) {
+    decision_metric(memory,"entries","entryCount")
+    decision_metric(memory,"staleEntries","staleEntryCount")
+    decision_metric(doc,"warnings","warningCount")
+    decision_metric(field(doc,"writes"),"recordedEntryIds","recordedEntryCount")
+    decision_metric(memory,"viewed","viewedCount")
+    decision_metric(memory,"claims","claimCount")
+    decision_metric(memory,"decisions","decisionCount")
+    decision_metric(memory,"verification","verificationCount")
+    decision_metric(memory,"risks","riskCount")
+    decision_metric(memory,"constraints","constraintCount")
+  } else if (same(name,"placeholder_report")) {
+    decision_metric(doc,"totalFindings","totalFindingCount")
+    decision_metric(doc,"rankedFindings","returnedFindingCount")
+    decision_metric(doc,"excludedByFilter","excludedByFilterCount")
+    decision_metric(doc,"hiddenByLimit","hiddenByLimitCount")
+    decision_metric(doc,"topFiles","affectedFileCount")
+  } else if (same(name,"diff_impact")) {
+    decision_metric(doc,"changed","changedFileCount")
+    decision_metric(doc,"changes","changedEntryCount")
+    decision_metric(doc,"indexedChanged","indexedChangedCount")
+    decision_metric(doc,"changedSymbols","changedSymbolCount")
+    decision_metric(doc,"unmapped","unindexedChangedCount")
+    decision_metric(doc,"groups","groupCount")
+    decision_metric(doc,"impactCount","impactCount")
+  } else if (same(name,"change_review")) {
+    let verify: i32 = field(doc,"verification")
+    decision_metric(doc,"changed","changedFileCount")
+    decision_field(field(doc,"impact"),"affectedFileCount","affectedFileCount")
+    decision_metric(verify,"recommendedTests","recommendedTestCount")
+    decision_metric(verify,"coveredTests","coveredTestCount")
+    decision_metric(verify,"missingTests","missingTestCount")
+    decision_metric(field(doc,"plan"),"unplannedFiles","unplannedFileCount")
+  } else if (symbol) {
+    decision_metric(doc,"callers","callerCount")
+    decision_metric(doc,"callees","calleeCount")
+    decision_metric(doc,"references","referenceCount")
+    decision_metric(doc,"importers","importerCount")
+    decision_metric(doc,"implementations","implementationCount")
+    decision_metric(doc,"tests","testCount")
+    decision_metric(doc,"risks","riskCount")
+    decision_field(radius,"fileCount","impactedFileCount")
+    decision_field(radius,"edgeCount","edgeCount")
+  } else if (same(name,"workflow_path")) {
+    decision_metric(doc,"workflows","workflowCount")
+    decision_metric(doc,"files","fileCount")
+    decision_metric(doc,"relatedFiles","relatedFileCount")
+    decision_metric(doc,"tests","testCount")
+    decision_metric(doc,"testRecommendations","recommendationCount")
+
+  } else if (field(doc,"focusFiles")) {
+    decision_metric(doc,"focusFiles","focusFileCount")
+    if (same(name,"focus_brief")) { put(",\"nextReadCount\":0") }
+    else { decision_metric(doc,"nextReads","nextReadCount") }
+    decision_metric(doc,"workflows","workflowCount")
+    decision_metric(doc,"tests","testCount")
+    decision_metric(doc,"verificationCommands","commandCount")
+  } else if (field(doc,"affectedFiles")) {
+    decision_metric(doc,"selectedFiles","selectedFileCount")
+    decision_metric(doc,"affectedFiles","affectedFileCount")
+    decision_metric(doc,"readFirstFiles","readFirstFileCount")
+    decision_metric(doc,"tests","testCount")
+  } else {
+    decision_array(doc,"files","fileCount")
+    decision_array(doc,edges,"edgeCount")
+    decision_array(doc,"modules","moduleCount")
+    decision_array(doc,"symbols","symbolCount")
+    decision_array(doc,"usageSites","usageCount")
+    decision_array(field(doc,"retrieval"),"matches","retrievalMatchCount")
+    decision_array(doc,"candidates","candidateCount")
+  }
+  put("},\"top\":{")
+  if (same(name,"placeholder_report")) {
+    decision_top(doc,"rankedFindings","findings","finding",3)
+    decision_top(doc,"topFiles","files","path count score",3)
+    decision_categories(field(doc,"categories"))
+  }
+  decision_top(doc,"focusFiles","focusFiles",files,3)
+  if (same(name,"context_pack")) { decision_top(doc,"nextReads","nextReads",files,3) }
+  decision_top(doc,"files","files",files,3)
+  if (same(name,"repo_map")) { decision_top(doc,"modules","modules","module",3) }
+  decision_top(doc,"symbols","symbols","id name path kind confidence",3)
+  decision_top(doc,"usageSites","usages","path name kind confidence",2)
+  decision_top(doc,edges,"edges","edge",3)
+  decision_top(doc,"readFirstFiles","readFirstFiles",files,3)
+  decision_top(doc,"affectedFiles","affectedFiles",files,3)
+  decision_top(doc,"callers","callers","edge",2)
+  decision_top(radius,"files","impactedFiles",files,2)
+  decision_top(memory,"entries","entries","memory",3)
+  put("}}")
+}
+
+// Include the last three attempts with the counts actually retained.
+decision_lifecycle(item: i32) -> void = {
+  if (kind_of[item] != 123) { return }
+  put(",\"lifecycle\":{"); decision_keys(item,"status planRevision error")
+  decision_object(item,"pendingStop","attemptId status planRevision reasons")
+  let count: i32 = decision_count(item,"attempts")
+  decision_total(item,"attempts","attemptCount")
+  put(",\"attempts\":[")
+  let i: i32 = field(item,"attempts")+1
+  for j in 0..count {
+    if (j+3 >= count) {
+      if (j && j+3 > count) { put(",") }
+      put("{"); decision_keys(i,"attemptId attemptStatus")
+      decision_array(i,"failureSignals","failureSignalCount")
+      decision_array(i,"changedFiles","changedFileCount")
+      put("}")
+    }
+    i = after[i]
+  }
+  put("]}")
+}

@@ -1,0 +1,55 @@
+// Directly observed files and literal matches are primary evidence.
+// Inferred edges, focus groups and fallback matches stay separate.
+@static let quality_low, quality_tests: i32[1] = {0}
+broad_task() -> i32 = {
+  if (word_count[0] <= 2) { return 1 }
+  for i in 0..word_count[0] {
+    if (same(word[i],"architecture") || same(word[i],"workflow")) { return 1 }
+  }
+  0
+}
+rank_tests(count: i32) -> i32 = {
+  let tests: i32 = 0
+  for i in 0..count { if (is_test(paths[ranked[i]])) { tests += 1 } }
+  tests
+}
+quality_reason(s: str) -> void = {
+  if (result[written[0]-1] != 91) { put(",") }
+  quoted(s)
+}
+decision_fields(mode: str,action: str,direct: i32,derived: i32,heuristic: i32,tests: i32,broad: i32,partial: i32) -> void = {
+  let backed: i32 = direct+derived
+  let total: i32 = backed+heuristic
+  let weak: i32 = backed == 0 && heuristic > 0
+  let raw: i32 = same(action,"raw_search_sufficient")
+  let missing: i32 = tests == 0 && total && raw == 0
+  let medium: i32 = missing || heuristic > backed
+  quality_low[0] = partial || backed == 0
+  quality_tests[0] = tests
+  put(",\"actionability\":"); quoted(action)
+  if (serving[0]) { rpc_action[0] = action; rpc_quality[0] = written[0] }
+  put(",\"quality\":{\"level\":"); quoted(quality_low[0] ? "low" : medium ? "medium" : "high")
+  put(",\"recommendation\":")
+  if (partial) { quoted("Inspect skipped or omitted evidence before editing.") }
+  else if (weak) { quoted("Only heuristic context was selected. Use this as a lead, then verify with source reads, callers, and tests before editing.") }
+  else if (total == 0) { quoted("No indexed evidence was found. Use raw search or provide an explicit file/symbol before relying on Codexa.") }
+  else if (medium) { quoted("Treat heuristic entries as expansion candidates, not edit targets. Verify by reading source and tests.") }
+  else if (raw && total <= 3) { quoted("Raw search is sufficient for the lookup; use Codexa only for impact, tests, or freshness.") }
+  else { quoted("Use the authoritative/derived context first; expand only if the source read leaves a gap.") }
+  put(",\"reasons\":[")
+  if (weak) { quality_reason("all selected evidence is heuristic") }
+  if (broad) { quality_reason("broad natural-language task") }
+  if (heuristic > backed) { quality_reason("heuristic links dominate") }
+  if (partial) { quality_reason("incomplete coverage") }
+  if (total == 0) { quality_reason("no indexed evidence selected") }
+  if (missing) { quality_reason("no likely test evidence selected") }
+  if (raw) { quality_reason("raw exact search is narrow") }
+  if (result[written[0]-1] == 91) { quoted("evidence-backed selection") }
+  put("],\"counts\":{\"authoritative\":"); num(direct); put(",\"derived\":"); num(derived)
+  put(",\"heuristic\":"); num(heuristic); put(",\"fallback\":0}}")
+  if (serving[0]) { rpc_quality[1] = written[0] }
+  else {
+    put(",\"decisionKernel\":{\"schemaVersion\":1,\"mode\":"); quoted(mode)
+    put(",\"authority\":{\"actionability\":"); quoted(action); put("}}")
+  }
+}

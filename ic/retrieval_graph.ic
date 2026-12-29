@@ -1,0 +1,129 @@
+// Bounded native graph expansion and reciprocal-rank fusion for the narrow
+// single-symbol search lane. The caller owns lane storage and reason output.
+@static let lane_kind_buf: u8[64] = {0}
+@static let lane_prefix_buf: u8[96] = {0}
+
+lane_edge_kind(edge: i32) -> str = {
+  let doc: i32 = store_doc(fact_body[edge])
+  let kind: str = prop(doc,"edgeKind")
+  let n: i32 = ic_str_len(kind)
+  if (n == 0 || n >= 64) { return "" }
+  for i in 0..n {
+    let c: i32 = byte_at(kind,i)
+    lane_kind_buf[i] = u8((c >= 'A' && c <= 'Z') ? c+32 : c)
+  }
+  ic_str_view(lane_kind_buf,n)
+}
+lane_edge_prefix(edge: i32,into: i32) -> str = {
+  let kind: str = lane_edge_kind(edge)
+  if (ic_str_len(kind) == 0) { return "" }
+  let pos: i32[1] = {0}
+  ic_buf_str(lane_prefix_buf,pos,96,"graph ")
+  ic_buf_str(lane_prefix_buf,pos,96,kind)
+  ic_buf_str(lane_prefix_buf,pos,96,into ? " into " : " from ")
+  ic_str_view(lane_prefix_buf,pos[0])
+}
+lane_graph_add(id: i32,score: f64,prefix: str,label: str) -> void = {
+  if (id < 0 || id >= file_count[0] || score <= 0.0) { return }
+  lane_graph[id] += score
+  lane_reason(id,prefix,label)
+}
+lane_before(a: i32,b: i32,scores: const f64[]) -> i32 = {
+  if (scores[a] != scores[b]) { return scores[a] > scores[b] }
+  if (file_score[a] != file_score[b]) { return file_score[a] > file_score[b] }
+  compare_path(paths[a],paths[b]) < 0
+}
+lane_fuse_one(scores: const f64[],weight: f64,raw: f64[],fused: f64[]) -> void = {
+  let order: i32[128] = {0}
+  let count: i32 = 0
+  for id in 0..file_count[0] {
+    if (scores[id] <= 0.0) { continue }
+    let at: i32 = count
+    while (at > 0 && lane_before(id,order[at-1],scores)) {
+      order[at] = order[at-1]; at -= 1
+    }
+    order[at] = id; count += 1
+  }
+  for i in 0..count {
+    let id: i32 = order[i]
+    fused[id] += reciprocal(weight,f64(i))
+    raw[id] += scores[id]*weight
+  }
+}
+
+lane_fuse() -> i32 = {
+  if (file_count[0] < 1 || file_count[0] > 128 || rank_git[0] == 0 || checkout_delta[0] != 0) { return 0 }
+  if (lane_path[0] == 0) {
+    let q: str = pattern_at(0)
+    let found: i32 = 0
+    for i in 0..facts_count[0] {
+      if (fact_kind[i] == -1 && ic_str_len(fact_key[i]) >= 3 && same(part(fact_key[i],1,ic_str_len(fact_key[i])-1),q)) {
+        found = 1; break
+      }
+    }
+    if (found == 0) { return 0 }
+  }
+  let anchor_score: f64[128] = {0.0}
+  let anchors: i32[128] = {0}
+  let top: i32[128] = {0}
+  let anchor_count: i32 = 0
+  for id in 0..file_count[0] {
+    anchor_score[id] = lane_symbol[id] > lane_bm25[id] ? lane_symbol[id] : lane_bm25[id]
+    if (lane_exact[id] > anchor_score[id]) { anchor_score[id] = lane_exact[id] }
+    if (anchor_score[id] <= 0.0) { continue }
+    lane_graph_add(id,log2(1.0+(file_score[id] > 0.0 ? file_score[id] : 0.0)),"","graph centrality tie-breaker")
+    let at: i32 = anchor_count
+    while (at > 0 && (anchor_score[id] > anchor_score[anchors[at-1]] || (anchor_score[id] == anchor_score[anchors[at-1]] && compare_path(paths[id],paths[anchors[at-1]]) < 0))) {
+      anchors[at] = anchors[at-1]; at -= 1
+    }
+    anchors[at] = id; anchor_count += 1
+  }
+  let top_count: i32 = anchor_count > 18 ? 18 : anchor_count
+  for i in 0..top_count { top[anchors[i]] = 1 }
+
+  // Import edges are a separate source lane in the reference implementation.
+  for i in 0..facts_count[0] {
+    if (fact_kind[i] != -3) { continue }
+    let from: i32 = fact_from[i]
+    let dest: i32 = fact_to[i]
+    if (from < 0 || from >= file_count[0] || dest < 0 || dest >= file_count[0]) { continue }
+    if (top[dest]) {
+      let score: f64 = 4.0+anchor_score[dest]*0.12
+      lane_graph_add(from,score > 18.0 ? 18.0 : score,"graph importer of ",paths[dest])
+    }
+    if (top[from]) {
+      let score: f64 = 4.0+anchor_score[from]*0.1
+      lane_graph_add(dest,score > 18.0 ? 18.0 : score,"graph dependency of ",paths[from])
+    }
+  }
+  for j in 0..facts_edges[0] {
+    let edge: i32 = fact_order[j]
+    let kind: i32 = fact_kind[edge]/3
+    if (kind < 2 || kind > 8) { continue }
+    let from: i32 = fact_from[edge]
+    let dest: i32 = fact_to[edge]
+    if (from < 0 || from >= file_count[0] || dest < 0 || dest >= file_count[0]) { continue }
+    if (top[dest]) {
+      let score: f64 = 4.0+anchor_score[dest]*0.08
+      lane_graph_add(from,score > 18.0 ? 18.0 : score,lane_edge_prefix(edge,1),paths[dest])
+    }
+    if (top[from]) {
+      let score: f64 = 2.0+anchor_score[from]*0.06
+      if (score < 3.0) { score = 3.0 }
+      if (score > 16.0) { score = 16.0 }
+      lane_graph_add(dest,score,lane_edge_prefix(edge,0),paths[from])
+    }
+  }
+
+  let raw: f64[128] = {0.0}
+  lane_fuse_one(lane_exact,4.0,raw,lane_score)
+  lane_fuse_one(lane_symbol,3.2,raw,lane_score)
+  lane_fuse_one(lane_bm25,2.0,raw,lane_score)
+  lane_fuse_one(lane_graph,0.65,raw,lane_score)
+  for id in 0..file_count[0] {
+    if (lane_score[id] == 0.0) { continue }
+    let rank: f64 = file_score[id] > 0.0 ? file_score[id] : 0.0
+    lane_score[id] = lane_score[id]+log(1.0+raw[id])+log2(1.0+rank)*0.05
+  }
+  1
+}

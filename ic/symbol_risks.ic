@@ -1,0 +1,252 @@
+// A symbol owns its file's risk signals, not those of its importers.
+// Keep the best 20 references. Serialize only the winners, using the
+// graph's stable IDs for ordinary signals and the placeholder parser's
+// distinct byte-based identities for line findings.
+@static let risk_collect, risk_available, risk_count, risk_total, risk_sum: i32[1] = {0}
+@static let risk_order, risk_score, risk_first, risk_final, risk_lo, risk_hi, risk_kind: i32[20] = {0}
+@static let risk_signal, risk_reason: str[20] = {""}
+@static let risk_text: u8[20480] = {0}
+context_risk(signal: str,score: i32,reason: str,start: i32,end: i32,line: i32,last: i32,k: i32) -> void = {
+  let n: i32 = risk_count[0]
+  let j: i32 = n
+  if (k < 0) {
+    if (ic_str_len(reason) > 1024) { risk_available[0] = -1; return }
+    for x in 0..n {
+      if (risk_first[x] == line && same(risk_signal[x],signal) && same(risk_reason[x],reason)) { return }
+    }
+  }
+  risk_total[0] += 1; risk_sum[0] += score
+  while (j > 0) {
+    let prev: i32 = risk_order[j-1]
+    if (risk_score[prev] > score || (risk_score[prev] == score && (compare_path(risk_signal[prev],signal) < 0 ||
+        (same(risk_signal[prev],signal) && (k >= 0 || compare_path(risk_reason[prev],reason) <= 0))))) { break }
+    j -= 1
+  }
+  if (j == 20) { return }
+  let slot: i32 = n
+  if (n == 20) { slot = risk_order[19]; n = 19 }
+  while (n > j) { risk_order[n] = risk_order[n-1]; n -= 1 }
+  risk_order[j] = slot
+  risk_signal[slot] = signal; risk_reason[slot] = reason; risk_score[slot] = score
+  // Token names and composed sentences borrow scratch space. Copy just
+  // the selected reasons before another file can reuse those buffers.
+  if (k < 0) {
+    let p: i32 = slot*1024
+    let stop: i32 = p+ic_str_len(reason)
+    ic_copy_at(risk_text,p,reason)
+    risk_reason[slot] = part(ic_str_view(risk_text,stop),p,stop)
+  }
+  risk_first[slot] = line; risk_final[slot] = last; risk_kind[slot] = k
+  risk_lo[slot] = start; risk_hi[slot] = end
+  if (risk_count[0] < 20) { risk_count[0] += 1 }
+}
+context_placeholders(id: i32,n: i32,publish: i32) -> void = {
+  ph_ctx[0] = placeholder_context(paths[id])
+  let saved: i32 = signal_count[id]
+  scan_signals(id,n,0,-1)
+  signal_count[id] = saved
+  // Resolve ranges only for the retained rows, in one forward pass.
+  let order: i32[12] = {0}
+  for i in 0..ph_size[0] {
+    let j: i32 = i
+    while (j > 0 && ph_row[order[j-1]] > ph_row[i]) { order[j] = order[j-1]; j -= 1 }
+    order[j] = i
+  }
+  let text: str = ic_str_view(source,n)
+  let line: i32 = 1
+  let start: i32 = 0
+  let end: i32 = 0
+  for j in 0..ph_size[0] {
+    let i: i32 = order[j]
+    while (line < ph_row[i]) {
+      let pos: i32 = ic_byte_index(part(text,start,n),10,0)
+      if (pos < 0) { return }
+      start += pos+1; line += 1
+    }
+    if (j == 0 || ph_row[order[j-1]] != line) {
+      end = ic_byte_index(part(text,start,n),10,0)
+      if (end < 0) { end = n } else { end += start }
+      if (end > start && source[end-1] == 13) { end -= 1 }
+    }
+    let k: i32 = ph_kind[i]
+    let signal: str = ph_signal(ph_category(k))
+    if (publish) {
+      let reason: str = graph_copy(graph_phrase(ph_label(ph_ctx[0]),": ",ph_reason(k),""))
+      let key: str = graph_id("placeholder-risk",paths[id],signal,"",reason,start)
+      let mark: i32 = written[0]
+      ph_decimal(ph_score[i])
+      let score: str = graph_copy(part(output(),mark,written[0]))
+      written[0] = mark
+      write_risk(id,key,signal,score,reason,start,end,line,line,"heuristic",k <= 3 && ph_ctx[0] == 0 ? "derived" : "heuristic")
+    } else { context_risk(signal,ph_score[i],ph_reason(k),start,end,line,line,k) }
+  }
+}
+context_risk_rows(id: i32,json: i32,from_graph: i32) -> void = {
+  for j in 0..risk_count[0] {
+    let i: i32 = risk_order[j]
+    let k: i32 = risk_kind[i]
+    let signal: str = risk_signal[i]
+    let reason: str = risk_reason[i]
+    if (k > 0) { reason = graph_phrase(ph_label(ph_ctx[0]),": ",reason,"") }
+    let confidence: str = k > 0 && k <= 3 && ph_ctx[0] == 0 ? "derived" : "heuristic"
+    if (json == 0) {
+      put("- "); put(signal); put(": "); if (k < 0) { put_escaped(reason) } else { put(reason) }; put(" ("); put(confidence); put(")")
+      if (risk_first[i]) { put(" at line "); num(risk_first[i]) }
+      put("\n"); continue
+    }
+    if (j) { put(",") }
+    put("{\"id\":")
+    if (k > 0) { quoted(graph_id("placeholder-risk",paths[id],signal,"",reason,risk_lo[i])) }
+    else { quoted(graph_id(k == -2 ? "python-semantic-risk" : "risk",paths[id],signal,risk_first[i] && k == 0 ? "" : reason,"",risk_lo[i])) }
+    put(",\"type\":\"RiskSignal\",\"path\":"); quoted(paths[id])
+    if (risk_first[i]) {
+      put(",\"range\":{\"startLine\":"); num(risk_first[i]); put(",\"endLine\":"); num(risk_final[i])
+      put(",\"startByte\":"); num(risk_lo[i]); put(",\"endByte\":"); num(risk_hi[i]); put("}")
+    }
+    put(",\"source\":\"heuristic\",\"confidence\":"); quoted(confidence)
+    if (from_graph) {
+      put(",\"snapshotId\":"); put(fact_snapshot[0]); put(",\"indexedAt\":"); put(fact_stamp[0])
+    } else if (serving[0]) { symbol_snapshot() }
+    put(",\"signal\":"); quoted(signal); put(",\"score\":"); rank_number(f64(risk_score[i])/100.0)
+    put(",\"reason\":"); quoted(reason); put("}")
+  }
+}
+owner_risks(id: i32,len: i32) -> void = {
+  graph_path_risks(id); graph_pattern_risks(id,source,0)
+  context_placeholders(id,len,0)
+  if (risk_available[0] == 0 && incomplete[0] == 0) { risk_available[0] = 1 }
+}
+symbol_risks(id: i32,json: i32,from_graph: i32) -> void = {
+  if (json) {
+    put(",\"risks\":["); context_risk_rows(id,1,from_graph); put("]")
+    if (risk_total[0] > 20) { put(",\"risksTruncated\":true") }
+    if (risk_available[0] != 1) { put(",\"risksUnavailable\":true") }
+  }
+  if (json == 0 || (serving[0] && response_format[0] == 0)) {
+    let mark: i32 = written[0]
+    put("Related risks in "); put(paths[id]); put("\n")
+    if (risk_available[0] != 1) { put("Risk analysis incomplete. Check the source and retry.\n") }
+    else if (risk_count[0] == 0) { put("- none\n") }
+    else { context_risk_rows(id,0,0) }
+    if (risk_total[0] > 20) { put("Showing the 20 highest-ranked signals.\n") }
+    if (json) { capture_text(mark) }
+  }
+}
+
+// A syntax-backed rule includes the reason in the stable identity.
+syntax_risk(signal: str,score: i32,reason: str,a: i32,b: i32) -> void = {
+  context_risk(signal,score,reason,unit_start[a],unit_end[b],sl[a],sl[b],-1)
+}
+ecma_risk(id: i32,i: i32,a: i32,b: i32) -> void = {
+  let lang: str = source_language(paths[id])
+  if (same(lang,"javascript") == 0 && same(lang,"typescript") == 0) { return }
+  let name: str = sx[i]
+  if (begins(name,"use") && ic_str_len(name) > 3) {
+    let c: i32 = byte_at(name,3)
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+      syntax_risk("react-hook",150,graph_phrase(name," follows React hook naming","",""),a,b)
+    }
+  }
+  if ((ends(paths[id],".jsx") || ends(paths[id],".tsx")) && byte_at(name,0) >= 'A' && byte_at(name,0) <= 'Z') {
+    syntax_risk("react-component",100,graph_phrase(name," follows React component naming","",""),a,b)
+  }
+  if (ic_str_indexof(paths[id],"generator-node-template") >= 0) { syntax_risk("generator-template",150,"generator node template contract",a,b) }
+}
+// Framework model facts use a distinct identity and a short, bounded
+// evidence range starting at the field (src/semantic/python.ts).
+@static let model_import, sql_import, model_base, model_bytes: i32[1] = {0}
+model_field(cls: i32,field: i32,ctor: i32) -> void = {
+  let buf: u8[1024] = {0}
+  let p: i32[1] = {0}
+  if (ic_str_len(sx[cls])+ic_str_len(sx[field]) > 980) { risk_available[0] = -1; return }
+  ic_buf_str(buf,p,1024,sx[cls]); ic_buf_str(buf,p,1024,"."); ic_buf_str(buf,p,1024,sx[field])
+  ic_buf_str(buf,p,1024," uses "); ic_buf_str(buf,p,1024,sx[ctor])
+  let pos: i32 = sa[field]
+  let last: i32 = sl[field]
+  let units: i32 = 0
+  while (pos < model_bytes[0] && units < 80 && units < p[0]) {
+    let c: i32 = i32(source[pos]); pos += 1
+    if (c == 10) { last += 1 }
+    if ((c & 192) != 128) { units += c >= 240 ? 2 : 1 }
+  }
+  if (units > 80) { units = 80 }
+  if (units > p[0]) { units = p[0] }
+  context_risk("python-model-field",120,ic_str_view(buf,p[0]),unit_start[field],unit_start[field]+units,sl[field],last,-2)
+}
+python_model(i: i32,a: i32,b: i32,open: i32,close: i32) -> void = {
+  let py: i32 = 0
+  let sql: i32 = 0
+  for j in open+1..close {
+    if (same(sx[j],"BaseModel")) { py = 1 }
+    if (same(sx[j],"SQLModel") || same(sx[j],"DeclarativeBase") || (same(sx[j],"Base") && sql_import[0] && model_base[0])) { sql = 1 }
+  }
+  if (py) { syntax_risk("pydantic-model",180,graph_phrase(sx[i]," inherits from Pydantic BaseModel","",""),a,b) }
+  if (sql == 0 && py == 0) { return }
+  let sql_fields: i32 = sql && sql_import[0]
+  let field_allowed: i32 = sql_fields || (py && model_import[0])
+  let columns: i32 = 0
+  for j in close+1..b+1 {
+    let column: i32 = same(sx[j],"Column") || same(sx[j],"mapped_column") || same(sx[j],"relationship")
+    if (column || same(sx[j],"__tablename__")) { columns = 1 }
+    if (same(sx[j-1],"=") == 0) { continue }
+    if (column ? sql_fields == 0 : (field_allowed == 0 || same(sx[j],"Field") == 0)) { continue }
+    let field: i32 = j-2
+    while (field > close && sl[field-1] == sl[j] && j-field < 128) { field -= 1 }
+    if (field > close && sem_word(sx[field]) && (field == j-2 || same(sx[field+1],":"))) { model_field(i,field,j) }
+  }
+  if (sql && columns) { syntax_risk("sqlalchemy-model",180,graph_phrase(sx[i]," looks like a SQLAlchemy/SQLModel model","",""),a,b) }
+}
+python_declaration_risks(i: i32,a: i32,b: i32,open: i32,close: i32) -> void = {
+  if (same(sx[i-1],"class") && close > open) { python_model(i,a,b,open,close) }
+  let end: i32 = a-1
+  while (end >= 4) {
+    let last: i32 = same(sx[end],")") && pair_at[end] ? pair_at[end]-1 : end
+    if (last < 5 || sem_word(sx[last]) == 0) { break }
+    let start: i32 = last
+    while (start >= 6 && same(sx[start-1],".") && sem_word(sx[start-2])) { start -= 2 }
+    start -= 1
+    if (same(sx[start],"@") == 0) { break }
+    let name: str = sx[last]
+    let route: i32 = last < end && same(sx[last-1],".") && (same(name,"get") || same(name,"post") || same(name,"put") || same(name,"patch") || same(name,"delete") || same(name,"route") || same(name,"websocket") || same(name,"api_route"))
+    let label: str = part(ic_str_view(source,sb[end]),sa[start],sb[end])
+    let task: i32 = fold_eq(name,"task") || fold_eq(name,"shared_task") || fold_eq(name,"job") || fold_eq(name,"celery")
+    if (route) {
+      syntax_risk("fastapi-route",200,graph_phrase(sx[i]," is registered by a route decorator","",""),a,b)
+      syntax_risk("route-handler",200,label,a,b)
+    } else if (task || same(name,"worker") || same(name,"on_event")) {
+      syntax_risk("background-job",200,label,a,b)
+      if (task) { syntax_risk("celery-task",200,graph_phrase(sx[i]," is registered as a background task","",""),a,b) }
+    }
+    if (same(name,"fixture")) { syntax_risk("pytest-fixture",100,label,a,b) }
+    end = start-1
+  }
+}
+python_import_risk(mod: str,name: str,a: i32,b: i32) -> void = {
+  if (same(mod,"sqlmodel") || same(mod,"sqlalchemy")) { sql_import[0] = 1 }
+  if (same(mod,"pydantic")) { model_import[0] = 1 }
+  if (fold_eq(mod,"fastapi") || fold_eq(name,"fastapi")) { syntax_risk("fastapi-framework",150,graph_phrase("imports ",name,"",""),a,b) }
+  if (fold_eq(mod,"celery") || fold_eq(name,"shared_task")) { syntax_risk("celery-framework",150,graph_phrase("imports ",name,"",""),a,b) }
+  if (fold_eq(mod,"pydantic")) { syntax_risk("pydantic-framework",150,graph_phrase("imports ",name,"",""),a,b) }
+  if (fold_eq(mod,"sqlalchemy") || fold_eq(mod,"sqlmodel")) { syntax_risk("sqlalchemy-framework",150,graph_phrase("imports ",name,"",""),a,b) }
+}
+python_wiring(n: i32) -> void = {
+  for i in 4..n {
+    if (same(sx[i],"Base") && ((same(sx[i-1],"class") && same(sx[i+1],"(") && (same(sx[i+2],"SQLModel") || same(sx[i+2],"DeclarativeBase"))) || (same(sx[i+1],"=") && same(sx[i+2],"declarative_base") && same(sx[i+3],"(")))) { model_base[0] = 1 }
+    if (same(sx[i+1],"(") == 0 || pair_at[i+1] <= i+1 || sem_word(sx[i]) == 0 || same(sx[i-1],"def") || same(sx[i-1],"class")) { continue }
+    let a: i32 = i
+    while (a >= 6 && same(sx[a-1],".") && sem_word(sx[a-2])) { a -= 2 }
+    if (same(sx[a-1],".")) { continue }
+    let b: i32 = pair_at[i+1]
+    let name: str = part(ic_str_view(source,sb[i]),sa[a],sb[i])
+    let member: str = sx[i]
+    if (fold_eq(member,"include_router") || (a == i ? fold_eq(name,"fastapi") || fold_eq(name,"apirouter") || fold_eq(name,"depends") : fold_eq(member,"dependency_overrides"))) {
+      syntax_risk("fastapi-runtime-wiring",150,graph_phrase("FastAPI runtime wiring call ",name,"",""),a,b)
+    } else if (a == i ? fold_eq(name,"celery") || fold_eq(name,"shared_task") : fold_eq(member,"task") || fold_eq(member,"send_task") || fold_eq(member,"delay") || fold_eq(member,"apply_async")) {
+      syntax_risk("celery-runtime-wiring",150,graph_phrase("background task call ",name,"",""),a,b)
+    } else if (fold_eq(member,"model_validate") || fold_eq(member,"model_dump") || (a == i && (fold_eq(name,"basemodel") || fold_eq(name,"field")))) {
+      syntax_risk("pydantic-runtime-wiring",120,graph_phrase("Pydantic call ",name,"",""),a,b)
+    } else if (a == i ? fold_eq(name,"column") || fold_eq(name,"mapped_column") || fold_eq(name,"relationship") || fold_eq(name,"select") || fold_eq(name,"session") : fold_eq(member,"execute") || fold_eq(member,"scalars") || fold_eq(member,"commit")) {
+      syntax_risk("sqlalchemy-runtime-wiring",150,graph_phrase("SQLAlchemy call ",name,"",""),a,b)
+    }
+  }
+}

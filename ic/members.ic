@@ -1,0 +1,481 @@
+// Index direct members only. Owner tokens are local to this source file.
+// A method never creates a bare module binding, even when its owner is public.
+@static let member_owner, member_class, member_receiver, member_caller: i32[65552] = {0}
+member_mod(s: str) -> i32 = {
+  same(s,"async") || same(s,"get") || same(s,"set") || same(s,"public") || same(s,"protected") || same(s,"private") || same(s,"static") || same(s,"abstract") || same(s,"override") || same(s,"*")
+}
+member_symbol(id: i32,i: i32,owner: i32,start: i32,end: i32,tag: str,public: i32) -> void = {
+  if (end < start) { return }
+  let name: str = sx[i]
+  let qualified: str = owner ? graph_copy(graph_phrase(sx[owner],".",name,"")) : name
+  let category: str = same(source_language(paths[id]),"python") ? decl_kind[0] : "method"
+  let key: str = graph_id(tag,paths[id],qualified,category,"",unit_start[start])
+  ev_lo[0] = unit_start[start]; ev_hi[0] = unit_end[end]
+  ev_line[0] = sl[start]; ev_last[0] = sl[end]
+  exported_decl[0] = public; direct_declaration[0] = 0
+  graph_symbol(id,name,qualified,category,key,0,same(tag,"symbol"))
+}
+member_scope(id: i32,i: i32,n: i32) -> void = {
+  let scope: i32 = outer_scope[i]
+  if (scope == 0 || same(sx[scope],"{") == 0 || pair_at[scope] <= i) { return }
+  let owner: i32 = member_owner[scope]
+  let kind: i32 = member_class[scope]
+  let prev: str = sx[scope-1]
+  // Distinguish anonymous objects and structural types from statement blocks.
+  if (kind == 0 && owner == 0 && same(prev,"=") == 0 && same(prev,"return") == 0 && same(prev,"(") == 0 && same(prev,",") == 0 && same(prev,"[") == 0 && same(prev,":") == 0 && same(prev,"<") == 0) { return }
+  if (kind == 0 && owner == 0 && same(prev,":") && (same(sx[i],"if") || same(sx[i],"for") || same(sx[i],"while") || same(sx[i],"switch") || same(sx[i],"catch"))) { return }
+  let start: i32 = i
+  while (start > scope+1 && member_mod(sx[start-1])) { start -= 1 }
+  if (start != scope+1 && same(sx[start-1],",") == 0 && same(sx[start-1],";") == 0 && same(sx[start-1],"}") == 0 && (kind == 0 || sl[start-1] == sl[start])) { return }
+  let stop: i32 = pair_at[scope]
+  let open: i32 = same(sx[i+1],"?") ? i+2 : i+1
+  let property: i32 = same(sx[open],":")
+  let body: i32 = 0
+  let last: i32 = 0
+  let close: i32 = 0
+  if (property) {
+    if (owner == 0 || kind || same(sx[stop+1],"as")) { return }
+    body = sem_arrow_value(open+1,stop)
+    if (body == 0) { return }
+    last = sem_arrow_end(body,stop)
+  } else {
+    if (same(sx[open],"<")) { open = sem_type_args(open,stop) }
+    if (same(sx[open],"(") == 0 || pair_at[open] <= open) { return }
+    close = pair_at[open]
+    let j: i32 = close+1
+    if (same(sx[j],":")) {
+      j += 1
+      while (j < stop && j-close < 512 && same(sx[j],";") == 0 && same(sx[j],",") == 0) {
+        if (same(sx[j],"{") && j != close+2 && same(sx[j-1],"<") == 0 && same(sx[j-1],"|") == 0) { break }
+        if (sl[j] > sl[j-1] && sem_word(sx[j]) && same(sx[j+1],"(")) { break }
+        j = pair_at[j] > j ? pair_at[j]+1 : j+1
+      }
+    }
+    if (same(sx[j],"{") && pair_at[j] > j) { body = j; last = pair_at[j] }
+    else if (kind == 2 || (kind == 0 && owner == 0 && same(sx[close+1],":"))) { last = j-1 }
+    else {
+      if (kind == 1 && (same(sx[j],";") || (sl[j] > sl[j-1] && same(sx[close+1],":")))) {
+        ignore_at[i] = 1
+        if (graph_phase[0] == 1) { overload_record(id,i,open,close,j) }
+      }
+      return
+    }
+  }
+  if (last >= stop || last < i) { return }
+  ignore_at[i] = 1
+  if (graph_phase[0] == 1) {
+    let public: i32 = owner && (same(sx[owner-2],"export") || (same(sx[owner-2],"default") && same(sx[owner-3],"export")))
+    if (property == 0) {
+      member_symbol(id,i,kind == 1 ? owner : 0,start,last,"symbol",kind == 1 && public && same(sx[i],"constructor") == 0)
+      if (kind == 1) {
+        let fn: i32 = graph_symbols[0]
+        if (body == close+3 && same(sx[close+1],":") && generic_parameter(open,sx[close+2]) == 0 && (owner == 0 || same(sx[owner+1],"<") == 0 || same(sx[owner+2],sx[close+2]) == 0)) { result_ref[fn] = type_ref(id,close+2) }
+        dispatch_factory(id,fn,i,start,body,last)
+        if (open > i+1) { generic_declaration(fn,i,open,body,last) }
+        else if (owner) { generic_field(fn,owner,close,body,last) }
+        graph_receiver[fn] = 1
+        for j in start..i { if (same(sx[j],"static")) { graph_receiver[graph_symbols[0]] = 2 } }
+      }
+    }
+    if (kind == 2) {
+      let end: i32 = same(sx[last+1],";") || same(sx[last+1],",") ? last+1 : last
+      signature_save(id,i,owner,start,end,public)
+    } else if (owner && kind == 0) { member_symbol(id,i,owner,start,last,"ts-symbol",public) }
+    return
+  }
+  if (body == 0) { return }
+  if (owner) {
+    member_receiver[i] = owner
+  }
+  // A returned object may have many unrelated siblings with the
+  // same method name. Its declaration span identifies the caller.
+  if (kind == 0 && property == 0) { member_caller[i] = graph_at(id,sx[i],start,1) }
+  caller_at[body] = i
+  if (same(sx[body],"{") == 0) { for k in body..last+1 { caller_at[k] = i } }
+  if (close) {
+    caller_at[open] = i
+    for k in open+1..close {
+      if (outer_scope[k] == open && (k == open+1 || same(sx[k-1],","))) {
+        ignore_at[k] = 1; sem_bind(sx[k],"",-1,k,last+1)
+      }
+    }
+  }
+}
+
+// A type parameter on the class or an enclosing function can hide an
+// imported interface. It is not evidence of an implementation.
+contract_shadowed(scope: i32,name: str) -> i32 = {
+  let block: i32 = scope
+  while (block) {
+    sem_steps[0] += 1
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return 1 }
+    let token: i32 = member_class[block] ? member_owner[block] : caller_at[block]
+    if (token && token < block) {
+      let start: i32 = token+1
+      if (same(sx[start],"=")) {
+        start += 1
+        if (same(sx[start],"async")) { start += 1 }
+      }
+      if (same(sx[start],"<")) {
+        let end: i32 = sem_angle_end(start,block,0)
+        if (end == start || generic_parameter(end,name)) { return 1 }
+      }
+    }
+    block = outer_scope[block]
+  }
+  0
+}
+
+// A method on an explicitly typed object or implementing class is a
+// dependency of the interface even if there are no calls to that method.
+// Resolve after all local bindings exist. Never link by spelling alone.
+member_contract(id: i32,i: i32) -> void = {
+  let owner: i32 = member_receiver[i]
+  let scope: i32 = outer_scope[i]
+  let object: i32 = member_class[scope] == 0
+  if (object && (scope != owner+4 || same(sx[owner+1],":") == 0 || same(sx[owner+3],"=") == 0)) { return }
+  if (object == 0 && (member_class[scope] != 1 || scope-owner > 256 || same(sx[i],"constructor"))) { return }
+  let start: i32 = i
+  while (start > scope+1 && member_mod(sx[start-1])) {
+    start -= 1
+    if (same(sx[start],"async") == 0 && same(sx[start],"public") == 0 && same(sx[start],"override") == 0) { return }
+  }
+  let stop: i32 = object ? owner+3 : scope
+  for j in owner+2..stop {
+    if (object == 0 && heritage[j] != 2) { continue }
+    if (sem_word(sx[j]) == 0 || same(sx[j+1],".")) { continue }
+    let slot: i32 = dispatch_type(id,j,0)
+    if (slot == 0 || graph_type[slot] == 0 || type_alias[slot]) { continue }
+    if (contract_shadowed(scope,sx[j])) { continue }
+    let file: i32 = graph_owner[slot]
+    signature_use(id,sx[i],file,graph_name[slot])
+    let target: i32 = graph_lookup(file,graph_phrase(graph_name[slot],".",sx[i],""),0)
+    if (target == 0 || signature_method[target] == 0) { continue }
+    let impl: i32 = graph_at(id,graph_phrase(sx[owner],".",sx[i],""),start,0)
+    if (impl && impl != target) { graph_write_usage(id,target,"METHOD_IMPLEMENTATION",i,i,impl,graph_name[target]) }
+  }
+}
+
+// A union may contain several object types. A variable initializer may
+// contain nested calls, arrays and object literals over many lines.
+graph_declaration_end(i: i32,n: i32,variable: i32) -> i32 = {
+  let j: i32 = i+1
+  let angle: i32 = 0
+  while (j < n && sem_steps[0] < 1000000) {
+    sem_steps[0] += 1
+    if (same(sx[j],";")) { return variable ? j-1 : j }
+    if (pair_at[j] && pair_at[j] < j) { break }
+    if (variable && angle == 0 && same(sx[j],",")) { break }
+    if (same(sx[j],"<")) { angle += 1 }
+    if (same(sx[j],">") && angle && same(sx[j-1],"=") == 0) { angle -= 1 }
+    if (sl[j] > sl[j-1] && (same(sx[j],"export") || same(sx[j],"const") || same(sx[j],"type") || same(sx[j],"function") || same(sx[j],"interface") || same(sx[j],"class"))) { break }
+    j = pair_at[j] > j ? pair_at[j]+1 : j+1
+  }
+  j-1
+}
+
+// Interface signatures have a syntax entry. Materialize the qualified
+// view lazily where member access is visible in the declaring module or
+// its importers. This candidate alone never establishes a call edge.
+@static let signature_method: i32[65537] = {0}
+@static let signature_count: i32[1] = {0}
+@static let signature_head: i32[4096] = {0}
+@static let signature_import: i32[65536] = {0}
+@static let signature_name, signature_owner: str[65537] = {""}
+@static let signature_next, signature_file, signature_public, signature_lo, signature_hi, signature_first, signature_last: i32[65537] = {0}
+signature_save(id: i32,i: i32,owner: i32,start: i32,end: i32,public: i32) -> void = {
+  if (signature_count[0] == 65536) { graph_failed[0] = 1; return }
+  signature_count[0] += 1
+  let k: i32 = signature_count[0]
+  let h: i32 = sem_slot(sx[i])
+  signature_name[k] = graph_copy(sx[i]); signature_owner[k] = graph_copy(sx[owner])
+  signature_next[k] = signature_head[h]; signature_head[h] = k
+  signature_file[k] = id; signature_public[k] = public
+  signature_lo[k] = unit_start[start]; signature_hi[k] = unit_end[end]
+  signature_first[k] = sl[start]; signature_last[k] = sl[end]
+}
+signature_use(id: i32,name: str,to: i32,owner: str) -> void = {
+  let h: i32 = sem_slot(name)
+  let k: i32 = signature_head[h]
+  let prev: i32 = 0
+  while (k) {
+    sem_steps[0] += 1
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+    let file: i32 = signature_file[k]
+    let visible: i32 = to >= 0 ? file == to && same(signature_owner[k],owner) : (file == id || (signature_public[k] && signature_import[file] == id+1))
+    if (visible && same(signature_name[k],name)) {
+      let qualified: str = graph_copy(graph_phrase(signature_owner[k],".",name,""))
+      let key: str = graph_id("ts-semantic-symbol",paths[file],qualified,"method","",signature_lo[k])
+      ev_lo[0] = signature_lo[k]; ev_hi[0] = signature_hi[k]
+      ev_line[0] = signature_first[k]; ev_last[0] = signature_last[k]
+      exported_decl[0] = signature_public[k]; direct_declaration[0] = 0
+      let before: i32 = graph_symbols[0]
+      graph_symbol(file,name,qualified,"method",key,0,0)
+      if (graph_symbols[0] > before) { signature_method[graph_symbols[0]] = 1 }
+      if (prev) { signature_next[prev] = signature_next[k] } else { signature_head[h] = signature_next[k] }
+    } else { prev = k }
+    k = signature_next[k]
+  }
+}
+
+// Only lexical evidence can select a receiver. A shadowing parameter with
+// no type must never fall through to a similarly named imported object.
+@static let receiver_decl: i32[8193] = {0}
+// Type tokens and scope bounds are valid only in this file's use pass.
+@static let property_type: i32[8193] = {0}
+annotation(i: i32) -> i32 = {
+  if (i == 0) { return 0 }
+  let colon: i32 = same(sx[i+1],"?") ? i+2 : i+1
+  if (same(sx[colon],":") == 0) { return 0 }
+  let t: i32 = colon+1
+  if (same(sx[t],"{")) { return t }
+  if (sem_word(sx[t]) == 0 || same(sx[t+1],".") || same(sx[t+1],"&")) { return 0 }
+  if (same(sx[t+1],"|") && ((same(sx[t+2],"undefined") == 0 && same(sx[t+2],"null") == 0) || same(sx[t+3],"|"))) { return 0 }
+  t
+}
+property_annotation(t: i32,key: str) -> i32 = {
+  if (t == 0) { return 0 }
+  let open: i32 = t
+  if (same(sx[t],"{") == 0) {
+    let b: i32 = sem_lookup(t)
+    if (b == 0 || receiver_decl[b] == 0) { return 0 }
+    open = receiver_decl[b]+1
+    if (same(sx[open],"=")) { open += 1 }
+  }
+  if (same(sx[open],"{") == 0) { return 0 }
+  let j: i32 = open+1
+  while (j < pair_at[open] && sem_steps[0] < 1000000) {
+    sem_steps[0] += 1
+    if (same(sx[j],key) && (j == open+1 || same(sx[j-1],";") || same(sx[j-1],",") || same(sx[j-1],"readonly"))) { return annotation(j) }
+    j = pair_at[j] > j ? pair_at[j]+1 : j+1
+  }
+  0
+}
+member_bindings(n: i32) -> void = {
+  for j in 5..n {
+    if (same(sx[j],"{") == 0 || pair_at[j] <= j) { continue }
+    let close: i32 = pair_at[j]
+    let scope: i32 = outer_scope[j]
+    let stop: i32 = scope ? pair_at[scope] : n
+    let t: i32 = 0
+    // A conditional expression also has a closing brace followed by
+    // a colon. Only a parameter can introduce a destructuring binding.
+    if (scope && same(sx[scope],"(") && (j == scope+1 || same(sx[j-1],",")) && same(sx[close+1],":")) {
+      t = annotation(close)
+      let body: i32 = pair_at[scope]+1
+      while (body < n && body-pair_at[scope] < 128 && same(sx[body],"{") == 0 && same(sx[body],";") == 0) { body += 1 }
+      if (body >= n || same(sx[body],"{") == 0) { continue }
+      stop = pair_at[body]+1
+    } else if (same(sx[j-1],"const") && same(sx[close+1],"=") && sem_word(sx[close+2])) {
+      let b: i32 = sem_lookup(close+2)
+      if (b) {
+        t = annotation(receiver_decl[b])
+        if (t && param_number[receiver_decl[b]] && alias_end(close+3,n)) { callback_pattern[b] = j }
+      }
+    }
+    if (t == 0) { continue }
+    for k in j+1..close {
+      if (outer_scope[k] != j || sem_word(sx[k]) == 0 || (k != j+1 && same(sx[k-1],",") == 0)) { continue }
+      let local: i32 = same(sx[k+1],":") ? k+2 : k
+      let before: i32 = bind_n[0]
+      sem_bind(sx[local],"",-1,j,stop)
+      if (bind_n[0] > before) { property_type[bind_n[0]] = property_annotation(t,sx[k]) }
+    }
+  }
+}
+// Resolve methods in anonymous structural element types by the exact
+// declaration span. Bare names stay invisible to lexical lookups.
+structural_method(id: i32,t: i32,name: str) -> i32 = {
+  let k: i32 = graph_head[graph_bucket(id,name)]
+  let target: i32 = 0
+  while (k && sem_steps[0] < 1000000) {
+    sem_steps[0] += 1
+    if (graph_owner[k] == id && ic_str_len(graph_name[k]) == 0 && graph_lo[k] > unit_start[t] && graph_hi[k] <= unit_end[pair_at[t]]) {
+      let j: i32 = t+1
+      while (j < pair_at[t] && unit_start[j] < graph_lo[k]) { j = pair_at[j] > j ? pair_at[j]+1 : j+1 }
+      if (unit_start[j] == graph_lo[k] && same(sx[j],name)) {
+        if (target) { return 0 }
+        target = k
+      }
+    }
+    k = graph_next[k]
+  }
+  target
+}
+member_factory(id: i32,token: i32) -> i32 = {
+  let binding: i32 = sem_lookup(token)
+  if (binding == 0 || binding_to[binding] < 0) { return 0 }
+  let file: i32 = binding_to[binding]
+  file == id ? graph_bound(id,bound_name[binding],token) : graph_resolve(file,bound_name[binding],0)
+}
+// Direct reads of Map<K, V> fields and iteration over their values
+// select V. Search only the enclosing class, skipping nested bodies.
+map_value(parent: i32,key: str) -> i32 = {
+  if (parent == 0) { return 0 }
+  let scope: i32 = outer_scope[parent]
+  if (member_class[scope] != 1) { return 0 }
+  let j: i32 = scope+1
+  while (j < pair_at[scope] && sem_steps[0] < 1000000) {
+    sem_steps[0] += 1
+    if (same(sx[j],key) && same(sx[j+1],"=") && same(sx[j+2],"new") && same(sx[j+3],"Map") && same(sx[j+4],"<") && same(sx[j+6],",") && sem_word(sx[j+7]) && same(sx[j+8],">")) { return j+7 }
+    j = pair_at[j] > j ? pair_at[j]+1 : j+1
+  }
+  0
+}
+// Track the first typed callback parameter in a function's object
+// argument. Resolve the receiving call through the existing import table.
+@static let callback_key, callback_type: str[65537] = {""}
+member_callback(fn: i32,open: i32,close: i32) -> void = {
+  let shape: i32 = open+3
+  if (shape >= close || same(sx[open+2],":") == 0 || same(sx[shape],"{") == 0) { return }
+  let k: i32 = shape+1
+  while (k < pair_at[shape] && sem_steps[0] < 1000000) {
+    sem_steps[0] += 1
+    if (sem_word(sx[k]) && same(sx[k+1],":") && same(sx[k+2],"(") && same(sx[k+4],":") && sem_word(sx[k+5]) && (same(sx[k+6],")") || same(sx[k+6],",")) && same(sx[pair_at[k+2]+1],"=")) {
+      // Primitive callbacks cannot own repository methods.
+      if (same(sx[k+5],"number") || same(sx[k+5],"string") || same(sx[k+5],"boolean") || same(sx[k+5],"unknown") || same(sx[k+5],"any")) { k += 1; continue }
+      if (ic_str_len(callback_key[fn])) { callback_key[fn] = ""; return }
+      callback_key[fn] = graph_copy(sx[k]); callback_type[fn] = graph_copy(sx[k+5])
+    }
+    k = pair_at[k] > k ? pair_at[k]+1 : k+1
+  }
+}
+callback_owner(id: i32,decl: i32) -> i32 = {
+  let open: i32 = outer_scope[decl]
+  if (open < 7 || decl != open+1 || same(sx[open],"(") == 0 || same(sx[pair_at[open]+1],"=") == 0 || same(sx[pair_at[open]+2],">") == 0) { return 0 }
+  let colon: i32 = same(sx[open-1],"async") ? open-2 : open-1
+  let shape: i32 = outer_scope[open]
+  if (same(sx[colon],":") == 0 || shape < 6 || same(sx[shape],"{") == 0 || same(sx[shape-1],"(") == 0) { return 0 }
+  let fn: i32 = member_factory(id,shape-2)
+  fn && same(callback_key[fn],sx[colon-1]) ? fn : 0
+}
+member_use(id: i32,i: i32,b: i32,n: i32) -> void = {
+  let prop_at: i32 = same(sx[i+1],"?") ? i+3 : i+2
+  if (prop_at >= n || same(sx[prop_at-1],".") == 0 || sem_word(sx[prop_at]) == 0) { return }
+  let name: str = sx[prop_at]
+  let target_slot: i32 = 0
+  let instance: i32 = 0
+  let to: i32 = -1
+  let owner: str = ""
+  if (same(sx[i],"this")) {
+    let parent: i32 = member_receiver[caller_at[i]]
+    if (parent) { owner = sx[parent]; to = id }
+  } else if (b) {
+    let decl: i32 = receiver_decl[b]
+    let type_at: i32 = property_type[b] ? property_type[b] : annotation(decl)
+    if (decl && same(sx[decl+1],"=") && same(sx[decl+2],"new") && same(sx[decl+3],"AsyncLocalStorage") && same(sx[decl+4],"<") && same(sx[decl+6],">") && same(name,"getStore") && same(sx[prop_at+1],"(") && same(sx[prop_at+2],")")) {
+      let dot: i32 = same(sx[prop_at+3],"?") ? prop_at+4 : prop_at+3
+      if (same(sx[dot],".") == 0 || sem_word(sx[dot+1]) == 0) { return }
+      type_at = decl+5; prop_at = dot+1; name = sx[prop_at]
+    }
+    if (type_at && same(sx[prop_at+1],".") && sem_word(sx[prop_at+2])) {
+      type_at = property_annotation(type_at,name)
+      if (type_at == 0) { return }
+      prop_at += 2; name = sx[prop_at]
+    }
+    if (decl && type_at == 0) {
+      if (same(sx[decl+2],"this") && same(sx[decl+3],".") && same(sx[decl+5],".") && same(sx[decl+7],"(") && ((same(sx[decl+1],"of") && same(sx[decl+6],"values")) || (same(sx[decl+1],"=") && same(sx[decl+6],"get")))) {
+        type_at = map_value(caller_at[i],sx[decl+4])
+      } else if (same(sx[decl+1],"=") && same(sx[decl+2],"new") && sem_word(sx[decl+3])) {
+        let open: i32 = decl+4
+        if (same(sx[open],"<")) { open = sem_type_args(open,n) }
+        if (same(sx[open],"(") && pair_at[open] > open) { open = pair_at[open]+1 }
+        if (alias_end(open,n) == 0) { return }
+        type_at = decl+3
+      }
+      else if (same(sx[decl+1],"of") && sem_word(sx[decl+2])) {
+        let seq: i32 = sem_lookup(decl+2)
+        let list: i32 = seq ? annotation(receiver_decl[seq]) : 0
+        if (list && same(sx[list],"Array") && same(sx[list+1],"<")) { type_at = list+2 }
+        else if (list && same(sx[list+1],"[") && same(sx[list+2],"]")) { type_at = list }
+      } else if (same(sx[decl+1],"=") && sem_word(sx[decl+2]) && same(sx[decl+3],".") && sem_word(sx[decl+4]) && same(sx[decl+5],"(") == 0) {
+        let base: i32 = sem_lookup(decl+2)
+        if (base) { type_at = property_annotation(annotation(receiver_decl[base]),sx[decl+4]) }
+      }
+    } else if (type_at && same(sx[type_at+1],"[")) { return }
+    if (decl && same(sx[decl+1],"=") && same(sx[decl+2],"{")) { to = id; owner = sx[decl] }
+    if (type_at == 0 && decl && binding_to[b] < 0) {
+      let fn: i32 = callback_owner(id,decl)
+      if (fn) { instance = 1; to = graph_owner[fn]; owner = callback_type[fn] }
+    }
+    if (type_at) { instance = 1 }
+    if (type_at && same(sx[type_at],"{")) {
+      target_slot = structural_method(id,type_at,name)
+      if (target_slot == 0) { return }
+      b = 0
+    } else if (type_at) { b = sem_lookup(type_at) }
+    if (b && type_at && graph_type_binding[b]) {
+      if (same(sx[type_at-1],"new")) { return }
+      let t: i32 = graph_type_binding[b]
+      to = graph_owner[t]; owner = graph_name[t]
+    } else if (b && binding_to[b] >= 0 && same(bound_name[b],"*") == 0) {
+      to = binding_to[b]; owner = bound_name[b]
+      if (to != id) {
+        let t: i32 = graph_resolve(to,owner,type_at != 0)
+        if (t) { to = graph_owner[t]; owner = graph_name[t] }
+      }
+    }
+  }
+  // Follow a named factory's explicit return annotation, including
+  // imported aliases and awaited Promise<T>. Never guess from a name.
+  if (b && receiver_decl[b] && same(sx[receiver_decl[b]+1],"=")) {
+    let init: i32 = receiver_decl[b]+2
+    let awaited: i32 = same(sx[init],"await")
+    init += awaited
+    if (sem_word(sx[init]) && same(sx[init+1],"(") && pair_at[init+1]) {
+      let factory: i32 = member_factory(id,init)
+      if (overload_head[factory] || alias_end(pair_at[init+1]+1,n) == 0) { return }
+      if (factory && (awaited || graph_async[factory] == 0) && ic_str_len(graph_result[factory])) {
+        instance = 1; to = graph_owner[factory]; owner = graph_result[factory]
+        if (to == id && same(sx[prop_at+1],".") && sem_word(sx[prop_at+2])) {
+          let shape: i32 = graph_lookup(id,owner,0)
+          if (shape == 0) { return }
+          let j: i32 = 4
+          while (j < n && unit_start[j] < graph_lo[shape] && sem_steps[0] < 1000000) { j += 1; sem_steps[0] += 1 }
+          if (j >= n || same(sx[j],"interface") == 0) { return }
+          let field_type: i32 = property_annotation(j+1,name)
+          if (field_type == 0 || same(sx[field_type],"ReturnType") == 0 || same(sx[field_type+2],"typeof") == 0) { return }
+          let make: i32 = member_factory(id,field_type+3)
+          if (make == 0 || graph_async[make]) { return }
+          owner = graph_result[make]; to = graph_owner[make]
+          prop_at += 2; name = sx[prop_at]
+        }
+      }
+    }
+  }
+  signature_use(id,name,to,owner)
+  if (target_slot == 0 && (to < 0 || ic_str_len(owner) == 0)) { return }
+  let call: i32 = prop_at+1
+  if (same(sx[call],"?") && same(sx[call+1],".")) { call += 2 }
+  if (same(sx[call],"<")) { call = sem_type_args(call,n) }
+  let invoke: i32 = same(sx[call],"(") && pair_at[call] > call
+  let target: str = target_slot ? name : graph_phrase(owner,".",name,"")
+  if (target_slot == 0) {
+    target_slot = graph_lookup(to,target,id != to)
+    if (target_slot == 0) { return }
+    if (graph_receiver[target_slot] && same(sx[i],"this") == 0 && graph_receiver[target_slot] != (instance ? 1 : 2)) { return }
+    target = graph_name[target_slot]
+  }
+  graph_usage(id,target_slot,invoke ? "CALLS" : "REFERENCES",i,invoke ? pair_at[call] : prop_at,sx[caller_at[i]],target)
+}
+
+
+// Mark each actual base. Generic constraints and nested type arguments
+// are references, even when their spelling also includes "extends".
+@static let heritage: i32[65552] = {0}
+member_heritage(name: i32,body: i32) -> void = {
+  let relation: i32 = 0
+  let angle: i32 = 0
+  for k in name+1..body {
+    if (outer_scope[k] != outer_scope[name]) { continue }
+    if (same(sx[k],"<")) { angle += 1 }
+    if (angle) {
+      if (same(sx[k],">") && same(sx[k-1],"=") == 0) { angle -= 1 }
+      continue
+    }
+    if (same(sx[k],"extends")) { relation = 1 }
+    else if (same(sx[k],"implements")) { relation = 2 }
+    else if (same(sx[k],",") == 0) { continue }
+    if (relation && k+1 < body && sem_word(sx[k+1])) { heritage[k+1] = relation }
+  }
+}

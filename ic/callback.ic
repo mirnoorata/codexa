@@ -1,0 +1,169 @@
+// Recognize an exported factory returning a local callback by shorthand,
+// and an exported consumer typed with the same indexed property. A type
+// annotation alone is insufficient. Wait for an importer to pass the value.
+@static let factory_name, consumer_name: str[1] = {""}
+@static let factory_slot, pending_calls: i32[1] = {0}
+@static let pending_lo, pending_hi, pending_line, pending_last: i32[64] = {0}
+factory_origin(n: i32,focus: str) -> void = {
+  let factory: i32 = 0
+  let shape: str = ""
+  for i in 6..n {
+    if (same(sx[i],focus) == 0 || same(sx[i-1],"const") == 0 || sem_arrow(i,n) == 0) { continue }
+    let body: i32 = outer_scope[i]
+    let owner: i32 = caller_at[body]
+    if (owner < 6 || same(sx[owner-2],"export") == 0 || same(sx[owner-1],"function") == 0 || body < owner+5 || same(sx[body-2],":") == 0) { continue }
+    if (same(sx[body-3],")") == 0 || sem_word(sx[body-1]) == 0 || factory) { return }
+    factory = owner; shape = sx[body-1]
+  }
+  if (factory == 0) { return }
+  let returned: i32 = 0
+  let parameter: i32 = 0
+  let consumer: i32 = 0
+  for i in 6..n {
+    let scope: i32 = outer_scope[i]
+    if (scope >= 5 && same(sx[i],focus) && same(sx[scope-1],"return") && same(sx[scope],"{") && caller_at[outer_scope[scope]] == factory) {
+      if ((same(sx[i-1],",") || scope+1 == i) && (same(sx[i+1],",") || pair_at[scope] == i+1)) {
+        // Reject spreads and computed properties which can replace the field.
+        for j in scope+1..pair_at[scope] {
+          if (sem_word(sx[j]) == 0 && same(sx[j],",") == 0) { return }
+        }
+        if (returned) { return }
+        returned = 1
+      }
+    }
+    if (param_number[i] == 0 || scope < 7 || same(sx[scope-3],"export") == 0 || same(sx[scope-2],"function") == 0) { continue }
+    if (same(sx[i+1],":") == 0 || same(sx[i+2],shape) == 0 || same(sx[i+3],"[") == 0 || same(sx[i+5],"]") == 0) { continue }
+    let key: str = sx[i+4]
+    if ((byte_at(key,0) != 34 && byte_at(key,0) != 39) || same(part(key,1,ic_str_len(key)-1),focus) == 0) { continue }
+    if (consumer) { return }
+    consumer = scope-1; parameter = i
+  }
+  if (returned == 0 || consumer == 0) { return }
+  let binding: i32 = sem_lookup(parameter)
+  if (binding == 0 || binding_start[binding] != parameter || binding_to[binding] != -1) { return }
+  factory_name[0] = sem_copy(sx[factory]); consumer_name[0] = sem_copy(sx[consumer])
+  factory_slot[0] = param_number[parameter]
+  for i in parameter+1..binding_end[binding] {
+    if (same(sx[i],sx[parameter]) == 0 || same(sx[i-1],".") || same(sx[i+1],"(") == 0 || sem_lookup(i) != binding) { continue }
+    let end: i32 = pair_at[i+1]
+    if (end <= i || pending_calls[0] >= 64) { incomplete[0] = 1; return }
+    let k: i32 = pending_calls[0]
+    pending_lo[k] = unit_start[i]; pending_hi[k] = unit_end[end]
+    pending_line[k] = sl[i]; pending_last[k] = sl[end]
+    pending_calls[0] += 1
+  }
+}
+factory_importer(n: i32,origin: i32,focus: str) -> void = {
+  let property: i32 = 0
+  let owner: i32 = 0
+  for i in 6..n {
+    if (same(sx[i],focus) == 0) { continue }
+    let scope: i32 = outer_scope[i]
+    if (scope < 6) { continue }
+    let end: i32 = pair_at[scope]
+    if (same(sx[scope],"{") && same(sx[scope-1],"const") && end > i && same(sx[end+1],"=")) {
+      if (property || (i != scope+1 && same(sx[i-1],",") == 0) || (i+1 != end && same(sx[i+1],",") == 0)) { return }
+      let obj: i32 = end+2
+      let var: i32 = sem_lookup(obj)
+      if (var == 0 || same(sx[obj+1],";") == 0) { continue }
+      for j in 6..scope {
+        sem_steps[0] += 1
+        if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+        if (same(sx[j-1],"const") == 0 || same(sx[j+1],"=") == 0 || same(sx[j+3],"(") == 0 || sem_lookup(j) != var || outer_scope[j] != outer_scope[scope]) { continue }
+        let close: i32 = pair_at[j+3]
+        if (close <= j+3 || close >= scope || same(sx[close+1],";") == 0) { continue }
+        let factory: i32 = sem_lookup(j+2)
+        if (factory && binding_to[factory] == origin && same(bound_name[factory],factory_name[0])) {
+          property = i; owner = outer_scope[scope]
+        }
+      }
+    }
+    if (property == 0 || property == i || same(sx[scope],"(") == 0 || sem_lookup(i) || same(sx[scope-2],".")) { continue }
+    if (i != scope+1 && same(sx[i-1],",") == 0) { continue }
+    if (i+1 != end && same(sx[i+1],",") == 0) { continue }
+    let callee: i32 = sem_lookup(scope-1)
+    if (callee == 0 || binding_to[callee] != origin || same(bound_name[callee],consumer_name[0]) == 0) { continue }
+    let parent: i32 = outer_scope[scope]
+    while (parent > owner) {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      parent = outer_scope[parent]
+    }
+    if (parent != owner) { continue }
+    let slot: i32 = 1
+    for j in scope+1..i {
+      sem_steps[0] += 1
+      if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+      if (outer_scope[j] == scope && same(sx[j],",")) { slot += 1 }
+      if (outer_scope[j] == scope && same(sx[j],".") && same(sx[j+1],".")) { return }
+    }
+    if (slot != factory_slot[0]) { continue }
+    if (graph_phase[0] == 2) { factory_confirmed[0] = 1; return }
+    for k in 0..pending_calls[0] {
+      sem_record(origin,origin,"CALLS",pending_lo[k],pending_hi[k],pending_line[k],pending_last[k],consumer_name[0],focus)
+    }
+    pending_calls[0] = 0
+    return
+  }
+}
+
+// Carry typed factory candidates across the two graph passes. Neither
+// source order nor an indexed-access type alone establishes the edge.
+@static let factory_present: i32[65536] = {0}
+@static let factory_binding_name: str[65537] = {""}
+@static let factory_binding_lo, factory_binding_hi, factory_binding_line: i32[65537] = {0}
+@static let factory_target, factory_position, factory_begin, factory_end: i32[65537] = {0}
+@static let factory_count, factory_confirmed: i32[1] = {0}
+@static let factory_lo, factory_hi, factory_line, factory_last: i32[65536] = {0}
+graph_factories(id: i32,n: i32) -> void = {
+  for i in 6..n {
+    if (param_number[i] == 0 || same(sx[i+1],":") == 0 || same(sx[i+3],"[") == 0 || same(sx[i+5],"]") == 0) { continue }
+    let field: str = literal_member(sx[i+4])
+    let target: i32 = graph_lookup(id,field,0)
+    if (target == 0 || graph_parent[target] == 0) { continue }
+    sem_steps[0] += n
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+    pending_calls[0] = 0
+    factory_origin(n,field)
+    if (pending_calls[0] == 0) { continue }
+    let consumer: i32 = graph_lookup(id,consumer_name[0],1)
+    if (consumer == 0 || graph_lookup(id,factory_name[0],1) != graph_parent[target]) { continue }
+    if (factory_count[0]+pending_calls[0] > 65536) { graph_failed[0] = 1; return }
+    if (factory_target[consumer]) { factory_target[consumer] = -1; continue }
+    factory_binding_name[consumer] = graph_copy(sx[i])
+    factory_binding_lo[consumer] = unit_start[i]; factory_binding_hi[consumer] = unit_end[i]; factory_binding_line[consumer] = sl[i]
+    factory_present[id] = 1
+    factory_target[consumer] = target; factory_position[consumer] = factory_slot[0]
+    factory_begin[consumer] = factory_count[0]
+    for k in 0..pending_calls[0] {
+      let r: i32 = factory_count[0]
+      factory_lo[r] = pending_lo[k]; factory_hi[r] = pending_hi[k]
+      factory_line[r] = pending_line[k]; factory_last[r] = pending_last[k]
+      factory_count[0] += 1
+    }
+    factory_end[consumer] = factory_count[0]
+  }
+  pending_calls[0] = 0
+}
+graph_factory_calls(id: i32,n: i32) -> void = {
+  for b in 1..bind_n[0]+1 {
+    let origin: i32 = binding_to[b]
+    if (origin < 0 || origin == id || factory_present[origin] == 0 || graph_type_binding[b]) { continue }
+    let consumer: i32 = graph_lookup(origin,bound_name[b],1)
+    let t: i32 = factory_target[consumer]
+    if (t <= 0) { continue }
+    sem_steps[0] += n
+    if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+    factory_name[0] = graph_name[graph_parent[t]]; consumer_name[0] = graph_name[consumer]
+    factory_slot[0] = factory_position[consumer]; factory_confirmed[0] = 0
+    factory_importer(n,origin,graph_name[t])
+    if (factory_confirmed[0] == 0) { continue }
+    for k in factory_begin[consumer]..factory_end[consumer] {
+      // Tokens start at 4. Stage the origin range outside the importer's tokens.
+      unit_start[1] = factory_lo[k]; unit_end[2] = factory_hi[k]
+      sl[1] = factory_line[k]; sl[2] = factory_last[k]
+      graph_write_usage(origin,t,"CALLS",1,2,consumer,graph_name[t])
+    }
+    factory_target[consumer] = 0
+  }
+}

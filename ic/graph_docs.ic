@@ -1,0 +1,138 @@
+graph_document(path: str) -> i32 = {
+  ends(path,".md") || ends(path,".mdx") || ends(path,".rst") || ends(path,".txt")
+}
+graph_language(path: str) -> str = {
+  if (graph_document(path)) { return "markdown" }
+  if (ends(path,".json")) { return "json" }
+  source_language(path)
+}
+@static let heading_title, heading_slug: u8[4096] = {0}
+graph_heading(id: i32,text: str,start: i32,end: i32,row: i32,lo: i32,hi: i32) -> void = {
+  let pos: i32 = start
+  while (pos < end && byte_at(text,pos) == 35) { pos += 1 }
+  let level: i32 = pos-start
+  if (level < 1 || level > 6 || pos >= end || space(byte_at(text,pos)) == 0) { return }
+  while (pos < end && space(byte_at(text,pos))) { pos += 1 }
+  while (end > pos && (space(byte_at(text,end-1)) || byte_at(text,end-1) == 35)) { end -= 1 }
+  let title: i32 = 0
+  let slug: i32 = 0
+  let dash: i32 = 0
+  let label_end: i32 = -1
+  let resume: i32 = 0
+  while (pos < end) {
+    let c: i32 = byte_at(text,pos)
+    pos += 1
+    if (pos-1 == label_end) { pos = resume; label_end = -1; continue }
+    if (c == 91 && label_end < 0) {
+      let close: i32 = pos+ic_byte_index(part(text,pos,end),93,0)
+      if (close > pos && close+2 < end && byte_at(text,close+1) == 40) {
+        let url: i32 = close+2+ic_byte_index(part(text,close+2,end),41,0)
+        if (url > close+2 && url < end) { label_end = close; resume = url+1; continue }
+      }
+    }
+    if (c == 96 || c == 42 || c == 95 || c == 126) { continue }
+    if (title >= 4096) { graph_failed[0] = 1; return }
+    heading_title[title] = c; title += 1
+    if (ident(c) == 0) { dash = slug > 0; continue }
+    if (dash) { heading_slug[slug] = 45; slug += 1; dash = 0 }
+    heading_slug[slug] = c >= 65 && c <= 90 ? c+32 : c
+    slug += 1
+  }
+  if (title == 0) { return }
+  let name: str = ic_str_view(heading_title,title)
+  let anchor: str = slug ? ic_str_view(heading_slug,slug) : name
+  let qualified: str = graph_copy(graph_phrase(paths[id],"#",anchor,""))
+  let key: str = graph_id("markdown-heading",paths[id],anchor,"","",lo)
+  ev_lo[0] = lo; ev_hi[0] = hi; ev_line[0] = row; ev_last[0] = row
+  heading_level[0] = level
+  exported_decl[0] = level <= 2
+  graph_symbol(id,name,qualified,"module",key,0,0)
+  unit_start[1] = lo; unit_end[1] = hi; sl[1] = row
+  graph_write_usage(id,graph_symbols[0],"REFERENCES",1,1,0,name)
+}
+graph_headings(id: i32) -> void = {
+  let n: i32 = sizes[id]
+  let end: i32 = retained_end[id]
+  let text: str = part(ic_str_view(retained,end),end-n,end)
+  let start: i32 = 0
+  let row: i32 = 1
+  let lo: i32 = 0
+  let hi: i32 = 0
+  for i in 0..n+1 {
+    let c: i32 = i == n ? 10 : byte_at(text,i)
+    if (c == 10) {
+      let cr: i32 = i > start && byte_at(text,i-1) == 13
+      if (i > start && byte_at(text,start) == 35) { graph_heading(id,text,start,i-cr,row,lo,hi-cr) }
+      start = i+1; row += 1; hi += 1; lo = hi
+    } else if (c < 128 || c >= 192) { hi += c >= 240 ? 2 : 1 }
+  }
+}
+
+// Manifests supply names, never executable commands or invented source spans.
+graph_manifest(id: i32,text: str) -> void = {
+  let path: str = paths[id]
+  let start: i32 = basename_at(path)
+  let file: str = part(path,start,ic_str_len(path))
+  if (same(file,"package.json") == 0 && same(file,"tsconfig.json") == 0) { return }
+  let doc: i32 = store_doc(text)
+  if (doc == 0 || kind_of[doc] != 123) { return }
+  direct_declaration[0] = 1; exported_decl[0] = 0; ev_line[0] = 0
+  if (same(file,"tsconfig.json")) {
+    let name: str = start ? part(path,0,start-1) : "root"
+    let qualified: str = graph_copy(graph_phrase("typescript project ",name,"",""))
+    graph_symbol(id,name,qualified,"module",graph_id("tsconfig-project",path,name,"","",-1),0,0)
+    return
+  }
+  let scripts: i32 = field(doc,"scripts")
+  if (kind_of[scripts] != 123) { return }
+  let j: i32 = scripts+1
+  while (j < after[scripts]) {
+    let name: str = value[j]
+    if (clean_text(name) && ic_str_len(name) <= 4096) {
+      let qualified: str = graph_copy(graph_phrase("npm script ",name,"",""))
+      graph_symbol(id,name,qualified,"variable",graph_id("manifest-script",path,name,"","",-1),0,0)
+      graph_write_usage(id,graph_symbols[0],"REFERENCES",0,0,0,qualified)
+      // Link to the script by name. Command bodies can contain credentials.
+      if (kind_of[j+1] == 34 && ic_str_indexof(name,"test") >= 0) {
+        write_risk(id,graph_id("manifest-risk",path,name,"","",-1),"test-command","0.5",qualified,0,0,0,0,"manifest","authoritative")
+      }
+    }
+    j = after[j+1]
+  }
+}
+
+// Only resolve local links against known repository paths. Never fetch
+// destinations. Image and fragment-only links do not imply dependencies.
+graph_links(id: i32) -> void = {
+  let n: i32 = sizes[id]
+  let end: i32 = retained_end[id]
+  let text: str = part(ic_str_view(retained,end),end-n,end)
+  let i: i32 = 0
+  while (i < n) {
+    let c: i32 = byte_at(text,i)
+    i += 1
+    if (c != 96 && c != 91) { continue }
+    if (c == 91) {
+      if (i >= 2 && byte_at(text,i-2) == 33) { continue }
+      let j: i32 = i
+      while (j < n && j-i <= 160 && byte_at(text,j) != 10 && byte_at(text,j) != 93) { j += 1 }
+      if (j == i || j+2 >= n || byte_at(text,j) != 93 || byte_at(text,j+1) != 40) { continue }
+      i = j+2
+    }
+    let stop: i32 = i
+    let close: i32 = c == 96 ? 96 : 41
+    while (stop < n && stop-i < 2048 && byte_at(text,stop) != close && space(byte_at(text,stop)) == 0) { stop += 1 }
+    if (stop == i || stop >= n || byte_at(text,stop) != close) { continue }
+    let target: str = part(text,i,stop)
+    i = stop+1
+    let fragment: i32 = ic_byte_index(target,35,0)
+    if (fragment >= 0) { target = part(target,0,fragment) }
+    let query: i32 = ic_byte_index(target,63,0)
+    if (query >= 0) { target = part(target,0,query) }
+    if (ic_byte_index(target,58,0) >= 0 || ic_byte_index(target,46,0) < 0 || begins(target,"//")) { continue }
+    let dest: i32 = begins(target,"/") ? file_id(part(target,1,ic_str_len(target))) : resolve_module(paths[id],target,0)
+    if (dest < 0 || dest == id) { continue }
+    let prefix: str = begins(target,"./") || begins(target,"../") || begins(target,"/") ? "imports * from " : "imports * from ./"
+    graph_relation("IMPORTS",id,dest,0,"",graph_phrase(prefix,target,"",""),"3",0,0)
+  }
+}

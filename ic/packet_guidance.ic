@@ -1,0 +1,179 @@
+// Repository-local context is an independent server permission. Read both
+// files live, under the selected root, even on a cached brief. Neither
+// parent directories nor client-provided file names are eligible.
+@static let allow_guidance, hint_count, hint_used, hint_items, hint_reasons: i32[1] = {0}
+@static let hint_bytes: u8[65537] = {0}
+@static let hint_bank: u8[524288] = {0}
+@static let hint_root: str[1] = {""}
+@static let hint_path: str[24] = {""}
+@static let hint_words: str[128] = {""}
+@static let hint_lines, hint_lower: str[6] = {""}
+@static let hint_line, hint_kind, hint_score: i32[6] = {0}
+@static let hint_reason: str[8] = {""}
+hint_copy(text: str,lower: i32) -> str = {
+  let a: i32 = hint_used[0]
+  let n: i32 = ic_str_len(text)
+  if (a+n > 524288) { return "" }
+  for j in 0..n {
+    let c: i32 = byte_at(text,j)
+    hint_bank[a+j] = u8(lower && c >= 65 && c <= 90 ? c+32 : c)
+  }
+  hint_used[0] += n
+  part(ic_str_view(hint_bank,a+n),a,a+n)
+}
+hint_word(s: str) -> void = {
+  if (hint_count[0] >= 128 || ic_str_len(s) < 3 || ic_str_len(s) > 128) { return }
+  let stops: str = "active and are but can current default diff does for from how into need other repo session safe selected task test tests the this what when with "
+  let a: i32 = 0
+  for i in 0..ic_str_len(stops) {
+    if (byte_at(stops,i) == 32) {
+      if (same(s,part(stops,a,i))) { return }
+      a = i+1
+    }
+  }
+  for i in 0..hint_count[0] { if (same(s,hint_words[i])) { return } }
+  hint_words[hint_count[0]] = s; hint_count[0] += 1
+}
+hint_terms(text: str) -> void = {
+  let s: str = hint_copy(text,1)
+  let a: i32 = 0
+  let b: i32 = 0
+  for i in 0..(ic_str_len(s)+1) {
+    let c: i32 = byte_at(s,i)
+    if (intent_word(c) && c != 95) { continue }
+    hint_word(part(s,b,i)); b = i+1
+    if (c != 95 && c != 46 && c != 47 && c != 45) { hint_word(part(s,a,i)); a = b }
+  }
+}
+hint_reason_add(prefix: str,label: str) -> void = {
+  let start: i32 = hint_used[0]
+  hint_copy(prefix,0); hint_copy(label,0)
+  let reason: str = part(ic_str_view(hint_bank,hint_used[0]),start,hint_used[0])
+  let i: i32 = hint_reasons[0]
+  for j in 0..i { if (same(reason,hint_reason[j])) { return } }
+  while (i && compare_path(reason,hint_reason[i-1]) < 0) {
+    if (i < 8) { hint_reason[i] = hint_reason[i-1] }
+    i -= 1
+  }
+  if (i < 8) { hint_reason[i] = reason }
+  if (hint_reasons[0] < 8) { hint_reasons[0] += 1 }
+}
+hint_rank(s: str,kind: i32,count: i32,emit: i32) -> i32 = {
+  let score: i32 = 0
+  hint_reasons[0] = 0
+  if (begins(s,"# working") || begins(s,"# memory") || begins(s,"#working") || begins(s,"#memory")) { return 0 }
+  if (kind == 0 && ic_byte_index(s,47,0) >= 0) {
+    if (ic_str_indexof(s,hint_root[0]) < 0) {
+      for j in 0..ic_str_len(s) {
+        if (byte_at(s,j) == 47 && (j == 0 || byte_at(s,j-1) <= 32 || ic_byte_index("|(",byte_at(s,j-1),0) >= 0 || byte_at(s,j-1) == 39 || byte_at(s,j-1) == 34 || byte_at(s,j-1) == 96)) { return 0 }
+      }
+    }
+  }
+  for i in 0..count {
+    let path: str = paths[ranked[i]]
+    let p: str = hint_path[i]
+    let base: i32 = basename_at(p)
+    if (ic_str_len(p) && ic_str_indexof(s,p) >= 0) {
+      score += 8
+      if (emit) { hint_reason_add("file ",path) }
+    } else if (base && base < ic_str_len(p) && ic_str_indexof(s,part(p,base,ic_str_len(p))) >= 0) {
+      score += 4
+      if (emit) { hint_reason_add("file ",part(path,base,ic_str_len(path))) }
+    }
+  }
+  for i in 0..hint_count[0] {
+    let term: str = hint_words[i]
+    if (ic_str_indexof(s,term) >= 0) {
+      score += ic_str_len(term) >= 8 ? 3 : 1
+      if (emit) { hint_reason_add("term ",term) }
+    }
+  }
+  if (score == 0) { return 0 }
+  let words: str = kind ? "preference pattern gotcha workflow memory guidance " : "active focus next repo task claim blocker "
+  let a: i32 = 0
+  for i in 0..ic_str_len(words) {
+    if (byte_at(words,i) != 32) { continue }
+    let pos: i32 = ic_str_indexof(s,part(words,a,i))
+    if (pos >= 0 && (pos == 0 || intent_word(byte_at(s,pos-1)) == 0) && intent_word(byte_at(s,pos+i-a)) == 0) {
+      if (emit) { hint_reason_add("",kind ? "durable-guidance" : "working-state") }
+      return score+2
+    }
+    a = i+1
+  }
+  score
+}
+hint_select(s: str,kind: i32,line: i32,count: i32) -> void = {
+  let lower: str = hint_copy(s,1)
+  let score: i32 = hint_rank(lower,kind,count,0)
+  if (score == 0) { return }
+  let i: i32 = hint_items[0]
+  for j in 0..i { if (hint_kind[j] == kind && same(lower,hint_lower[j])) { return } }
+  while (i && hint_score[i-1] < score) {
+    if (i < 6) {
+      hint_score[i] = hint_score[i-1]; hint_line[i] = hint_line[i-1]; hint_kind[i] = hint_kind[i-1]
+      hint_lines[i] = hint_lines[i-1]; hint_lower[i] = hint_lower[i-1]
+    }
+    i -= 1
+  }
+  if (i < 6) {
+    hint_line[i] = line; hint_kind[i] = kind; hint_score[i] = score
+    hint_lines[i] = hint_copy(s,0); hint_lower[i] = lower
+    if (hint_items[0] < 6) { hint_items[0] += 1 }
+  }
+}
+packet_guidance(total: i32) -> void = {
+  put(",\"workspaceGuidance\":{\"workspaceRoot\":"); quoted(rpc_checkout())
+  if (allow_guidance[0] == 0) {
+    put(",\"files\":[")
+    let n: i32 = ic_read_beneath(repo(),"AGENTS.md",source,65537)
+    if (n >= 0 && n <= 65536) { quoted("AGENTS.md") }
+    put("],\"lines\":[],\"warnings\":[\"Open repository guidance directly. Parent workspace memory is excluded.\"]}")
+    return
+  }
+  let count: i32 = total > 24 ? 24 : total
+  hint_used[0] = 0; hint_count[0] = 0; hint_items[0] = 0
+  let root: str = rpc_checkout()
+  hint_root[0] = hint_copy(root,1)
+  hint_word(hint_copy(part(root,basename_at(root),ic_str_len(root)),1))
+  for i in 0..nargs[0] {
+    if (hint_used[0] > 32768) { break }
+    if (same(keys[i],"--task") || same(keys[i],"--query") || same(keys[i],"--symbol") || same(keys[i],"--file")) { hint_terms(args[i]) }
+  }
+  for i in 0..count {
+    hint_path[i] = hint_copy(paths[ranked[i]],1)
+    hint_terms(hint_path[i])
+  }
+  let skipped: i32 = 0
+  for j in 0..2 {
+    let n: i32 = ic_read_beneath(repo(),j ? ".codex/MEMORY.md" : ".codex/WORKING.md",hint_bytes,65537)
+    if (n < 1) { continue }
+    let data: str = ic_str_view(hint_bytes,n)
+    if (n > 65536 || clean_text(data) == 0) { skipped = 1; continue }
+    let a: i32 = 0
+    let limit: i32 = j ? 1200 : 320
+    for i in 0..limit {
+      if (a >= n) { break }
+      let end: i32 = ic_byte_index(part(data,a,n),10,0)
+      if (end < 0) { end = n } else { end += a }
+      let s: str = strip(part(data,a,end))
+      if (ic_str_len(s)) { hint_select(s,j,i+1,count) }
+      a = end+1
+    }
+  }
+  put(",\"files\":[\".codex/WORKING.md\",\".codex/MEMORY.md\"],\"lines\":[")
+  for i in 0..hint_items[0] {
+    if (i) { put(",") }
+    put("{\"source\":"); quoted(hint_kind[i] ? "MEMORY.md" : "WORKING.md")
+    put(",\"line\":"); num(hint_line[i])
+    put(",\"score\":"); num(hint_score[i])
+    let mark: i32 = hint_used[0]
+    hint_rank(hint_lower[i],hint_kind[i],count,1)
+    put(",\"reasons\":[")
+    for j in 0..hint_reasons[0] { if (j) { put(",") }; quoted(hint_reason[j]) }
+    hint_used[0] = mark
+    put("]"); decision_summary(hint_lines[i],"text",220); put("}")
+  }
+  put("],\"warnings\":[")
+  if (skipped) { quoted("Skipped oversized or invalid repository guidance.") }
+  put("]}")
+}

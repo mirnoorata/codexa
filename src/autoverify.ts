@@ -1,3 +1,4 @@
+import { standalonePath } from "./instacalc.js";
 import { spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { promises as fs } from "node:fs";
@@ -563,7 +564,7 @@ async function repoTestTargetRealpath(repoRoot: string, repoRealRoot: string, cw
 
 async function resolveAllowlistedExecutable(executable: string, repoRealRoot: string, options: { packageBinRoot?: string; args?: string[] } = {}): Promise<ResolvedExecutable | undefined> {
   const args = options.args ?? [];
-  if (executable === "node") {
+  if (executable === "node" && !standalonePath) {
     const nodeReal = await realpathOrUndefined(process.execPath);
     return nodeReal && !isUnsafeExecutableRealpath(nodeReal, repoRealRoot) ? directExecutableResolution(nodeReal, args) : undefined;
   }
@@ -716,7 +717,7 @@ function isUnsafeExecutableRealpath(realpathValue: string, repoRealRoot: string)
 }
 
 async function safeRunnerPathEnv(repoRealRoot: string, cwdReal: string, executableRealpathValue: string): Promise<string> {
-  const dirs = new Set<string>([path.dirname(process.execPath)]);
+  const dirs = new Set<string>(standalonePath ? [] : [path.dirname(process.execPath)]);
   const executableDir = path.dirname(executableRealpathValue);
   if (!isUnsafePathCandidate(executableDir, repoRealRoot) && !(await isUnsafeSearchDir(executableDir, repoRealRoot))) {
     dirs.add(executableDir);

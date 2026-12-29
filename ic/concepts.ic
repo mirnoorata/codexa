@@ -1,0 +1,177 @@
+// Offline concept vectors. Keep these small and explainable. The 16 byte
+// counts correspond to fixed programming concepts rather than model embeddings.
+@kw_map_s concept(buf, s, e, 0) -> i32
+  | "auth" => 1
+  | "login" => 1
+  | "signin" => 1
+  | "authentication" => 1
+  | "password" => 1
+  | "credential" => 1
+  | "session" => 1
+  | "token" => 1
+  | "permission" => 2
+  | "policy" => 2
+  | "authorize" => 2
+  | "authorization" => 2
+  | "access" => 2
+  | "role" => 2
+  | "acl" => 2
+  | "store" => 3
+  | "persistence" => 3
+  | "storage" => 3
+  | "database" => 3
+  | "sql" => 3
+  | "sqlite" => 3
+  | "db" => 3
+  | "query" => 3
+  | "cache" => 4
+  | "memoize" => 4
+  | "memoization" => 4
+  | "cached" => 4
+  | "invalidate" => 4
+  | "network" => 5
+  | "request" => 5
+  | "http" => 5
+  | "fetch" => 5
+  | "response" => 5
+  | "endpoint" => 5
+  | "route" => 5
+  | "api" => 5
+  | "error" => 6
+  | "failure" => 6
+  | "exception" => 6
+  | "throw" => 6
+  | "failed" => 6
+  | "catch" => 6
+  | "reject" => 6
+  | "search" => 7
+  | "retrieval" => 7
+  | "find" => 7
+  | "lookup" => 7
+  | "rank" => 7
+  | "ranking" => 7
+  | "test" => 8
+  | "tests" => 8
+  | "assert" => 8
+  | "verify" => 8
+  | "verification" => 8
+  | "validate" => 8
+  | "check" => 8
+  | "parse" => 9
+  | "parser" => 9
+  | "parsing" => 9
+  | "syntax" => 9
+  | "ast" => 9
+  | "decode" => 9
+  | "deserialize" => 9
+  | "config" => 10
+  | "settings" => 10
+  | "configuration" => 10
+  | "environment" => 10
+  | "env" => 10
+  | "options" => 10
+  | "graph" => 11
+  | "dependency" => 11
+  | "dependencies" => 11
+  | "import" => 11
+  | "imports" => 11
+  | "require" => 11
+  | "module" => 11
+  | "log" => 12
+  | "logger" => 12
+  | "trace" => 12
+  | "tracing" => 12
+  | "telemetry" => 12
+  | "metrics" => 12
+  | "render" => 13
+  | "ui" => 13
+  | "display" => 13
+  | "component" => 13
+  | "view" => 13
+  | "page" => 13
+  | "thread" => 14
+  | "parallel" => 14
+  | "async" => 14
+  | "concurrency" => 14
+  | "worker" => 14
+  | "queue" => 14
+  | "jobs" => 14
+  | "speed" => 15
+  | "latency" => 15
+  | "performance" => 15
+  | "fast" => 15
+  | "optimize" => 15
+  | "benchmark" => 15
+  | "write" => 16
+  | "save" => 16
+  | "persist" => 16
+  | "export" => 16
+  | "serialize" => 16
+  | "encode" => 16
+
+@static let semantic, building, reused, vec_count: i32[1] = {0}
+@static let vectors: u8[5242881] = {0}
+@static let concept_terms: u8[8388610] = {0}
+@static let affinity: f64[65536] = {0.0}
+@static let wanted: i32[16] = {0}
+load_vectors() -> void = {
+  let n: i32 = ic_area_read(repo(),0,"@concepts1",vectors,5242881)
+  vec_count[0] = (n > 0 && n % 80 == 0 && has("--force") == 0) ? n/80 : 0
+  reused[0] = 0
+  if (building[0]) { return }
+  for i in 0..16 { wanted[i] = 0 }
+  for j in 0..word_count[0] {
+    let len: i32 = ic_str_copy(word[j],concept_terms,2048)
+    let key: i32 = concept(concept_terms,0,len)
+    if (key) { wanted[key-1] = 1 }
+  }
+}
+concept_vector(id: i32,n: i32) -> void = {
+  let a: i32 = id*80
+  let checksum: str = digest(ic_str_view(source,n))
+  let cache: str = ic_str_view(vectors,a+80)
+  if (id < vec_count[0] && same(checksum,part(cache,a,a+64))) { reused[0] += 1 }
+  else {
+    for i in 0..64 { vectors[a+i] = u8(byte_at(checksum,i)) }
+    for i in 0..16 { vectors[a+64+i] = 0 }
+    let m: i32 = normalize(source,n,concept_terms,8388610)
+    let start: i32 = 0
+    for j in 0..(m+1) {
+      if (j < m && concept_terms[j] != 32) { continue }
+      let key: i32 = concept(concept_terms,start,j)
+      if (key) {
+        let k: i32 = a+63+key
+        if (vectors[k] < 255) { vectors[k] = u8(i32(vectors[k])+1) }
+      }
+      start = j+1
+    }
+  }
+  let dot: f64 = 0.0
+  let norm: f64 = 0.0
+  for j in 0..16 {
+    let v: f64 = log(1.0+f64(vectors[a+64+j]))
+    dot += v*f64(wanted[j])
+    norm += v*v
+  }
+  affinity[id] = dot/sqrt(1.0+norm)
+}
+semantic_index() -> i32 = {
+  if (same(opt("--provider","local"),"local-command") || same(opt("--provider","local"),"openai")) { return provider_index() }
+  if (has("--command") || has("--arg") || has("--model") || has("--batch-size") || has("--timeout-ms")) { return 1 }
+  if (same(opt("--provider","local"),"local") == 0 || integer(opt("--dimensions","16")) != 16) { return 1 }
+  let n: i32 = discover()
+  if (n < 0 || skipped[0]) { return 3 }
+  let limit: i32 = integer(opt("--max-files","65536"))
+  if (limit <= 0) { return 1 }
+  if (n > limit) { n = limit }
+  building[0] = 1; load_vectors()
+  for i in 0..n {
+    let len: i32 = read_source(i)
+    if (len < 0) { return 8 }
+    concept_vector(i,len)
+  }
+  if (n && ic_area_publish(repo(),0,"@concepts1",vectors,n*80,1)) { return 15 }
+  put("{\"provider\":\"local\",\"model\":\"code-concepts-v1\",\"dimensions\":16,\"indexed\":"); num(n)
+  put(",\"reused\":"); num(reused[0]); put("}\n")
+  0
+}

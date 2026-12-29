@@ -1,0 +1,711 @@
+// CLI and MCP share the same in-memory engine.
+@static let result: u8[8388608] = {0}
+@static let written, overflow, qualified_request: i32[1] = {0}
+put(s: str) -> void = {
+  if (written[0]+ic_str_len(s) >= 8388608) { overflow[0] = 1; return }
+  ic_buf_str(result,written,8388608,s)
+}
+num(n: i64) -> void = {
+  if (written[0]+24 >= 8388608) { overflow[0] = 1; return }
+  ic_buf_i64(result,written,8388608,n)
+}
+put_escaped(s: str) -> void = {
+  let a: i32 = 0
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if (c < 32 || c == 34 || c == 92) {
+      put(part(s,a,i))
+      if (c == 34) { put("\\\"") }
+      else if (c == 92) { put("\\\\") }
+      else if (c == 10) { put("\\n") }
+      else if (c == 13) { put("\\r") }
+      else if (c == 9) { put("\\t") }
+      else { put(" ") }
+      a = i+1
+    }
+  }
+  put(part(s,a,ic_str_len(s)))
+}
+quoted(s: str) -> void = {
+  put("\""); put_escaped(s); put("\"")
+}
+command_id(s: str) -> i32 = {
+  if (same(s,"index") || same(s,"reindex")) { return 1 }
+  if (same(s,"status")) { return 2 }
+  if (same(s,"repo-map")) { return 3 }
+  if (same(s,"search") || same(s,"find-context")) { return 4 }
+  if (same(s,"brief") || same(s,"context-pack")) { return 5 }
+  if (same(s,"callers")) { return 6 }
+  if (same(s,"callees")) { return 7 }
+  if (same(s,"impact")) { return 8 }
+  if (same(s,"test-plan")) { return 9 }
+  if (same(s,"dependency-path")) { return 10 }
+  if (same(s,"explain")) { return 11 }
+  0
+}
+emit_file(id: i32, pos: i32, json: i32, mode: i32, snippets: i32) -> void = {
+  if (mode == 2 && snippets) {
+    let size: i32 = read_source(id)
+    line_no[id] = 0
+    if (size > 0 && size == sizes[id] && fingerprint(source,size) == stamps[id]) {
+      let text: str = ic_str_view(source,size)
+      let len: i32 = 0
+      while (len < size && byte_at(text,len) != 10 && len < 256) { len += 1 }
+      save_line(id,part(text,0,len),1)
+    }
+  }
+  if (json) {
+    if (pos > 0) { put(",") }
+    put("{\"path\":")
+    quoted(paths[id])
+    if (mode == 4 || mode == 5) {
+      put(",\"line\":"); num(line_no[id])
+      if (hits[id]) { put(",\"byteColumn\":"); num(byte_column[id]) }
+      put(",\"occurrences\":"); num(hits[id])
+      put(",\"declaration\":")
+      if (definition[id]) { put("true") } else { put("false") }
+      if (snippets && line_no[id]) { put(",\"text\":"); quoted(snippet[id]) }
+    }
+    if (mode == 2 && snippets && line_no[id]) { put(",\"text\":"); quoted(snippet[id]) }
+    if (mode >= 6) { put(",\"depth\":"); num(visited[id]) }
+    if (mode == 3 || mode == 1) { put(",\"importers\":"); num(degree[id]) }
+    put("}")
+  } else {
+    if (mode >= 6) { put("depth "); num(visited[id]); put("  ") }
+    put(paths[id])
+    if (mode == 2 && snippets && line_no[id]) { put("  "); put(snippet[id]) }
+    if (mode == 4 || mode == 5) {
+      if (line_no[id]) { put(":"); num(line_no[id]) }
+      if (hits[id]) { put(":"); num(byte_column[id]) }
+      if (definition[id]) { put(" [declaration]") }
+      if (snippets && line_no[id]) { put("  "); put(snippet[id]) }
+    }
+    if (mode == 3 || mode == 1) { put("  importers "); num(degree[id]) }
+    put("\n")
+  }
+}
+read_bytes(id: i32) -> i32 = {
+  if (task_overlay[0] && patch_slot[id]) { return ic_str_copy(patch_data[patch_slot[id]-1],source,4194305) }
+  let p: i32 = full_path(paths[id])
+  if (p < 1) { return -1 }
+  let n: i32 = ic_read_local(ic_str_view(absolute_path,p),source,4194305)
+  if (n < 0 || n > 4194304) { return -1 }
+  n
+}
+read_source(id: i32) -> i32 = {
+  let n: i32 = read_bytes(id)
+  if (n < 0 || ic_byte_index(ic_str_view(source,n),0,0) >= 0) { return -1 }
+  n
+}
+query_heading(cmd: str,n: i32,mode: i32,search: i32,focused: i32,sentence: i32,origin: i32,symbol: i32) -> void = {
+  put("Codexa IC | "); put(cmd); put(" | "); num(n); put(" source files")
+  if (mode != 2 && mode != 4) { put(" | "); num(edges[0]); put(" resolved imports") }
+  if (search) {
+    put(" | "); num(total_hits[0]); put(" exact occurrences")
+    if (semantic[0]) { put(external_provider[0] == 2 ? " | OpenAI embeddings" : external_provider[0] ? " | local embeddings" : " | local concepts") }
+    if (focused) { put(" | explicit focus") }
+    else if (sentence) { put(" | task terms") }
+    else if (total_hits[0] == 0 && literal_only[0] == 0) { put(" | lexical fallback") }
+  }
+  if (mode >= 6) {
+    put(" | "); put(paths[origin])
+    if (symbol) { put(":"); num(line_no[origin]) }
+  }
+  if (skipped[0]) { put(" | skipped "); num(skipped[0]) }
+  put("\n")
+}
+run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,snippets: i32) -> i32 = {
+  lane_active[0] = 0
+  let previous_response: i32 = response_size[0]
+  response_size[0] = 0
+  reset_output()
+  let selecting: i32 = same(cmd,"select-context")
+  let mode: i32 = selecting ? (depth == 1 ? 4 : 5) : command_id(cmd)
+  if (mode == 0 || limit < 1 || limit > 1000 || depth < 1 || depth > 64) { return 1 }
+  raw_count[0] = 0; raw_limit[0] = 0
+  if (serving[0] && json && mode == 4) {
+    raw_limit[0] = limit < 5 ? 20 : (limit > 50 ? 200 : limit*4)
+  }
+  let search: i32 = (mode == 4 || mode == 5) && (selecting == 0 || ic_str_len(target) == 0)
+  let symbol: i32 = (mode >= 6 && ic_str_len(q) > 0) ? 1 : 0
+  if (symbol && ic_str_len(target)) { return 1 }
+  let focused: i32 = mode == 5 && brief_active[0] && brief_seed_only[0]
+  if (focused) { query_n[0] = 0; word_count[0] = 0; total_hits[0] = 0 }
+  else if ((search || symbol) && prepare_query(q) < 0) { return 2 }
+  if (semantic[0] && search && external_provider[0] == 0) { load_vectors() }
+  let end_symbol: i32 = (mode == 10 && pattern_count[0] == 1) ? 1 : 0
+  if (end_symbol && ic_str_len(to)) { return 1 }
+  for k in 0..pattern_count[0] {
+    let key: str = patterns[k]
+    if (prepare_pattern(key,k+1) < 0) { return 2 }
+    if (search) {
+      if (same(key,q)) { query_n[k+1] = 0 }
+      for j in 0..k { if (same(key,patterns[j])) { query_n[k+1] = 0 } }
+    }
+  }
+  let provider: i32 = semantic[0] && search && external_provider[0]
+  let saved_used: i32 = used[0]
+  if (provider) {
+    ic_copy_at(saved_strings,0,ic_str_view(decoded,saved_used))
+    let status: i32 = provider_query(q)
+    if (status) { return status }
+  }
+  qualified_request[0] = mode == 11 && symbol && ic_byte_index(pattern_at(0),46,0) > 0
+  if (qualified_request[0] && serving[0] == 0) { rpc_root_len[0] = ic_absolute(repo(),rpc_root) }
+  let inventory: i32 = (qualified_request[0] || (serving[0] && (response_format[0] == 2 || view_size[0] || (mode >= 6 && facts_files[0] && graph_source[0] != 3)))) && capture[0] < 2 && mode != 2 && task_overlay[0] == 0 && provider == 0
+  let n: i32 = list_sources(mode != 2)
+  if (n < 0) { return 3 }
+  if (task_overlay[0]) {
+    suggested_count[0] = 0
+    let task: i32 = task_overlay[0]
+    task_overlay[0] = 0
+    let status: i32 = prepare_overlay(task,n)
+    if (status) { return status }
+    task_overlay[0] = task
+    n = file_count[0]
+  } else if (mode != 2 && (mode != 4 || inventory || (serving[0] && ic_byte_index(q,46,0) >= 0))) { index_paths(n) }
+  if (mode == 5 && brief_active[0]) {
+    let status: i32 = prepare_brief(n)
+    if (status) { return status }
+  }
+  let origin: i32 = file_id(target)
+  let goal: i32 = file_id(to)
+  if (mode >= 6 && mode != 9 && symbol == 0 && origin < 0) { return 4 }
+  if (mode == 10 && end_symbol == 0 && goal < 0) { return 4 }
+  edges[0] = 0
+  let bytes: f64 = 0.0
+  let multi: i32 = (literal_only[0] == 0 && ic_str_indexof(q," ") >= 0) ? 1 : 0
+  if (multi && search) { prepare_terms() }
+  if (inventory || (mode != 4 && mode != 2)) { compiler_paths() }
+  let lanes: i32 = inventory && search && focused == 0 && lane_eligible(q,0)
+  let memo: i32 = selecting == 0 && serving[0] && search && capture[0] == 0 && semantic[0] == 0 && rerank_enabled[0] == 0 && lsp_timeout[0] == 0 && task_overlay[0] == 0 && brief_active[0] == 0 && pattern_count[0] == 0
+  let checked: i32 = 0
+  // Imported records require live Git validation, even for repeated queries.
+  if ((mode == 4 || mode == 5) && (lanes || graph_source[0] == 1)) { memo = 0 }
+  if (memo) {
+    let cached_result: i32 = matches_last(cmd,q,n,limit,depth,snippets,json,previous_response)
+    if (cached_result > 0) { return 0 }
+    checked = 0-cached_result
+  }
+  if ((mode != 4 || lanes) && mode != 2) {
+    for i in 0..n {
+      degree[i] = 0
+      first_in[i] = -1
+      first_out[i] = -1
+    }
+  }
+  let report_risks: i32 = mode == 11 && (serving[0] ? same(ic_str_view(tool_bytes,tool_length[0]),"symbol_context") : has("--symbol") || has("--file"))
+  let analyze: i32 = report_risks || ((json || symbol) && (mode == 6 || mode == 7 || mode == 11))
+  let graph_cache: i32 = serving[0] && capture[0] < 2 && (mode != 4 || lanes) && mode != 2
+  let fallback: i32 = search && literal_only[0] == 0 && multi == 0 && word_count[0] > 0
+  // Defer lexical work for early literal hits. After most of the inventory
+  // has missed, scan remaining CLI files while their bytes are still hot.
+  // MCP has the full retained buffer and can wait for a definitive miss.
+  let deferred: i32 = n
+  let speculative: i32 = fallback && serving[0] == 0 && mode == 4 && n >= 16
+  let checking: str = ic_str_view(tool_bytes,tool_length[0])
+  let index_scan: i32 = capture[0] >= 2 && (has("--use-facts") || has("--auto-refresh") || (serving[0] == 0 && capture[0] == 2))
+  let check_syntax: i32 = mode == 1 && (index_scan || (serving[0] && (same(checking,"freshness") || same(checking,"proof_card"))))
+  syntax_checked[0] = check_syntax
+  parse_errors[0] = 0; parse_files[0] = 0
+  let keep_symbols: i32 = serving[0] && mode == 4 && selecting == 0
+  let graph_export: i32 = mode == 1 && has("--graph")
+  let reuse: i32 = (graph_export || graph_cache || fallback || memo || keep_symbols) ? start_cache(n,graph_cache) : 0
+  if (mode == 9) { test_script[0] = 0 }
+  let scip: i32 = (mode >= 6 && (mode != 9 || symbol) && capture[0] < 2) ? scip_available() : 0
+  // Fold inventory validation into the same reads as detailed MCP evidence.
+  let deferred_hash: i32 = reuse && graph_digest_valid[0] && inventory && scip == 0 && skipped[0] == 0
+  if (inventory && scip == 0 && deferred_hash == 0) { ic_hash_begin() }
+  let hashing: i32 = capture[0] >= 2 || scip || inventory
+  if (hashing && deferred_hash == 0) { hash_compiler_config() }
+  let targeted: i32 = mode == 9 && symbol == 0 && serving[0] == 0 && hashing == 0 && scope_count[0]
+  if (mode == 9) { plan_deferred[0] = 0 }
+  anchor_found[0] = 0
+  let weak_origin: i32 = -1
+  let weak_duplicates: i32 = 0
+  let duplicates: i32 = 0
+  let duplicate_goal: i32 = 0
+  for id in 0..n {
+    if (mode == 2) { break }
+    if (selecting && prompt_deadline[0] && ic_clock_ns() > prompt_deadline[0]) { return 3 }
+    if (id < checked) {
+      let end: i32 = retained_end[id]
+      sizes[id] = end-retained_size[0]
+      ic_copy_at(source,0,part(ic_str_view(retained,end),retained_size[0],end))
+      retained_size[0] = end
+    } else {
+      retained_end[id] = -1
+      // Keep data paths in module resolution. Their contents cannot add
+      // incoming import edges. Explicit data targets are validated below.
+      if (targeted && plan_data(paths[id])) {
+        sizes[id] = -2; plan_deferred[0] += 1; continue
+      }
+      sizes[id] = read_source(id)
+    }
+    if (sizes[id] < 0) { skipped[0] += 1; continue }
+    if (mode == 9 && same(paths[id],"package.json")) { plan_runner(sizes[id]) }
+    if (hashing && deferred_hash == 0) { ic_hash_add(paths[id]); ic_hash_add(ic_str_view(source,sizes[id])) }
+    if ((capture[0] & 1) || (search && rerank_enabled[0])) { stamps[id] = fingerprint(source,sizes[id]) }
+    if (capture[0] & 1) {
+      scan_signals(id,sizes[id],0,0)
+    }
+    // Graph publication already tokenizes every inventory language.
+    // A failed graph parse aborts publication before writing either file.
+    if (check_syntax && (graph_export == 0 || serving[0])) { inventory_parse(id,sizes[id]) }
+    bytes += f64(sizes[id])
+    if (semantic[0] && search) {
+      if (external_provider[0]) { provider_score(id,sizes[id]) }
+      else { concept_vector(id,sizes[id]) }
+    }
+    if (search || symbol) {
+      task_decl[id] = 0; anchor_match[id] = 0
+      line_no[id] = 0
+      definition[id] = 0
+      hits[id] = 0
+      for k in 0..word_count[0] { freq[id*16+k] = 0 }
+      if (focused == 0) {
+        if (selecting && subject_exact[0]) { scanning_anchor[0] = 2 }
+        exact_hits(id,sizes[id],0)
+        scanning_anchor[0] = 0
+      }
+      if (search) {
+        for k in 0..pattern_count[0] { exact_hits(id,sizes[id],k+1) }
+      }
+      if (speculative && id >= n-n/4) {
+        if (total_hits[0] == 0) {
+          if (deferred == n) { deferred = id; prepare_terms() }
+          lexical_hits(id,sizes[id])
+        } else {
+          // A late literal disqualifies all speculative matches, including
+          // fallback snippets for files that also match by path.
+          for f in deferred..id {
+            line_no[f] = 0
+            for j in 0..word_count[0] { freq[16*f+j] = 0 }
+          }
+          for j in 0..word_count[0] { df[j] = 0 }
+          speculative = 0
+        }
+      }
+      if (multi && search) { lexical_hits(id,sizes[id]); anchor_hits(id,sizes[id]) }
+      if (symbol && definition[id] == 1 && (mode != 11 || accepts_language(paths[id]))) {
+        let local: i32 = sem_local(id,sizes[id],pattern_at(0))
+        if (local == 2) {
+          weak_duplicates = weak_origin >= 0
+          weak_origin = id
+        }
+        if (local) { definition[id] = 0 }
+      }
+      if (symbol && definition[id] && (mode != 11 || accepts_language(paths[id]))) {
+        if (origin >= 0) { duplicates = 1 }
+        origin = id
+      }
+    }
+    if (end_symbol) {
+      let previous_line: i32 = line_no[id]
+      hits[id] = 0
+      definition[id] = 0
+      exact_hits(id,sizes[id],1)
+      if (definition[id]) {
+        if (goal >= 0) { duplicate_goal = 1 }
+        goal = id
+      }
+      line_no[id] = previous_line
+    }
+    let cached: i32 = 0
+    if (id < checked) { cached = reuse }
+    else if ((analyze && (mode != 7 || id == origin || id == weak_origin || ends(paths[id],".ic"))) || graph_export || graph_cache || keep_symbols || memo || (fallback && id < deferred && total_hits[0] == 0 && (serving[0] || (sizes[id] < 3072 && retained_size[0] < 524288)))) { cached = retain_bytes(id,sizes[id],reuse) }
+    if (deferred_hash && cached == 0 && skipped[0] == 0) {
+      hash_inventory_prefix(id); ic_hash_add(paths[id]); ic_hash_add(ic_str_view(source,sizes[id]))
+      deferred_hash = 0
+    }
+    if (analyze && (mode != 7 || id == origin || id == weak_origin || ends(paths[id],".ic")) && retained_end[id] < 0) { stamps[id] = fingerprint(source,sizes[id]) }
+    if (mode != 4 || lanes) {
+      let status: i32 = cached ? restore_imports(id) : scan_imports(id,sizes[id])
+      if (status < 0) { return 3 }
+    }
+  }
+  if (inventory && scip == 0 && skipped[0] == 0) {
+    if (deferred_hash) { ic_copy_at(state_hash,0,ic_str_view(graph_digest,64)) }
+    else { ic_hash_end(state_hash) }
+    rpc_scanned[0] = 1
+  }
+  if (provider) {
+    ic_copy_at(decoded,0,ic_str_view(saved_strings,saved_used))
+    used[0] = saved_used
+  }
+  if (graph_cache) { save_graph(n,inventory && scip == 0 && skipped[0] == 0) }
+  // A plain unexported variable is a fallback when no callable or
+  // module export was found. Keep ambiguous fallback matches explicit.
+  if (origin < 0 && weak_origin >= 0) {
+    origin = weak_origin; definition[origin] = 1; duplicates = weak_duplicates
+  }
+  compiler_target[0] = -1; compiler_target[1] = -1; scip_matches[0] = 0
+  if (scip && skipped[0] == 0) {
+    // Borrow the bounded document decoder, preserving strings owned by MCP.
+    let saved: i32 = used[0]
+    ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+    let name: str = symbol ? ic_str_view(query,query_n[0]) : ""
+    let other: str = end_symbol ? part(ic_str_view(query,1024+query_n[1]),1024,1024+query_n[1]) : ""
+    let rc: i32 = merge_analysis(scip,name,other)
+    if (inventory && rc == 0) { ic_copy_at(state_hash,0,ic_str_view(scip_hash,64)); rpc_scanned[0] = 1 }
+    ic_copy_at(decoded,0,ic_str_view(saved_strings,saved))
+    used[0] = saved
+    if (rc) { return rc }
+    if (compiler_target[0] == -2 || compiler_target[1] == -2) { return 6 }
+    if (compiler_target[0] >= 0) {
+      for f in 0..n { definition[f] = 0 }
+      definition[compiler_target[0]] = 1
+      origin = compiler_target[0]; line_no[origin] = compiler_line[0]; duplicates = 0
+    }
+    if (compiler_target[1] >= 0) { goal = compiler_target[1]; duplicate_goal = 0 }
+  }
+  if (inventory && (mode == 3 || mode == 4) && graph_source[0] == 1 && facts_files[0] == n && facts_current()) {
+    facts_live[0] = 1
+  }
+  if (inventory && mode >= 3 && mode != 4 && mode != 5 && scip == 0 && graph_available()) {
+    facts_live[0] = 1
+    // The lexical search cannot see Owner.method as a declaration.
+    // Consult only a verified graph and reject conflicting owner paths.
+    if (qualified_request[0]) {
+      for f in 0..n {
+        let hit: i32 = fact_symbol(f,pattern_at(0))
+        if (hit < 0) { continue }
+        line_no[f] = fact_line[hit]
+        if (origin >= 0 && origin != f) { duplicates = 1 }
+        origin = f; definition[f] = 1
+      }
+    }
+    for j in 0..fact_pairs[0] {
+      let e: i32 = fact_tmp[j]
+      let from: i32 = fact_from[e]
+      let dest: i32 = fact_to[e]
+      if (from != dest && connect_files(from,dest) < 0) { return 3 }
+    }
+  }
+  if (mode == 11 && origin >= 0 && accepts_language(paths[origin]) == 0) { return 4 }
+  if (mode == 11) { brief_origin[0] = origin }
+  if (mode == 5 && brief_active[0]) {
+    for i in 0..brief_count[0] { if (sizes[brief_order[i]] < 0) { return 8 } }
+  }
+  if (duplicates || duplicate_goal) { return 6 }
+  if ((symbol && origin < 0) || (end_symbol && goal < 0)) { return 7 }
+  if ((origin >= 0 && sizes[origin] < 0) || (goal >= 0 && sizes[goal] < 0)) { return 8 }
+  // A test plan needs the resolved origin and import graph only. Do not
+  // build a throwaway explain packet and scan the entire workspace again.
+  if (mode == 9) { brief_origin[0] = origin; return 0 }
+  match_count[0] = 0
+  if (search && literal_only[0] == 0 && multi == 0 && total_hits[0] == 0 && word_count[0] > 0) {
+    if (deferred == n) { prepare_terms() }
+    for i in 0..deferred {
+      if (sizes[i] < 0) { continue }
+      let len: i32 = sizes[i]
+      let end: i32 = retained_end[i]
+      if (end >= 0) { ic_copy_at(source,0,part(ic_str_view(retained,end),end-len,end)) }
+      else { len = read_source(i); if (len < 0) { return 3 } }
+      lexical_hits(i,len)
+    }
+  }
+  let sentence: i32 = mode == 5 && task_sentence(q)
+  let count: i32 = 0
+  if (focused) {
+    match_count[0] = brief_count[0]
+    for j in 0..brief_count[0] {
+      if (j >= limit) { break }
+      ranked[j] = brief_order[j]; count += 1
+    }
+  } else if (search) {
+    let avg: f64 = (bytes > 0.0) ? bytes/f64(n) : 1.0
+    count = rank_results(limit,avg,sentence)
+  }
+  if (selecting) { selection_count[0] = count; return 0 }
+  let advice: str = ""
+  if (search && rerank_enabled[0] && focused == 0 && task_overlay[0] == 0 && capture[0] == 0) { advice = rerank(q,count) }
+  if (mode == 5 && lsp_timeout[0] && capture[0] == 0) { lsp_assist(-1,0,count) }
+  if (mode == 11 && lsp_timeout[0]) { lsp_assist(origin,symbol,1) }
+  // Stamp only a verified inventory, once before projecting any details.
+  if (inventory && symbol_stamp_n[0] == 0 && response_format[0] == 2 && (mode == 3 || lanes || mode >= 6)) { symbol_inventory() }
+  if (json) {
+    put("{\"engine\":\"instacalc\",\"command\":"); quoted(cmd)
+    put(serving[0] && (mode == 3 || mode == 4 || mode == 6 || mode == 7 || mode == 10) ? ",\"fileCount\":" : ",\"files\":"); num(n)
+    put(",\"skipped\":"); num(skipped[0])
+    if (mode != 2 && mode != 4) { put(",\"imports\":"); num(edges[0]) }
+    if (raw_limit[0]) { emit_raw(snippets) }
+    if (search) {
+      put(",\"occurrences\":"); num(total_hits[0])
+      if (json && semantic[0]) { put(provider ? ",\"embeddingCacheHits\":" : ",\"conceptCacheHits\":"); num(reused[0]) }
+      put(",\"matchMode\":")
+      quoted(focused ? "focus" : (semantic[0] ? "hybrid" : ((sentence == 0 && (total_hits[0] || literal_only[0])) ? "literal" : "lexical")))
+    }
+    if (mode >= 6) {
+      if (serving[0] && mode >= 6 && mode <= 8) {
+        put(",\"target\":")
+        if (mode == 8 || symbol) { put("{\"file\":"); if (mode == 8 && response_format[0] == 2) { compact_file(origin,0) } else { mcp_file(origin) }; put("}") }
+        else { rpc_target(origin) }
+        put(",\"targetPath\":"); quoted(paths[origin])
+      } else { put(",\"target\":"); quoted(paths[origin]) }
+      if (symbol) { put(",\"line\":"); num(line_no[origin]) }
+    }
+    put(",\"results\":[")
+  } else {
+    query_heading(cmd,n,mode,search,focused,sentence,origin,symbol)
+  }
+  if (mode == 1 || mode == 3) {
+    // Select the top files by the same rank that will be shown. Use the
+    // original degree ordering if the whole inventory cannot be scored.
+    let by_rank: i32 = mode == 3 && inventory && response_format[0] == 2 && facts_live[0] == 0 && n <= 64 && bytes <= 2097152.0 && skipped[0] == 0
+    if (by_rank) {
+      for id in 0..n {
+        if (sizes[id] < 0) { continue }
+        rank_file(id)
+        if (rank_done[id] != 1) { by_rank = 0; break }
+      }
+    }
+    for i in 0..n {
+      if (sizes[i] < 0) { continue }
+      match_count[0] += 1
+      let pos: i32 = count
+      while (pos > 0 && (facts_live[0] ? fact_file_order[ranked[pos-1]] > fact_file_order[i] : by_rank ? lane_before(i,ranked[pos-1],file_score) : degree[ranked[pos-1]] < degree[i])) {
+        if (pos < limit) { ranked[pos] = ranked[pos-1] }
+        pos -= 1
+      }
+      if (pos < limit) { ranked[pos] = i }
+      if (count < limit) { count += 1 }
+    }
+  }
+  if (mode >= 6) {
+    if (analyze) {
+      risk_collect[0] = report_risks
+      risk_count[0] = 0; risk_total[0] = 0; risk_sum[0] = 0; risk_available[0] = 0
+      sem_analyze(mode,origin,symbol ? pattern_at(0) : "")
+      for j in 1..(scip_matches[0]+1) { seen_usage[scip_origins[j]] = 1 }
+    }
+    let forward: i32 = (mode == 7 || mode == 10) ? 1 : 0
+    let distance: i32 = (mode == 6 || mode == 7) ? 1 : depth
+    let found: i32 = walk(origin,forward,distance)
+    if (mode == 6 && symbol && reexport_n[0] > 1) {
+      for i in 0..n {
+        if (seen_usage[i] && visited[i] < 0) {
+          visited[i] = 1; queue[found] = i; found += 1
+        }
+      }
+    }
+    if (mode == 10) {
+      if (visited[goal] >= 0) {
+        let dest: i32 = goal
+        count = visited[goal]+1
+        for j in 0..count {
+          ranked[count-1-j] = dest
+          if (dest != origin) { dest = parent[dest] }
+        }
+      }
+    } else if (mode == 8 && serving[0] && json) {
+      match_count[0] = found-1
+      count = impact_priority(found,limit)
+    } else {
+      for j in 1..found {
+        let id: i32 = queue[j]
+        if (mode == 6 && symbol && incomplete[0] == 0 && seen_usage[id] == 0) { continue }
+        match_count[0] += 1
+        if (count == limit) { continue }
+        ranked[count] = id
+        count += 1
+      }
+    }
+  }
+  let preview: i32 = json && serving[0] && response_format[0] == 0 && capture[0] == 0
+  if (preview) {
+    let mark: i32 = written[0]
+    query_heading(cmd,n,mode,search,focused,sentence,origin,symbol)
+    for i in 0..count { emit_file(ranked[i],i,0,mode,snippets) }
+    if (count == 0 && mode > 2) { put("No matches.\n") }
+    if (mode != 10 && match_count[0] > count) {
+      put("Showing "); num(count); put(" of "); num(match_count[0]); put(" matches. Increase the limit for more.\n")
+    }
+    capture_text(mark)
+  }
+  for i in 0..count { emit_file(ranked[i],i,json,mode,snippets) }
+  if (json) { put("]") }
+  else if (count == 0 && mode > 2) { put("No matches.\n") }
+  if (mode == 10) { match_count[0] = count }
+  if (json && serving[0] && mode == 8) {
+    put(",\"depth\":"); num(depth)
+    put(",\"changeType\":"); quoted(opt("--change-type","unknown"))
+  }
+  let from_graph: i32 = 0
+  if (json && (mode == 6 || mode == 7 || mode == 11)) { from_graph = sem_emit(mode,origin,symbol ? pattern_at(0) : "",limit) }
+  if (report_risks && origin >= 0) { symbol_risks(origin,json,from_graph) }
+  if (json && serving[0]) {
+    if (lanes) { lane_active[0] = lane_prepare(q,count,limit) }
+    mcp_files(mode,origin,count)
+    rpc_graph(mode,origin,goal,count,depth)
+    if (mode == 3) { put(",\"modules\":"); fact_map_modules(count); packet_symbols(count,"",1,0) }
+    if (mode == 4) {
+      packet_symbols(count,q,0,snippets)
+      put(",\"relationalPackets\":{\"processGroups\":[],\"clusterGroups\":")
+      cluster_span[0] = written[0]
+      lane_clusters(lane_active[0] ? lane_size[0] : count)
+      cluster_span[1] = written[0]; put("}")
+    }
+    if (search) {
+      let flags: i32 = intent_mask(q)
+      rank_evidence(count,focused,flags)
+      rpc_retrieval(q,count,flags,1,focused)
+      rpc_targets(q,count,focused)
+      if (mode == 5) {
+        focus_seed[0] = focus_bind(count,q,focused)
+        rpc_focus_files(count,snippets,q)
+        brief_group_count[0] = count; packet_brief(count,focused,q)
+      }
+      else { packet_value("search",count) }
+      if (mode == 5) {
+        put(",\"task\":"); quoted(q)
+        put(",\"changeType\":"); quoted(opt("--change-type","unknown"))
+        put(",\"tokenBudget\":"); num(integer(opt("--budget",same(ic_str_view(tool_bytes,tool_length[0]),"context_pack") ? "4000" : "3000")))
+      } else {
+        put(",\"searchDiscipline\":")
+        if (same(rpc_action[0],"raw_search_sufficient")) { quoted("Search discipline: raw search is sufficient; stop Codexa discovery and read the exact source hits now.") }
+        else if (raw_count[0] && pattern_count[0]) {
+          put("\"Search discipline: searched "); num(pattern_count[0]+1); put(" literal patterns in one pass; read the best hybrid targets before trying more variants.\"")
+        } else { quoted(raw_count[0] ? "Search discipline: use this as the first pass, then read source; pass identifier variants together instead of issuing repeated searches." : "Search discipline: no raw literal hits; use Codexa hybrid targets/gaps, or retry once with concrete identifier variants.") }
+      }
+      if (semantic[0] == 0) { put(",\"semantic\":{\"enabled\":false,\"status\":\"disabled\",\"diagnostics\":[]}") }
+      if (rerank_enabled[0] == 0) { put(",\"typesafe\":{\"enabled\":false,\"status\":\"disabled\",\"requestAttempted\":false,\"orderChanged\":false}") }
+    }
+    else if (mode == 3) { decision_fields("repo_map","orientation",count,0,0,-1,0,skipped[0] || count < match_count[0]) }
+    else if (mode >= 6) {
+      let local: i32 = analyze && incomplete[0]
+      let direct: i32 = mode == 10 ? 0 : count+1
+      let links: i32 = mode == 10 && count ? count-1 : 0
+      let risks: i32 = 0
+      if (mode == 6 || mode == 7) {
+        for k in 1..ev_n[0]+1 {
+          if (same(ev_kind[k],"RISK")) { risks += 1 }
+          else if (same(ev_kind[k],"IMPORTS") == 0) { links += 1 }
+        }
+      }
+      decision_fields(ic_str_view(tool_bytes,tool_length[0]),"orientation",direct,links,risks,mode == 8 ? -1 : rank_tests(count),0,skipped[0] || local || count < match_count[0])
+      if (mode == 8) {
+        let mask: i32 = recipe_mask(paths[origin])
+        for j in 0..count { mask = mask | recipe_mask(paths[ranked[j]]) }
+        packet_recipes(mask); packet_value("impact",count)
+      }
+    }
+  }
+  if (json) {
+    put(",\"matchedFiles\":"); num(match_count[0])
+    put(",\"truncated\":")
+    if (match_count[0] > count) { put("true") } else { put("false") }
+  } else if (match_count[0] > count) {
+    put("Showing "); num(count); put(" of "); num(match_count[0]); put(" matches. Increase the limit for more.\n")
+  }
+  if (ic_str_len(advice)) {
+    if (json) {
+      put(",\"typesafe\":{\"enabled\":true,\"status\":"); quoted(advice)
+      put(",\"requestAttempted\":"); boolean(attempted[0])
+      if (ic_str_len(advisory_reason[0])) { put(",\"reason\":"); quoted(advisory_reason[0]) }
+      if (assessed_count[0]) {
+        put(",\"model\":"); quoted(ic_str_view(rerank_model,rerank_len[0]))
+        put(",\"candidates\":"); num(assessed_count[0])
+        put(",\"latencyMs\":"); num(elapsed[0])
+        if (tokens_in[0] >= 0) { put(",\"inputTokens\":"); num(tokens_in[0]) }
+        if (tokens_out[0] >= 0) { put(",\"outputTokens\":"); num(tokens_out[0]) }
+      }
+      put(",\"orderChanged\":"); boolean(order_changed[0])
+      put(",\"cacheHit\":"); boolean(advisory_cached[0]); put("}")
+    } else { put("TypeSafe "); put(advice); put("\n") }
+  }
+  if (mode == 11 || (mode == 5 && capture[0] == 0)) {
+    if (lsp_timeout[0]) { put(json ? ",\"lsp\":[" : "LSP ["); put(ic_str_view(assistance,assist_size[0])); put(json ? "]" : "]\n") }
+  }
+  if (mode == 11) {
+    if (json == 0 && symbol && has("--evidence")) {
+      let shown: i32 = 0
+      for k in 1..ev_n[0]+1 {
+        if (same(ev_kind[k],"IMPORTS")) { continue }
+        if (shown == limit) { incomplete[0] = 1; break }
+        put(ev_kind[k]); put("  "); put(paths[ev_from[k]]); put(":"); num(ev_line[k])
+        if (ic_str_len(ev_caller[k])) { put("  "); put(ev_caller[k]) }
+        put("\n"); shown += 1
+      }
+      if (incomplete[0]) { put("Partial semantic evidence. Inspect direct importers.\n") }
+    }
+    if (has("--evidence") && line_no[origin] && compiler_target[0] < 0) {
+      if (json) { put(",\"evidence\":"); quoted(snippet[origin]) }
+      else { put("Evidence  "); put(snippet[origin]); put("\n") }
+    }
+    if (json) { put(",\"dependencies\":[") } else { put("Dependencies\n") }
+    let deps: i32 = walk(origin,1,depth)
+    for i in 1..deps {
+      if (i > limit) { break }
+      emit_file(queue[i],i-1,json,7,0)
+    }
+    if (json) { put("],\"dependencyCount\":"); num(deps-1) }
+    else if (deps-1 > limit) { put("More dependencies available. Increase the limit.\n") }
+  }
+  if (mode == 5 && count > 0) {
+    let best: i32 = ranked[0]
+    for j in 0..count {
+      if (is_test(paths[ranked[j]]) == 0) { best = ranked[j]; break }
+    }
+    let found: i32 = brief_walk(best,count,depth)
+    if (preview) {
+      let mark: i32 = written[0]
+      put("Related tests\n")
+      let shown: i32 = 0
+      for i in 1..found {
+        if (is_test(paths[queue[i]])) {
+          if (shown == limit) { put("More tests available. Increase the limit.\n"); break }
+          emit_file(queue[i],shown,0,9,0); shown += 1
+        }
+      }
+      capture_text(mark)
+    }
+    if (json) { put(",\"tests\":[") } else { put("Related tests\n") }
+    let t: i32 = 0
+    for i in 1..found {
+      if (is_test(paths[queue[i]])) {
+        if (t < limit) {
+          if (task_overlay[0] && t < 10) { suggested_tests[t] = queue[i]; suggested_count[0] += 1 }
+          emit_file(queue[i],t,json,9,0)
+        }
+        t += 1
+      }
+    }
+    if (json) { put("],\"testCount\":"); num(t) }
+    else if (t > limit) { put("More tests available. Increase the limit.\n") }
+  }
+  if (json) { put("}\n") }
+  if (overflow[0]) { return 5 }
+  if (memo) { save_response(n) }
+  0
+}
+
+problem(code: i32) -> str = {
+  if (code == 2) { return "Provide a query or task of 1 to 1024 bytes" }
+  if (code == 3) { return "Cannot read repository or repository exceeds IC limits" }
+  if (code == 4) { return "Target file missing from source inventory" }
+  if (code == 5) { return "Result too large. Reduce --limit" }
+  if (code == 6) { return "Multiple files declare this name. Use search and select --file" }
+  if (code == 7) { return "No matching declaration. Use search to find the file" }
+  if (code == 8) { return "Target skipped. Check file permissions, binary content and the 4 MiB size limit" }
+  if (code == 9) { return "Supply a unique task ID with 1 to 64 letters, digits, underscores or hyphens" }
+  if (code == 10) { return "Snapshot unavailable. Check cache access or choose an unused task ID" }
+  if (code == 11) { return "Snapshot saved but latest could not be updated. Use the explicit task ID" }
+  if (code == 12) { return "Snapshot missing or invalid. Save a change plan first or check the task ID" }
+  if (code == 13) { return "Incomplete inventory. Resolve skipped files before saving or reviewing a snapshot" }
+  if (code == 14) { return "No plan target found. Supply --file or a more specific task" }
+  if (code == 15) { return "Cannot save state. Check directory permissions and existing files" }
+  if (code == 16) { return "Preserving existing configuration. Check .codex for conflicting or unmanaged files" }
+  if (code == 17) { return "Invalid JSON, unsupported schema or input too large" }
+  if (code == 18) { return "Git repository, ref or identity unavailable. Check the checkout and branch" }
+  if (code == 19) { return "Evidence missing or stale. Check task ID, HEAD and workspace digest" }
+  if (code == 20) { return "GitHub preflight failed. Check token, repository, access and branch history" }
+  if (code == 21) { return "Embedding provider failed, timed out or returned invalid vectors" }
+  if (code == 22) { return "Scanner unavailable, failed, timed out or returned an incomplete report" }
+  if (code == 23) { return "Push failed. Inspect local tag and remote refs before retrying" }
+  if (code == 24) { return "Refs pushed. GitHub release was not confirmed. Check the release before retrying" }
+  if (code == 25) { return "Session revision changed. Read the current journal before retrying" }
+  if (code == 27) { return "Native graph incomplete. Check source, declaration, token and graph size limits." }
+  if (code == 26) { return "Source changed during embedding. Retry semantic-index" }
+  "Unsupported command or invalid option. See --help"
+}

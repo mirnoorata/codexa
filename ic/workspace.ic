@@ -1,0 +1,189 @@
+// Resolve the selected project once, before accepting MCP traffic.
+@static let focus_bytes: u8[1048577] = {0}
+@static let focus_candidates: str[3] = {""}
+@static let ambiguous: i32[3] = {0}
+@static let columns: str[64] = {""}
+fold_eq(a: str,b: str) -> i32 = {
+  if (ic_str_len(a) != ic_str_len(b)) { return 0 }
+  for j in 0..ic_str_len(a) {
+    let c: i32 = byte_at(a,j)
+    if (c >= 65 && c <= 90) { c += 32 }
+    if (c != byte_at(b,j)) { return 0 }
+  }
+  1
+}
+unquote_cell(s: str) -> str = {
+  let v: str = strip(s)
+  if (byte_at(v,0) == 96 && byte_at(v,ic_str_len(v)-1) == 96 && ic_str_len(v) >= 2) { return part(v,1,ic_str_len(v)-1) }
+  v
+}
+add_focus(priority: i32,s: str) -> void = {
+  let v: str = unquote_cell(s)
+  if (begins(v,"/") == 0 || (ic_str_len(focus_candidates[priority]) && same(focus_candidates[priority],v) == 0)) {
+    ambiguous[priority] = 1
+  }
+  focus_candidates[priority] = v
+}
+active_status(s: str) -> i32 = {
+  let inactive: str = "done stale merged superseded removed shipped shipped+live live released closed abandoned cleaning merged-live-verified released+verified status "
+  if (ic_str_len(s) == 0) { return 0 }
+  let a: i32 = 0
+  for i in 0..ic_str_len(inactive) {
+    if (byte_at(inactive,i) == 32) {
+      if (fold_eq(s,part(inactive,a,i))) { return 0 }
+      a = i+1
+    }
+  }
+  1
+}
+select_focus(text: str,session: str) -> str = {
+  let sessions: i32 = 0
+  let focus: i32 = 0
+  let status: i32 = -1
+  let project: i32 = -1
+  let key: i32 = -1
+  let start: i32 = 0
+  for end in 0..(ic_str_len(text)+1) {
+    if (end < ic_str_len(text) && byte_at(text,end) != 10) { continue }
+    let line: str = strip(part(text,start,end))
+    start = end+1
+    if (begins(line,"#")) {
+      let i: i32 = 0
+      while (byte_at(line,i) == 35) { i += 1 }
+      let name: str = strip(part(line,i,ic_str_len(line)))
+      sessions = fold_eq(name,"active sessions")
+      focus = fold_eq(name,"active focus")
+      status = -1; project = -1; key = -1
+      continue
+    }
+    if (sessions && begins(line,"|")) {
+      let n: i32 = 0
+      let a: i32 = 1
+      for i in 1..(ic_str_len(line)+1) {
+        if (i == ic_str_len(line) || byte_at(line,i) == 124) {
+          if (n == 64) { return "" }
+          columns[n] = unquote_cell(part(line,a,i)); n += 1; a = i+1
+        }
+      }
+      if (project < 0) {
+        for j in 0..n {
+          if (fold_eq(columns[j],"repo")) { project = j }
+          if (fold_eq(columns[j],"status")) { status = j }
+          if (fold_eq(columns[j],"session")) { key = j }
+        }
+      } else if (status >= 0 && project < n && status < n && active_status(columns[status]) && begins(columns[project],"/")) {
+        if (ic_str_len(session) == 0 || (key >= 0 && key < n && same(columns[key],session))) { add_focus(1,columns[project]) }
+      }
+      continue
+    }
+    if (ic_str_len(session)) { continue }
+    if (begins(line,"- ") || begins(line,"* ")) { line = strip(part(line,2,ic_str_len(line))) }
+    let colon: i32 = ic_byte_index(line,58,0)
+    if (colon < 1) { continue }
+    let label: str = strip(part(line,0,colon))
+    let path: str = strip(part(line,colon+1,ic_str_len(line)))
+    if (fold_eq(label,"default repo") || fold_eq(label,"default repository")) { add_focus(2,path) }
+    if (fold_eq(label,"focused project") || fold_eq(label,"focused repository") || fold_eq(label,"focused repo") || fold_eq(label,"active project focus") || (focus && fold_eq(label,"project"))) { add_focus(0,path) }
+  }
+  if (ic_str_len(focus_candidates[0]) && ic_str_len(focus_candidates[1]) && same(focus_candidates[0],focus_candidates[1]) == 0) { return "" }
+  for j in 0..3 {
+    if (ambiguous[j]) { return "" }
+    if (ic_str_len(focus_candidates[j])) { return focus_candidates[j] }
+  }
+  ""
+}
+route_workspace() -> i32 = {
+  let file: str = opt("--workspace-focus-file","")
+  let id: str = opt("--workspace-session","")
+  if (ic_str_len(file) == 0 && ic_str_len(id) == 0) { return 0 }
+  if (ic_str_len(id) > 128) { return 1 }
+  let size: i32 = ic_absolute(repo(),resolved)
+  if (size < 1) { return 1 }
+  let workspace: str = ic_str_view(resolved,size)
+  let n: i32 = 0
+  if (ic_str_len(file)) { n = ic_read_document(file,focus_bytes,1048577) }
+  else { n = ic_area_read(workspace,1,"WORKING.md",focus_bytes,1048577) }
+  if (n < 1 || n > 1048576) { return 1 }
+  let text: str = ic_str_view(focus_bytes,n)
+  if (clean_text(text) == 0) { return 1 }
+  let selected: str = select_focus(text,id)
+  if (ic_str_len(selected) == 0) { return 1 }
+  let length: i32 = ic_absolute(selected,root_path)
+  if (length < size || length >= 3800) { return 1 }
+  root_size[0] = length
+  if (begins(repo(),workspace) == 0 || (size > 1 && length > size && byte_at(repo(),size) != 47)) { return 1 }
+  ic_open_git(repo())
+}
+
+// A user-level MCP registration can start outside a project. Bind only to
+// the nearest checkout under the configured directory, never a sibling,
+// fallback project or client-supplied path. Keep the selection for stdio.
+@static let auto_mode: i32[1] = {0}
+auto_select(boundary: str) -> str = {
+  let trust: u8[4096] = {0}
+  let cwd: u8[4096] = {0}
+  let marker: u8[4096] = {0}
+  let real: u8[4096] = {0}
+  if (byte_at(boundary,0) != 47) { return "invalid-boundary" }
+  let low: i32 = ic_absolute(boundary,trust)
+  if (low <= 1 || low >= 3800 || ic_is_dir(ic_str_view(trust,low)) == 0) { return "invalid-boundary" }
+  let n: i32 = ic_absolute(".",cwd)
+  if (n < low || n >= 3800) { return "outside-boundary" }
+  let here: str = ic_str_view(cwd,n)
+  if (same(part(here,0,low),ic_str_view(trust,low)) == 0 || (n > low && cwd[low] != 47)) { return "outside-boundary" }
+  if (ends(here,"/.git") || ic_str_indexof(here,"/.git/") >= 0 || clean_text(here) == 0) { return "excluded-directory" }
+  ic_copy_at(marker,0,here)
+  while (n >= low) {
+    ic_copy_at(marker,n,"/.git")
+    let candidate: str = ic_str_view(marker,n+5)
+    let size: i32 = ic_absolute(candidate,real)
+    if (size > 0) {
+      if (same(candidate,ic_str_view(real,size)) == 0) { return "invalid-checkout" }
+      if (ic_is_dir(candidate) == 0) {
+        let used: i32 = ic_read_document(candidate,real,4096)
+        if (used < 9 || used >= 4096 || begins(ic_str_view(real,used),"gitdir: ") == 0) { return "invalid-checkout" }
+      }
+      if (ic_open_git(part(here,0,n))) { return "invalid-checkout" }
+      root_size[0] = ic_str_copy(part(here,0,n),root_path,4096)
+      return "git-worktree"
+    }
+    n = ic_byte_index(part(here,0,n),47,1)
+  }
+  "no-checkout"
+}
+auto_server() -> i32 = {
+  let reason: str = auto_select(opt("--under",""))
+  if (same(reason,"invalid-boundary")) {
+    ic_eprint_s("Use auto --under /absolute/trusted/projects with an existing directory other than /.\n")
+    return 2
+  }
+  let active: i32 = same(reason,"git-worktree")
+  if (has("--json")) {
+    reset_output()
+    put("{\"active\":"); boolean(active); put(",\"reason\":"); quoted(reason)
+    if (active) { put(",\"repoRoot\":"); quoted(repo()) }
+    put("}\n"); ic_write_stdout(result,written[0])
+    return 0
+  }
+  auto_mode[0] = active ? 1 : -1
+  if (active == 0) { return serve() }
+  start_server()
+}
+
+// Moving a checkout must not redirect the running server into its
+// replacement. Recheck the original launch directory before each call.
+auto_current() -> i32 = {
+  let cwd: u8[4096] = {0}
+  let len: i32 = ic_absolute(".",cwd)
+  if (len < root_size[0] || len >= 3800) { return 0 }
+  if (same(ic_str_view(cwd,root_size[0]),repo()) == 0 || (len > root_size[0] && cwd[root_size[0]] != 47)) { return 0 }
+  let real: u8[4096] = {0}
+  while (len >= root_size[0]) {
+    ic_copy_at(cwd,len,"/.git")
+    let marker: str = ic_str_view(cwd,len+5)
+    let n: i32 = ic_absolute(marker,real)
+    if (n > 0) { return len == root_size[0] && same(marker,ic_str_view(real,n)) }
+    len = ic_byte_index(ic_str_view(cwd,len),47,1)
+  }
+  0
+}

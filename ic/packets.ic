@@ -1,0 +1,436 @@
+// Build orientation packets from the same ranked sources. No workspace
+// memory outside the selected repository is consulted or disclosed.
+group_name(path: str) -> str = {
+  let slash: i32 = ic_byte_index(path,47,0)
+  if (slash < 0) { return "root" }
+  let first: str = part(path,0,slash)
+  if (same(first,"web") || ends(first,"_api")) {
+    let next: i32 = ic_byte_index(part(path,slash+1,ic_str_len(path)),47,0)
+    if (next >= 0) { return part(path,0,slash+1+next) }
+    if (ends(first,"_api")) { return path }
+  }
+  first
+}
+packet_group_score(name: str,count: i32) -> f64 = {
+  let score: f64 = 0.0
+  let tool: str = ic_str_view(tool_bytes,tool_length[0])
+  let retrieval: i32 = same(tool,"search") || same(tool,"find_context") || same(tool,"task_brief") || same(tool,"context_pack") || same(tool,"focus_brief") || same(tool,"session_context") || same(tool,"workflow_path")
+  for j in 0..count {
+    if (same(group_name(paths[ranked[j]]),name)) { score += retrieval ? points[ranked[j]] : 1.0 }
+  }
+  score
+}
+packet_group_reason() -> void = {
+  let tool: str = ic_str_view(tool_bytes,tool_length[0])
+  let retrieval: i32 = same(tool,"search") || same(tool,"find_context") || same(tool,"task_brief") || same(tool,"context_pack") || same(tool,"focus_brief") || same(tool,"session_context") || same(tool,"workflow_path")
+  let chosen: str = ""
+  if (retrieval) {
+    for j in 0..word_count[0] {
+      if (df[j] > 0 && retrieval_term(word[j])) { chosen = word[j] }
+    }
+  }
+  if (ic_str_len(chosen)) { put("\"matched "); put_escaped(chosen); put("\""); return }
+  quoted("shared source directory")
+}
+packet_groups(count: i32) -> void = {
+  let ordered: i32[1000] = {0}
+  for i in 0..count {
+    let pos: i32 = i
+    while (pos > 0 && compare_path(paths[ordered[pos-1]],paths[ranked[i]]) > 0) { ordered[pos] = ordered[pos-1]; pos -= 1 }
+    ordered[pos] = ranked[i]
+  }
+  put("[")
+  let emitted: i32 = 0
+  for i in 0..count {
+    let name: str = group_name(paths[ordered[i]])
+    let seen: i32 = 0
+    for j in 0..i { if (same(group_name(paths[ordered[j]]),name)) { seen = 1; break } }
+    if (seen) { continue }
+    if (emitted) { put(",") }
+    emitted += 1
+    put("{\"name\":"); quoted(name)
+    put(",\"type\":\"ModuleCluster\",\"clusterKind\":\"path\",\"confidence\":\"heuristic\",\"score\":"); rank_number(packet_group_score(name,count))
+    put(",\"files\":[")
+    let files: i32 = 0
+    for j in 0..count {
+      let id: i32 = ordered[j]
+      if (same(group_name(paths[id]),name)) { if (files) { put(",") }; quoted(paths[id]); files += 1 }
+    }
+    put("],\"reasons\":["); packet_group_reason(); put("]}")
+  }
+  put("]")
+}
+@static let packet_map, packet_n: i32[1] = {0}
+packet_symbol(id: i32,name: str) -> void = {
+  if (packet_n[0] >= 32 || written[0] > 240000) { return }
+  if (packet_n[0]) { put(",") }
+  sem_symbol_body(id,name)
+  packet_n[0] += 1
+}
+// Keep UTF-16 ranges for the protocol and byte slices for optional text.
+// Source spans borrow the retained file, never the next file's token buffer.
+@static let site_count: i32[1] = {0}
+@static let site_file, site_line, site_last, site_lo, site_hi: i32[50] = {0}
+@static let site_kind, site_text, site_parent: str[50] = {""}
+packet_site(id: i32,start: i32,last: i32,kind: str) -> void = {
+  let i: i32 = site_count[0]
+  if (i >= 50) { return }
+  site_parent[i] = ""
+  site_file[i] = id; site_line[i] = sl[start]; site_last[i] = sl[last]
+  site_lo[i] = unit_start[start]; site_hi[i] = unit_end[last]; site_kind[i] = kind
+  let end: i32 = retained_end[id]
+  let offset: i32 = end-sizes[id]
+  site_text[i] = part(ic_str_view(retained,end),offset+sa[start],offset+sb[last])
+  site_count[0] += 1
+}
+packet_uses(id: i32,n: i32,q: str) -> void = {
+  let js: i32 = same(source_language(paths[id]),"typescript") || same(source_language(paths[id]),"javascript")
+  for k in 4..n {
+    if (site_count[0] == 50) { return }
+    if (js && same(sx[k],"import") && outer_scope[k] == 0 && same(sx[k+1],"(") == 0 && same(sx[k+1],".") == 0) {
+      let j: i32 = k+1
+      let matched: i32 = 0
+      while (j < n && j-k <= 512 && same(sx[j],";") == 0 && same(sx[j],"import") == 0) {
+        if (byte_at(sx[j],0) == 34 || byte_at(sx[j],0) == 39) {
+          if (matched) {
+            packet_site(id,k,same(sx[j+1],";") ? j+1 : j,"import")
+            for z in (k+1)..j { ignore_at[z] = 1 }
+          }
+          break
+        }
+        if (same(sx[j],q)) { matched = 1 }
+        j += 1
+      }
+    }
+    if (ignore_at[k] || same(sx[k],q) == 0 || sem_word(q) == 0) { continue }
+    let call: i32 = k+1
+    if (js && same(sx[call],"?") && same(sx[call+1],".")) { call += 2 }
+    if (js && same(sx[call],"<")) { call = sem_type_args(call,n) }
+    if (same(sx[call],"(") && pair_at[call] > call) { packet_site(id,k,pair_at[call],"call") }
+    packet_site(id,k,k,"reference")
+  }
+}
+// Join by the complete usage ID, including the referenced symbol and
+// UTF-16 offset. A same-name occurrence alone cannot prove a binding.
+packet_bind_sites(q: str,bound: i32[]) -> void = {
+  let target: str = ""
+  for i in 0..facts_count[0] {
+    if (fact_kind[i] != -1 || ic_str_len(fact_key[i]) != ic_str_len(q)+2 || same(part(fact_key[i],1,ic_str_len(q)+1),q) == 0) { continue }
+    if (ic_str_len(target) || ic_str_len(fact_id[i]) != 18) { return }
+    target = fact_id[i]
+  }
+  if (ic_str_len(target) == 0) { return }
+  let keys: u8[800] = {0}
+  for i in 0..site_count[0] {
+    let key: str = graph_id("usage",paths[site_file[i]],q,site_kind[i],part(target,1,17),site_lo[i])
+    ic_copy_at(keys,16*i,key)
+  }
+  for j in 0..facts_count[0] {
+    if (fact_kind[j] != -2 || same(fact_key[j],target) == 0 || ic_str_len(fact_id[j]) != 18) { continue }
+    for i in 0..site_count[0] {
+      if (site_file[i] != fact_from[j] || ic_str_len(site_parent[i])) { continue }
+      if (same(part(fact_id[j],1,17),part(ic_str_view(keys,800),16*i,16*i+16))) { bound[i] = j+1; break }
+    }
+  }
+}
+packet_sites(q: str,snippets: i32) -> void = {
+  let bound, order: i32[50] = {0}
+  let n: i32 = site_count[0]
+  let limit: i32 = 50
+  let search: i32 = same(ic_str_view(tool_bytes,tool_length[0]),"search")
+  if (lane_active[0]) {
+    if (graph_source[0] != 1) { packet_bind_sites(q,bound) }
+    limit = integer(opt("--limit","12"))
+  }
+  for i in 0..n {
+    let j: i32 = i
+    while (lane_active[0] && j) {
+      let k: i32 = order[j-1]
+      let left: i32 = search && ic_str_len(site_parent[k])
+      let right: i32 = search && ic_str_len(site_parent[i])
+      if (left < right || (left == right && (site_file[k] < site_file[i] || (site_file[k] == site_file[i] && site_lo[k] <= site_lo[i])))) { break }
+      order[j] = k; j -= 1
+    }
+    order[j] = i
+  }
+  for j in 0..n {
+    if (j >= limit) { break }
+    let i: i32 = order[j]
+    if (j) { put(",") }
+    let name: str = ic_str_len(site_parent[i]) ? site_parent[i] : q
+    put("{\"type\":\"UsageSite\",\"path\":"); quoted(paths[site_file[i]])
+    put(",\"id\":")
+    if (bound[i]) {
+      put(fact_id[bound[i]-1]); put(",\"targetSymbolId\":"); put(fact_key[bound[i]-1])
+    } else { quoted(graph_id("usage",paths[site_file[i]],name,site_kind[i],"",site_lo[i])) }
+    put(",\"name\":"); quoted(name); put(",\"kind\":"); quoted(site_kind[i])
+    if (snippets && ic_str_len(site_text[i]) <= 320 && clean_text(site_text[i])) {
+      put(",\"text\":")
+      if (bound[i] && same(site_kind[i],"reference")) { put("\"identifier reference "); put_escaped(name); put("\"") }
+      else { quoted(site_text[i]) }
+    }
+    let direct: i32 = 0
+    if (same(site_kind[i],"import") && facts_live[0]) {
+      let key: str = graph_id("usage",paths[site_file[i]],name,"import","",site_lo[i])
+      for k in 0..facts_count[0] {
+        if (fact_kind[k] == -2 && fact_from[k] == site_file[i] && fact_direct[k] && same(part(fact_id[k],1,17),key)) { direct = 1; break }
+      }
+    }
+    let call: i32 = ic_str_len(site_parent[i]) && same(site_kind[i],"call")
+    put(",\"confidence\":"); quoted(direct ? "authoritative" : (bound[i] || call) ? "derived" : "heuristic")
+    put(",\"source\":\"instacalc\",\"range\":{\"startLine\":"); num(site_line[i])
+    put(",\"endLine\":"); num(site_last[i]); put(",\"startByte\":"); num(site_lo[i])
+    put(",\"endByte\":"); num(site_hi[i]); put("}")
+    if (response_format[0] == 2) { symbol_snapshot() }
+    put("}")
+  }
+}
+packet_symbols(count: i32,q: str,map: i32,snippets: i32) -> void = {
+  put(map ? ",\"symbolsByFile\":{" : ",\"symbols\":[")
+  packet_n[0] = 0; packet_map[0] = map ? 2 : 1
+  site_count[0] = 0
+  let bytes: i32 = 0
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    if (map) {
+      if (j) { put(",") }
+      quoted(paths[id]); put(":["); packet_n[0] = 0
+      if (facts_live[0] && graph_source[0] == 1) { fact_map_symbols(id); put("]"); continue }
+    }
+    let size: i32 = sizes[id]
+    let end: i32 = retained_end[id]
+    if (size > 0 && end >= size && bytes+size <= 2097152 && (map || hits[id])) {
+      bytes += size
+      ic_copy_at(source,0,part(ic_str_view(retained,end),end-size,end))
+      let py: i32 = ends(paths[id],".py")
+      let n: i32 = sem_tokens(size,py)
+      bind_n[0] = 0; sem_steps[0] = 0; names_used[0] = 0; overloads[0] = 0
+      for k in 0..4096 { binding_head[k] = 0 }
+      sem_declarations(id,n,py,ends(paths[id],".ic"),q)
+      if (map == 0) {
+        packet_uses(id,n,q)
+        if (lane_active[0] && graph_source[0] != 1 && snippets && incomplete[0] == 0) { enclosing_calls(-2,id,q,n) }
+      }
+    }
+    if (map) { put("]") }
+  }
+  packet_map[0] = 0
+  if (map) { put("}"); return }
+  put("],\"usageSites\":[")
+  if (snippets && facts_live[0] && graph_source[0] == 1 && fact_search_sites(q,count)) { put("]"); return }
+  packet_sites(q,snippets)
+  put("]")
+}
+packet_value(mode: str,count: i32) -> void = {
+  let impact: i32 = same(mode,"impact")
+  let exact: i32 = same(rpc_action[0],"raw_search_sufficient")
+  let level: str = "low"
+  let why: str = "no strong evidence that Codexa adds much beyond direct source inspection for this query"
+  if (quality_low[0]) { why = "context quality is low; use raw search or explicit targets before relying on Codexa" }
+  else if (exact) {
+    level = "raw-sufficient"; why = "exact search is already narrow; use Codexa only if you need impact or tests"
+  } else if ((impact && count+1 >= 8) || (same(mode,"search") == 0 && quality_tests[0] > 0)) {
+    level = "high"; why = "adds blast-radius grouping, test targeting, and gap labels beyond raw search"
+  } else if (impact || quality_tests[0] > 0 || (same(mode,"search") && total_hits[0]) || (focus_seed[0] >= 0 && same(ic_str_view(tool_bytes,tool_length[0]),"change_plan"))) {
+    level = "medium"; why = "adds ranking or verification context, but raw search may already expose the main target"
+  }
+  put(",\"value\":{\"mode\":"); quoted(mode)
+  put(",\"value\":"); quoted(level); put(",\"reason\":"); quoted(why); put("}")
+}
+recipe_mask(path: str) -> i32 = {
+  let mask: i32 = brief_language(path)
+  let lang: str = source_language(path)
+  if (same(lang,"typescript")) { mask = mask | 17 }
+  if (same(lang,"javascript")) { mask = mask | 1 }
+  if (ends(path,".json")) { mask = mask | 32 }
+  if (ends(path,".sh") || ends(path,".service") || begins(path,"scripts/")) { mask = mask | 64 }
+  if (ic_str_indexof(path,"adapter") >= 0) { mask = mask | 128 }
+  mask
+}
+plan_mask() -> i32 = {
+  let mask: i32 = 0
+  for j in 0..plan_extent[0] { mask = mask | recipe_mask(paths[queue[j]]) }
+  mask
+}
+recipe_item(s: str,inline_text: i32) -> void = {
+  if (inline_text) { put(" "); put(s) }
+  else { if (result[written[0]-1] != 91) { put(",") }; quoted(s) }
+}
+recipe_items(mask: i32,inline_text: i32) -> void = {
+  let change: str = opt("--change-type","unknown")
+  if (mask & 128) { recipe_item("Exercise adapter contract tests or at least import/load the adapter package after changes.",inline_text) }
+  if (same(change,"style")) { recipe_item("Keep verification narrow unless style/class changes alter component props, DOM structure, or generated output.",inline_text) }
+  if (mask & 4) { recipe_item("Rebuild the IC executable and run its contract tests.",inline_text) }
+  if (mask & 64) { recipe_item("Run shell syntax checks or service dry-run validation before touching operator scripts or units.",inline_text) }
+  if (mask & 16) { recipe_item("Run the repository's TypeScript check or build for touched TypeScript files in addition to its tests.",inline_text) }
+  if (mask & 1) { recipe_item("Run the repository's documented JavaScript test command against the linked tests; inspect package scripts and read importers before API-shaped edits.",inline_text) }
+  if (mask & 2) { recipe_item("Run the repository's documented Python test command against the linked tests.",inline_text) }
+  if (mask & 8) { recipe_item("Run the repository's documented checks and the linked tests.",inline_text) }
+  if (mask & 32) { recipe_item("Validate package manifest loading and node type references across runtime registry and frontend definitions.",inline_text) }
+  if (same(change,"api") || same(change,"rename") || same(change,"delete")) { recipe_item("Widen verification to importers, public exports, and type/import checks because the change can break callers without local failures.",inline_text) }
+}
+packet_recipes(mask: i32) -> void = {
+  put(",\"recipes\":["); recipe_items(mask,0); put("]")
+}
+packet_lexical_match(id: i32) -> i32 = {
+  if (hits[id]) { return 1 }
+  for j in 0..word_count[0] {
+    if (retrieval_term(word[j]) && (freq[16*id+j] > 0 || ic_str_indexof(paths[id],word[j]) >= 0)) { return 1 }
+  }
+  0
+}
+packet_lexical_files(count: i32) -> void = {
+  let ordered: i32[1000] = {0}
+  let used: i32 = 0
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    if (packet_lexical_match(id) == 0) { continue }
+    let pos: i32 = used
+    while (pos > 0 && compare_path(paths[ordered[pos-1]],paths[id]) > 0) { ordered[pos] = ordered[pos-1]; pos -= 1 }
+    ordered[pos] = id; used += 1
+  }
+  for i in 0..used { if (i) { put(",") }; quoted(paths[ordered[i]]) }
+}
+packet_brief(count: i32,focused: i32,q: str) -> void = {
+  let selected: i32 = 0
+  let lexical: i32 = 0
+  let mask: i32 = 0
+  put(",\"boundedPlanTargets\":[")
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    mask = mask | recipe_mask(paths[id])
+    if (role[id] == 1) {
+      if (selected) { put(",") }
+      quoted(paths[id]); selected += 1
+    }
+    if (packet_lexical_match(id)) { lexical += 1 }
+  }
+  put("],\"contextSources\":[")
+  packet_sources(count,selected,focused,0)
+  if (lexical) {
+    if (count) { put(",") }
+    put("{\"source\":\"lexical_query\",\"fileCount\":"); num(lexical)
+    put(",\"evidenceTierCounts\":{\"authoritative\":0,\"derived\":"); num(lexical); put(",\"heuristic\":0,\"fallback\":0}")
+    put(",\"sampleFiles\":["); packet_lexical_files(count)
+    put("],\"sampleReasons\":[")
+    if (focus_seed[0] < 0) { quoted("matched retrieval terms") }
+    else {
+      put("\"symbol exact "); put_escaped(q); put("\"")
+      for i in 0..count { if (focus_uses[i]) { put(",\"usage exact "); put_escaped(q); put("\""); break } }
+      for i in 0..count { if (focus_enclosing[i]) { put(",\"usage token "); put_escaped(focus_call[i]); put("\""); break } }
+    }
+    put("]}")
+  }
+  put("]")
+  packet_recipes(mask); packet_value("context_pack",count)
+}
+packet_session(brief: i32,status: str) -> void = {
+  // Keep Git state and guidance out of the rendered source cache.
+  if (brief) {
+    // Full Git diffs include files outside the source inventory. Never
+    // infer a clean worktree from a source cache hit.
+    if (response_format[0] == 2 || has("--diff")) { rpc_worktree(open_history() ? -1 : dirty()) }
+    else { rpc_worktree(-2) }
+    packet_guidance(brief_group_count[0])
+    packet_books(brief_group_count[0])
+  }
+  put(",\"session\":{")
+  if (brief) { put("\"commandBudgetMs\":10000,\"maxResultBytes\":65536,\"maxResults\":50,") }
+  if (brief == 0 || same(status,"fresh") == 0) {
+    put("\"warnings\":[")
+    if (same(status,"fresh") == 0) { quoted("Index freshness is unconfirmed. Check source before editing.") }
+    put("],")
+  }
+  put("\"provenance\":"); rpc_provenance(status,response_format[0] == 2 && open_history() == 0,brief ? 2 : 0); put("}")
+}
+@static let brief_group_count: i32[1] = {0}
+
+// Line-oriented context from the same retained bytes that produced a hit.
+// Keep source order within each window and never split a UTF-8 character.
+brief_window(id: i32,q: str) -> void = {
+  let end: i32 = retained_end[id]
+  let size: i32 = sizes[id]
+  let center: i32 = line_no[id]
+  if (size <= 0 || end < size || size > 2097152 || ic_str_len(q) > 180 || ic_str_len(q) == 0) { quoted(snippet[id]); return }
+  let text: str = part(ic_str_view(retained,end),end-size,end)
+  let line: i32 = 1
+  let at: i32 = 0
+  let label: str = "match"
+  let pos: i32 = ic_str_indexof(snippet[id],q)
+  if (pos >= 0 && definition[id] && declaration(snippet[id],pos,ic_str_len(q))) {
+    let hi: i32 = pos
+    while (hi && space(byte_at(snippet[id],hi-1))) { hi -= 1 }
+    let lo: i32 = hi
+    while (lo && ident(byte_at(snippet[id],lo-1))) { lo -= 1 }
+    label = lo == hi ? "function" : part(snippet[id],lo,hi)
+  } else if (pos >= 0 && definition[id] == 0) { label = "usage" }
+  put("\"- "); put_escaped(paths[id]); put(":"); num(center); put(" "); put_escaped(label); put(" "); put_escaped(q)
+  if (same(label,"usage")) { put(" derived") }
+  while (at <= size && line <= center+3) {
+    let next: i32 = ic_byte_index(part(text,at,size),10,0)
+    let stop: i32 = next < 0 ? size : at+next
+    if (line >= center-3) {
+      put("\\n  ")
+      if (line < 1000) { put(" ") }
+      if (line < 100) { put(" ") }
+      if (line < 10) { put(" ") }
+      num(line); put(" | ")
+      let hi: i32 = at
+      let units: i32 = 0
+      while (hi < stop) {
+        let c: i32 = byte_at(text,hi)
+        if (c == 13 && hi+1 == stop && next >= 0) { break }
+        if ((c & 192) != 128) {
+          units += c >= 240 ? 2 : 1
+          if (units > 180) { break }
+        }
+        hi += 1
+      }
+      if (clean_text(part(text,at,hi))) { put_escaped(part(text,at,hi)) }
+      else { put("[non-text line]") }
+    }
+    line += 1; at = stop+1
+  }
+  put("\"")
+}
+
+packet_direct(id: i32,requested: i32) -> i32 = { requested ? id == focus_seed[0] : role[id] == 1 }
+packet_sources(count: i32,selected: i32,focused: i32,requested: i32) -> void = {
+  if (selected) {
+    put("{\"source\":\"explicit_target\"")
+    put(",\"fileCount\":"); num(selected)
+    put(",\"evidenceTierCounts\":{\"authoritative\":"); num(selected); put(",\"derived\":0,\"heuristic\":0,\"fallback\":0}")
+    put(",\"sampleFiles\":[")
+    let emitted: i32 = 0
+    for i in 0..count { let id: i32 = ranked[i]; if (packet_direct(id,requested)) { if (emitted) { put(",") }; quoted(paths[id]); emitted += 1 } }
+    put("],\"sampleReasons\":[")
+    emitted = 0
+    for i in 0..count { let id: i32 = ranked[i]; if (packet_direct(id,requested)) { if (emitted) { put(",") }; quoted(requested ? "requested file" : focused ? "explicit focus target" : "natural task target"); emitted += 1 } }
+    put("]}")
+  }
+  if (count > selected) {
+    if (selected) { put(",") }
+    put("{\"source\":\"graph_impact\",\"fileCount\":"); num(count-selected)
+    let direct: i32 = 0
+    if (focus_seed[0] >= 0) {
+      for i in 0..count { if (ranked[i] != focus_seed[0] && focus_tier[i] == 0) { direct += 1 } }
+    }
+    put(",\"evidenceTierCounts\":{\"authoritative\":"); num(direct)
+    put(",\"derived\":"); num(count-selected-direct); put(",\"heuristic\":0,\"fallback\":0}")
+    put(",\"sampleFiles\":[")
+    let emitted: i32 = 0
+    for i in 0..count { let id: i32 = ranked[i]; if (packet_direct(id,requested) == 0) { if (emitted) { put(",") }; quoted(paths[id]); emitted += 1 } }
+    put("],\"sampleReasons\":[")
+    if (focus_seed[0] < 0) { quoted("related by import, call, or usage evidence") }
+    else {
+      emitted = 0
+      for i in 0..count {
+        if (ranked[i] == focus_seed[0]) { continue }
+        if (emitted) { put(",") }
+        put(focus_reason[i]); emitted += 1
+        if (emitted == 3) { break }
+      }
+    }
+    put("]}")
+  }
+}

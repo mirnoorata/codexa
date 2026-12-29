@@ -1,0 +1,146 @@
+// The legacy 64-byte index remains authoritative. An optional companion
+// records the observation made at refresh, never reconstructed from live Git.
+@static let inventory: u8[65536] = {0}
+@static let dirty_bytes: u8[4194305] = {0}
+@static let hash_gaps, hash_bytes, parse_errors, parse_files: i32[1] = {0}
+@static let indexed_errors, syntax_checked: i32[1] = {0}
+inventory_parse(id: i32,n: i32) -> void = {
+  let path: str = paths[id]
+  let py: i32 = ends(path,".py")
+  if (py == 0 && ends(path,".ic") == 0 && (brief_language(path) & 1) == 0) { return }
+  let previous: i32 = incomplete[0]
+  incomplete[0] = 0
+  sem_lex(n,py,1)
+  parse_files[0] += 1
+  if (incomplete[0]) { parse_errors[0] += 1 }
+  incomplete[0] = previous
+}
+dirty_hash(path: str) -> void = {
+  quoted(path); put(":")
+  if (overflow[0] || hash_bytes[0] >= 67108864 || git_changes[0] >= 4096) { put("null"); hash_gaps[0] += 1; return }
+  let n: i32 = ic_read_beneath(repo(),path,dirty_bytes,4194305)
+  if (n > 0) { hash_bytes[0] += n }
+  if (n < 0 || n > 4194304) { put("null"); hash_gaps[0] += 1; return }
+  quoted(digest(ic_str_view(dirty_bytes,n)))
+}
+inventory_git(indexing: i32) -> void = {
+  let n: i32 = open_history() ? -1 : ic_git_diff("HEAD","",delta_buf,8388608)
+  if (indexing == 0 && n >= 0) {
+    put(",\"gitRoot\":"); quoted(rpc_checkout())
+    put(",\"headCommit\":"); quoted(head_oid())
+  }
+  let start: i32 = written[0]
+  hash_gaps[0] = 0; hash_bytes[0] = 0
+  put(indexing ? ",\"indexedDirtyFiles\":[" : ",\"dirtyFiles\":[")
+  if (delta_rows(n,1,2)) {
+    written[0] = start
+    put(indexing ? ",\"indexedGitUnavailable\":true" : ",\"degradedGitState\":[\"Git status unavailable\"]")
+    return
+  }
+  put(indexing ? "],\"indexedDirtyFileHashes\":{" : "],\"dirtyFileHashes\":{")
+  delta_rows(n,1,3)
+  put("}")
+  if (indexing) {
+    if (hash_gaps[0]) { put(",\"indexedHashGaps\":"); num(hash_gaps[0]) }
+  } else {
+    put(",\"degradedGitState\":")
+    put(hash_gaps[0] ? "[\"Some dirty files were unavailable or exceeded the hash budget\"]" : "[]")
+  }
+}
+report_hashes(indexing: i32) -> void = {
+  let n: i32 = ic_area_read(repo(),0,"@analysis",scip_data,1048577)
+  let present: i32 = n > 0 && n <= 1048576
+  let data: str = ic_str_view(scip_data,present ? n : 0)
+  let invalid: i32 = n != -1 && (present == 0 || ic_str_indexof(data,"\"findings\":[") < 0)
+  let stale: i32 = present && ic_str_indexof(data,state()) < 0
+  if (present && indexing == 0) {
+    let doc: i32 = store_doc(data)
+    invalid = doc == 0 || kind_of[field(doc,"findings")] != 91 || hex_digest(prop(doc,"workspaceStateDigest")) == 0
+    stale = same(prop(doc,"workspaceStateDigest"),state()) == 0
+  }
+  for i in 0..2 {
+    put(i ? (indexing ? ",\"indexedExternalSymbolReportHashes\":{" : ",\"externalSymbolReportHashes\":{") : (indexing ? ",\"indexedExternalRiskReportHashes\":{" : ",\"externalRiskReportHashes\":{"))
+    if (present && ic_str_indexof(data,i ? "\"symbols\":[{" : "\"findings\":[{") >= 0) {
+      put("\"@analysis\":"); quoted(digest(data))
+    }
+    put("}")
+    if (indexing == 0) {
+      put(i ? ",\"externalSymbolReportDiagnostics\":" : ",\"externalRiskReportDiagnostics\":")
+      put(invalid ? "[\"Unreadable analysis report\"]" : stale ? "[\"Analysis workspace digest mismatch\"]" : "[]")
+    }
+  }
+}
+publish_index() -> i32 = {
+  let start: i32 = written[0]
+  let old: i32 = overflow[0]
+  let stamp: u8[32] = {0}
+  if (ic_timestamp(stamp) == 20) {
+    put("{\"workspace\":"); quoted(state()); put(",\"indexedAt\":"); quoted(ic_str_view(stamp,20))
+    if (syntax_checked[0]) { put(",\"parserErrorCount\":"); num(parse_errors[0]) }
+    inventory_git(1); report_hashes(1); put("}")
+    let n: i32 = written[0]-start
+    if (overflow[0] == 0 && n > 0 && n < 65472) {
+      let body: str = part(output(),start,written[0])
+      ic_copy_at(inventory,0,digest(body)); ic_copy_at(inventory,64,body)
+      ic_area_publish(repo(),0,"@inventory",inventory,n+64,1)
+    }
+  }
+  written[0] = start; overflow[0] = old
+  ic_area_publish(repo(),0,"@index",state_hash,64,1)
+}
+inventory_field(id: i32,key: str,kind: i32) -> void = {
+  let k: i32 = field(id,key)
+  if (k && kind_of[k] == kind) { put(","); quoted(key); put(":"); put(raw[k]) }
+}
+inventory_record(saved: str) -> i32 = {
+  let n: i32 = ic_area_read(repo(),0,"@inventory",inventory,65536)
+  if (n <= 64 || n >= 65536) { return 0 }
+  let s: str = ic_str_view(inventory,n)
+  let body: str = part(s,64,n)
+  let id: i32 = same(part(s,0,64),digest(body)) ? document(body) : 0
+  if (id == 0 || same(prop(id,"workspace"),saved) == 0 || ic_iso_date(prop(id,"indexedAt")) == 0 || ic_byte_index(body,10,0) >= 0 || ic_byte_index(body,13,0) >= 0) {
+    return 0
+  }
+  id
+}
+@static let symbol_stamp: u8[64] = {0}
+@static let symbol_stamp_n: i32[1] = {0}
+// Publish an index time only if the live content, active index and
+// checksummed companion agree. Preserve strings borrowed by the request.
+symbol_inventory() -> void = {
+  symbol_stamp_n[0] = 0; indexed_errors[0] = -1
+  if (rpc_scanned[0] == 0 || same(small_read(repo(),0,"@index"),state()) == 0) { return }
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let id: i32 = inventory_record(state())
+  let stamp: str = prop(id,"indexedAt")
+  let errors: i32 = field(id,"parserErrorCount")
+  if (id && errors && manifest_number(errors)) {
+    let total: i32 = integer(raw[errors])
+    if (total >= 0 && total <= file_count[0]) { indexed_errors[0] = total }
+  }
+  if (id && ic_str_len(stamp) < 64) { symbol_stamp_n[0] = ic_str_copy(stamp,symbol_stamp,64) }
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+}
+symbol_snapshot() -> void = {
+  if (rpc_scanned[0]) { put(",\"snapshotId\":"); quoted(part(state(),0,16)) }
+  if (symbol_stamp_n[0]) { put(",\"indexedAt\":"); quoted(ic_str_view(symbol_stamp,symbol_stamp_n[0])) }
+}
+inventory_status(fresh: i32) -> void = {
+  inventory_git(0); report_hashes(0)
+  put(",\"parserErrorCount\":"); num(parse_errors[0])
+  put(",\"parserCoverage\":{\"kind\":\"native-token-scan\",\"files\":"); num(parse_files[0]); put("}")
+  let saved: str = small_read(repo(),0,"@index")
+  if (hex_digest(saved) == 0) { return }
+  if (fresh == 0) { put(",\"snapshotId\":"); quoted(part(saved,0,16)) }
+  let id: i32 = inventory_record(saved)
+  if (id == 0) { put(",\"inventoryUnavailable\":true"); return }
+  if (facts_live[0] && graph_source[0] == 1) { put(",\"indexedAt\":"); put(fact_stamp[0]) }
+  else { inventory_field(id,"indexedAt",34) }
+  inventory_field(id,"indexedDirtyFiles",91)
+  inventory_field(id,"indexedDirtyFileHashes",123)
+  inventory_field(id,"indexedExternalRiskReportHashes",123)
+  inventory_field(id,"indexedExternalSymbolReportHashes",123)
+  if (field(id,"indexedGitUnavailable")) { put(",\"indexedGitUnavailable\":true") }
+  if (field(id,"indexedHashGaps")) { put(",\"indexedHashesIncomplete\":true") }
+}

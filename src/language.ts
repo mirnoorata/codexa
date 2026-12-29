@@ -27,6 +27,7 @@ const GENERATED_SOURCE_SEGMENTS = new Set(["generated", "__generated__", "gen"])
 
 export function languageForPath(filePath: string): LanguageId {
   const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".ic") return "instacalc";
   if (ext === ".ts" || ext === ".tsx" || ext === ".mts" || ext === ".cts") {
     return "typescript";
   }

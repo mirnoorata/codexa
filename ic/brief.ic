@@ -1,0 +1,140 @@
+// Explicit files and declarations precede dirty paths and lexical matches.
+// Resolve symbols before the final scan, retaining paths across rescans.
+@static let brief_active, brief_seed_only, brief_count, brief_origin: i32[1] = {0}
+@static let brief_paths: str[256] = {""}
+@static let brief_pool: u8[262144] = {0}
+@static let brief_order: i32[65536] = {0}
+@static let brief_priority: i32[65536] = {0}
+prepare_brief(n: i32) -> i32 = {
+  brief_count[0] = 0
+  for i in 0..n { brief_priority[i] = 0; affected[i] = 0 }
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--file") == 0 && same(keys[i],"--symbol") == 0) { continue }
+    let id: i32 = file_id(brief_paths[i])
+    if (id < 0) { return 4 }
+    if (brief_priority[id]) { continue }
+    brief_order[brief_count[0]] = id
+    brief_count[0] += 1
+    brief_priority[id] = brief_count[0]
+  }
+  if (task_overlay[0]) {
+    let files: i32 = field(task_overlay[0],"files")
+    if (files && kind_of[files] != 91) { return 17 }
+    for i in (files+1)..after[files] {
+      if (kind_of[i] != 34 || task_path(value[i]) == 0) { return 17 }
+      let id: i32 = file_id(value[i])
+      if (id < 0) { return 4 }
+      if (brief_priority[id]) { continue }
+      brief_order[brief_count[0]] = id; brief_count[0] += 1
+      brief_priority[id] = brief_count[0]
+    }
+  }
+  if (has("--diff")) {
+    if (open_history()) { return 18 }
+    let rc: i32 = delta_rows(ic_git_diff("HEAD","",delta_buf,8388608),0,1)
+    reset_output()
+    if (rc) { return rc }
+    for i in 0..n {
+      if (affected[i] && brief_priority[i] == 0) {
+        brief_order[brief_count[0]] = i
+        brief_count[0] += 1
+        brief_priority[i] = brief_count[0]
+      }
+    }
+  }
+  if (brief_seed_only[0] && brief_count[0] == 0) { return 4 }
+  0
+}
+// A cross-language task can have multiple entry points without an import
+// edge between them. Add at most one top implementation per language from
+// the first three results. A data file can also lead to a ranked test.
+brief_language(path: str) -> i32 = {
+  if (ends(path,".ts") || ends(path,".tsx") || ends(path,".js") || ends(path,".jsx")) { return 1 }
+  if (ends(path,".py")) { return 2 }
+  if (ends(path,".ic")) { return 4 }
+  if (ends(path,".c") || ends(path,".cpp") || ends(path,".h")) { return 8 }
+  0
+}
+shared_brief_term(a: i32,b: i32) -> i32 = {
+  if (hits[a] && hits[b]) { return 1 }
+  for i in 0..word_count[0] {
+    if (freq[a*16+i] && freq[b*16+i] && ic_str_len(word[i]) >= 4 && same(word[i],"tests") == 0 && same(word[i],"test") == 0) { return 1 }
+  }
+  0
+}
+brief_walk(best: i32,count: i32,depth: i32) -> i32 = {
+  let pinned: i32 = brief_active[0] && brief_count[0]
+  let table: i32 = is_prose(paths[best])
+  let secondary: i32 = -1
+  if (table == 0 && pinned == 0 && total_hits[0] == 0) {
+    let primary: i32 = brief_language(paths[best])
+    for i in 0..count {
+      if (i >= 3 || primary == 0) { break }
+      let id: i32 = ranked[i]
+      let lang: i32 = brief_language(paths[id])
+      if (lang && lang != primary && is_test(paths[id]) == 0 && line_no[id] && shared_brief_term(best,id)) { secondary = id; break }
+    }
+  }
+  if (pinned == 0 && secondary < 0 && table == 0) { return walk(best,0,depth) }
+  for i in 0..file_count[0] { visited[i] = -1 }
+  let n: i32 = 0
+  if (pinned) {
+    for i in 0..brief_count[0] {
+      if (i >= count) { break }
+      let id: i32 = brief_order[i]
+      visited[id] = 0; queue[n] = id; n += 1
+    }
+  } else {
+    visited[best] = 0; queue[n] = best; n += 1
+    if (secondary >= 0) { visited[secondary] = 0; queue[n] = secondary; n += 1 }
+  }
+  if (table && (pinned == 0 || brief_seed_only[0] == 0)) {
+    for i in 0..count {
+      if (i >= 3) { break }
+      let id: i32 = ranked[i]
+      if (visited[id] < 0 && line_no[id] && is_test(paths[id]) && shared_brief_term(best,id)) {
+        visited[id] = 0; queue[n] = id; n += 1
+      }
+    }
+  }
+  expand_walk(n,0,depth)
+}
+brief_command(cmd: str,limit: i32) -> i32 = {
+  let budget: i32 = integer(opt("--budget","3000"))
+  let depth: i32 = change_depth(3)
+  if (has("--snippets") && has("--no-snippets")) { return 1 }
+  if (budget < 128 || budget > 1000000) { return 1 }
+  if (has("--budget") && limit > budget/100) { limit = budget/100 }
+  if (depth < 1 || depth > 64) { return 1 }
+  let q: str = opt("--query",opt("--task",""))
+  let combined: u8[1025] = {0}
+  if (has("--query") && has("--task")) {
+    let p: i32[1] = {0}
+    if (ic_str_len(q)+ic_str_len(opt("--task","")) >= 1024) { return 2 }
+    ic_buf_str(combined,p,1025,opt("--task","")); ic_buf_str(combined,p,1025," "); ic_buf_str(combined,p,1025,q)
+    q = ic_str_view(combined,p[0])
+  }
+  brief_seed_only[0] = ic_str_len(q) == 0
+  let seeds: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--file") == 0 && same(keys[i],"--symbol") == 0) { continue }
+    if (seeds >= 64) { return 1 }
+    let path: str = args[i]
+    if (same(keys[i],"--symbol")) {
+      let rc: i32 = run_query("explain",path,"","",1,1,1,0)
+      if (rc) { return rc }
+      path = paths[brief_origin[0]]
+    }
+    if (ic_str_len(path) >= 4096) { return 1 }
+    let pos: i32 = seeds*4096
+    ic_copy_at(brief_pool,pos,path)
+    brief_paths[i] = part(ic_str_view(brief_pool,pos+ic_str_len(path)),pos,pos+ic_str_len(path))
+    seeds += 1
+  }
+  if (brief_seed_only[0] && seeds == 0 && has("--diff") == 0) { return 2 }
+  brief_active[0] = seeds || has("--diff")
+  if (brief_seed_only[0]) { semantic[0] = 0 }
+  let rc: i32 = run_query(cmd,q,"","",limit,depth,has("--json"),has("--no-snippets") == 0)
+  brief_active[0] = 0
+  rc
+}

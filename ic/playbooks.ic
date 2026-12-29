@@ -1,0 +1,98 @@
+// Stable module URIs name a live, bounded in-memory playbook. A client
+// cannot turn a resource URI into a read of a file in the checkout.
+@static let book_names: u8[4096] = {0}
+@static let book_data: u8[524288] = {0}
+@static let book_uri, book_body: str[32] = {""}
+@static let book_next: i32[1] = {0}
+book_filename(name: str,buf: u8[]) -> i32 = {
+  let key: u8[8192] = {0}
+  let sha: u8[41] = {0}
+  let n: i32 = ic_str_len(name)
+  if (n > 4096) { return 0 }
+  ic_copy_at(key,0,"module"); ic_copy_at(key,7,name)
+  ic_sha1_text(ic_str_view(key,n+7),sha)
+  let p: i32[1] = {0}
+  ic_buf_str(key,p,8191,"module-artifact-v1"); key[p[0]] = 0; p[0] += 1
+  ic_buf_str(key,p,8191,ic_str_view(sha,16)); key[p[0]] = 0; p[0] += 1
+  ic_buf_str(key,p,8191,"path"); key[p[0]] = 0; p[0] += 1
+  ic_buf_str(key,p,8191,name)
+  ic_sha1_text(ic_str_view(key,p[0]),sha)
+  let pos: i32 = 0
+  let gap: i32 = 0
+  for i in 0..n {
+    let c: i32 = byte_at(name,i)
+    if (c >= 65 && c <= 90) { c += 32 }
+    let letter: i32 = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+    if (pos == 0 && letter == 0) { continue }
+    if (letter == 0 && c != 46 && c != 45 && c != 95) { gap = 1; continue }
+    if (gap) { buf[pos] = u8(45); pos += 1; gap = 0 }
+    if (pos == 64) { break }
+    buf[pos] = u8(c); pos += 1
+    if (pos == 64) { break }
+  }
+  while (pos && (buf[pos-1] == 46 || buf[pos-1] == 45 || buf[pos-1] == 95)) { pos -= 1 }
+  if (pos == 0) { ic_copy_at(buf,0,"root"); pos = 4 }
+  buf[pos] = u8(45)
+  ic_copy_at(buf,pos+1,ic_str_view(sha,16)); ic_copy_at(buf,pos+17,".md")
+  pos+20
+}
+remember_book(name: str,uri: str,count: i32) -> void = {
+  let slot: i32 = -1
+  for i in 0..32 { if (same(book_uri[i],uri)) { slot = i; break } }
+  if (slot < 0) {
+    slot = book_next[0]; book_next[0] = (slot+1)%32
+    let at: i32 = slot*128
+    ic_copy_at(book_names,at,uri)
+    book_uri[slot] = part(ic_str_view(book_names,4096),at,at+ic_str_len(uri))
+  }
+  let start: i32 = written[0]
+  put("# Module playbook\n\n    "); put(name)
+  put("\n\n## Read first\n\n")
+  for pass in 0..2 {
+    if (pass) { put("\n## Related tests in this selection\n\n") }
+    let found: i32 = 0
+    for j in 0..count {
+      let path: str = paths[ranked[j]]
+      if (is_test(path) != pass || same(group_name(path),name) == 0) { continue }
+      if (written[0]-start+ic_str_len(path) > 15700) { put("\nAdditional paths omitted.\n"); break }
+      put("    "); put(path); put("\n"); found += 1
+    }
+    if (found == 0) { put("None selected.\n") }
+  }
+  put("\nCheck callers before changing a public interface. Run the relevant tests and review the diff.\n")
+  let size: i32 = written[0]-start
+  let offset: i32 = slot*16384
+  if (size > 16384 || overflow[0]) { overflow[0] = 1; written[0] = start; return }
+  ic_copy_at(book_data,offset,part(output(),start,written[0]))
+  book_body[slot] = part(ic_str_view(book_data,524288),offset,offset+size)
+  written[0] = start
+}
+// These offsets belong to the current response. Reuse the exact emitted
+// resource identities for the decision summary, without rebuilding books.
+@static let packet_book_start, packet_book_end, packet_book_total: i32[1] = {0}
+packet_books(count: i32) -> void = {
+  put(",\"targetPlaybooks\":[")
+  packet_book_start[0] = written[0]
+  let emitted: i32 = 0
+  for i in 0..count {
+    if (emitted == 20) { break }
+    let name: str = group_name(paths[ranked[i]])
+    let seen: i32 = 0
+    for j in 0..i { if (same(group_name(paths[ranked[j]]),name)) { seen = 1; break } }
+    if (seen) { continue }
+    let buf: u8[96] = {0}
+    let n: i32 = book_filename(name,buf)
+    if (n == 0) { continue }
+    let filename: str = ic_str_view(buf,n)
+    if (emitted) { put(",") }
+    put("{\"module\":"); quoted(name); put(",\"uri\":\"")
+    let start: i32 = written[0]
+    put("codexa://repo/codebase/playbooks/"); put(filename)
+    remember_book(name,part(output(),start,written[0]),count)
+    put("\",\"path\":\".codex/codebase/playbooks/"); put(filename); put("\"}")
+    emitted += 1
+    if (emitted <= 4) { packet_book_end[0] = written[0] }
+  }
+  packet_book_total[0] = emitted
+  put("]")
+}

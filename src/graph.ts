@@ -26,6 +26,7 @@ export interface GraphTarget {
 export function buildGraphEdges(index: CodexaIndex): GraphEdgeFact[] {
   const filesByPath = new Map(index.files.map((file) => [file.path, file]));
   const symbolsById = new Map(index.symbols.map((symbol) => [symbol.id, symbol]));
+  const exportsByPath = new Map<string, SymbolFact[]>();
   const edges: GraphEdgeFact[] = [];
   const seen = new Set<string>();
   const add = (
@@ -72,6 +73,9 @@ export function buildGraphEdges(index: CodexaIndex): GraphEdgeFact[] {
     }
     add("DEFINES", fileTarget(file), symbolTarget(symbol), symbol.confidence, `defines ${symbol.qualifiedName}`, 3, symbol.source);
     if (symbol.exported) {
+      const exported = exportsByPath.get(symbol.path) ?? [];
+      exported.push(symbol);
+      exportsByPath.set(symbol.path, exported);
       add(symbol.kind === "interface" || symbol.kind === "type" || symbol.kind === "enum" ? "TYPE_EXPORTS" : "EXPORTS", fileTarget(file), symbolTarget(symbol), symbol.confidence, `exports ${symbol.qualifiedName}`, 2.8, symbol.source);
     }
     if (symbol.kind === "route") {
@@ -92,7 +96,7 @@ export function buildGraphEdges(index: CodexaIndex): GraphEdgeFact[] {
       continue;
     }
     add("IMPORTS", fileTarget(from), fileTarget(to), imp.confidence, `imports ${imp.importedName ?? "*"} from ${imp.specifier}`, 3, imp.source);
-    const importedSymbol = importedSymbolForEdge(index.symbols, imp);
+    const importedSymbol = importedSymbolForEdge(exportsByPath.get(imp.resolvedPath) ?? [], imp);
     if (importedSymbol) {
       add("IMPORTS", fileTarget(from), symbolTarget(importedSymbol), imp.confidence, `imports ${imp.importedName ?? importedSymbol.name} from ${imp.specifier}`, 3.2, imp.source);
     }
@@ -312,11 +316,10 @@ function endpointMatches(endpointToRoute: Map<string, { usage: UsageSiteFact; ro
   return compatible.flatMap(([, values]) => values);
 }
 
-function importedSymbolForEdge(symbols: SymbolFact[], imp: ImportEdgeFact): SymbolFact | undefined {
+function importedSymbolForEdge(candidates: SymbolFact[], imp: ImportEdgeFact): SymbolFact | undefined {
   if (!imp.resolvedPath || !imp.importedName || imp.importedName === "*") {
     return undefined;
   }
-  const candidates = symbols.filter((symbol) => symbol.path === imp.resolvedPath && symbol.exported);
   if (imp.importedName === "default") {
     return candidates.find((symbol) => symbol.name === "default");
   }

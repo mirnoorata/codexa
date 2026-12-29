@@ -1,0 +1,59 @@
+// Bootstrap with the stock SDK. Keep every argument separate through exec.
+@static let pool: u8[524288] = {0}
+@static let args: u8[65536] = {0}
+@static let cursor, length, count, invalid: i32[1] = {0}
+join(a: str,b: str) -> str = {
+  let start: i32 = cursor[0]
+  if (start+ic_str_len(a)+ic_str_len(b) >= 524288) { invalid[0] = 1; return "" }
+  ic_buf_str(pool,cursor,524288,a); ic_buf_str(pool,cursor,524288,b)
+  ic_str_substr(ic_str_view(pool,cursor[0]),start,cursor[0]-start)
+}
+env(key: str,fallback: str) -> str = {
+  let buf: u8[4097] = {0}
+  let n: i32 = ic_getenv(key,buf,4097)
+  if (n >= 4096) { invalid[0] = 1; return "" }
+  if (n <= 0) { return fallback }
+  join(ic_str_view(buf,n),"")
+}
+arg(index: i32) -> str = {
+  let buf: u8[8192] = {0}
+  if (ic_argv_len(index) >= 8192) { invalid[0] = 1; return "" }
+  join(ic_str_view(buf,ic_argv_copy(index,buf,8192)),"")
+}
+add(s: str) -> void = {
+  if (length[0]+ic_str_len(s)+1 >= 65536) { invalid[0] = 1; return }
+  ic_buf_str(args,length,65536,s)
+  args[length[0]] = 0; length[0] += 1; count[0] += 1
+}
+run() -> i32 = {
+  if (invalid[0]) { return 1 }
+  let rc: i32 = ic_spawn_wait(args,length[0],count[0])
+  count[0] = 0; length[0] = 0
+  rc
+}
+exists(path: str) -> i32 = {
+  let buf: u8[4096] = {0}
+  if (ic_str_len(path) >= 4096) { return 0 }
+  ic_file_exists(buf,ic_str_copy(path,buf,4096)) == 1
+}
+// Reserve an exclusive private directory on the destination filesystem.
+// Cleanup never accepts a user-supplied path.
+@static let scratch: str[1] = {""}
+begin_work() -> i32 = {
+  let num: u8[32] = {0}
+  let pos: i32[1] = {0}
+  ic_buf_i64(num,pos,32,ic_clock_ns())
+  add("mkdir"); add("-p"); add("ic/build")
+  if (run()) { return 1 }
+  let path: str = join("ic/build/native-",ic_str_view(num,pos[0]))
+  add("mkdir"); add("-m"); add("700"); add(path)
+  if (run()) { return 1 }
+  scratch[0] = path
+  0
+}
+end_work(status: i32) -> i32 = {
+  invalid[0] = 0; length[0] = 0; count[0] = 0
+  add("rm"); add("-rf"); add("--"); add(scratch[0])
+  if (run()) { return 1 }
+  status
+}

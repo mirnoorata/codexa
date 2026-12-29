@@ -1,0 +1,124 @@
+// Statements are persisted in the checksummed snapshot. The identifier
+// follows stableId("task-invariant-v1", normalizedStatement.toLowerCase()).
+@static let inv_pool: u8[16384] = {0}
+@static let inv_name, inv_statement: str[12] = {""}
+@static let inv_count, inv_blocked: i32[1] = {0}
+@static let inv_status: i32[12] = {0}
+add_invariant(s: str) -> i32 = {
+  let buf: u8[1200] = {0}
+  let pos: i32[1] = {0}
+  ic_buf_str(buf,pos,1200,"task-invariant-v1")
+  let start: i32 = pos[0]+1
+  let n: i32 = 0
+  let pending: i32 = 0
+  let units: i32 = 0
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if (c <= 32) { pending = n > 0; continue }
+    if (pending) { buf[start+n] = u8(32); n += 1; units += 1; pending = 0 }
+    if (c < 128 || c >= 192) { units += 1 }
+    if (c >= 240) { units += 1 }
+    if (units > 280 || n >= 1120) { return 1 }
+    buf[start+n] = u8(c); n += 1
+  }
+  let statement: str = part(ic_str_view(buf,start+n),start,start+n)
+  if (n == 0 || safe_name(statement) == 0) { return 1 }
+  let slot: i32 = inv_count[0]
+  // The last scratch slot allows a duplicate at the 12-condition limit.
+  let offset_in_pool: i32 = slot*1200
+  ic_copy_at(inv_pool,offset_in_pool,statement)
+  for i in start..(start+n) {
+    let c: i32 = i32(buf[i])
+    if (c >= 65 && c <= 90) { buf[i] = u8(c+32) }
+  }
+  let sha: u8[41] = {0}
+  ic_sha1_text(ic_str_view(buf,start+n),sha)
+  let id: i32 = offset_in_pool+1120
+  ic_copy_at(inv_pool,id,"inv-"); ic_copy_at(inv_pool,id+4,ic_str_view(sha,16))
+  let pool: str = ic_str_view(inv_pool,id+20)
+  let name: str = part(pool,id,id+20)
+  for j in 0..slot { if (same(name,inv_name[j])) { return 0 } }
+  if (slot >= 12) { return 1 }
+  inv_name[slot] = name
+  inv_statement[slot] = part(pool,offset_in_pool,offset_in_pool+n)
+  inv_status[slot] = 0
+  inv_count[0] += 1
+  0
+}
+emit_invariants(filter: i32,json: i32) -> void = {
+  let count: i32 = 0
+  for i in 0..inv_count[0] {
+    if (filter >= 0 && inv_status[i] != filter) { continue }
+    if (json) {
+      if (count) { put(",") }
+      put("{\"id\":"); quoted(inv_name[i]); put(",\"statement\":"); quoted(inv_statement[i]); put("}")
+    } else {
+      put(inv_name[i]); put("  "); put(inv_statement[i]); put("\n")
+    }
+    count += 1
+  }
+}
+review_invariants(review: i32,json: i32) -> i32 = {
+  if (inv_count[0] == 0 && has("--invariant-review") == 0) { return 0 }
+  if (json) { put(",\"invariants\":[") } else { put("Task invariants\n") }
+  emit_invariants(-1,json)
+  if (json) { put("]") }
+  if (review == 0) { return 0 }
+  if (json) { put(",\"invariantReview\":{\"unknownInvariantIds\":[") }
+  let unknown: i32 = 0
+  let total: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--invariant-review") == 0) { continue }
+    total += 1
+    let doc: i32 = document(args[i])
+    let name: str = prop(doc,"invariantId")
+    let status: str = prop(doc,"status")
+    let ev: i32 = field(doc,"evidence")
+    if (total > 12 || ic_str_len(name) == 0 || ic_str_len(name) > 160 || kind_of[ev] != 91 || (same(status,"violated") == 0 && same(status,"satisfied") == 0)) { return 17 }
+    let k: i32 = doc+1
+    let fields: i32 = 0
+    while (k < after[doc]) { fields += 1; k = after[k+1] }
+    if (fields != 3 || after[ev]-ev > 9) { return 17 }
+    for j in (ev+1)..after[ev] {
+      let text: str = value[j]
+      if (kind_of[j] != 34 || ic_str_len(text) == 0 || ic_str_len(text) > 280) { return 17 }
+      let start: i32 = 0
+      while (start < ic_str_len(text) && byte_at(text,start) <= 32) { start += 1 }
+      if (start == ic_str_len(text)) { return 17 }
+    }
+    let found: i32 = 0
+    for j in 0..inv_count[0] {
+      if (same(name,inv_name[j])) {
+        found = 1
+        if (inv_status[j] != 2) { inv_status[j] = same(status,"violated") ? 2 : 1 }
+      }
+    }
+    if (found == 0) {
+      if (json) { if (unknown) { put(",") }; quoted(name) }
+      else { put("Unknown invariant  "); put(name); put("\n") }
+      unknown += 1
+    }
+  }
+  inv_blocked[0] = unknown > 0
+  for i in 0..inv_count[0] { if (inv_status[i] != 1) { inv_blocked[0] = 1 } }
+  if (json) { put("],\"missing\":[") } else { put("Unreviewed\n") }
+  emit_invariants(0,json)
+  if (json) { put("],\"violated\":[") } else { put("Violated\n") }
+  emit_invariants(2,json)
+  if (json) { put("],\"reviews\":[") }
+  let emitted: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--invariant-review") == 0) { continue }
+    let doc: i32 = document(args[i])
+    let name: str = prop(doc,"invariantId")
+    for j in 0..inv_count[0] {
+      if (same(name,inv_name[j]) == 0 || (inv_status[j] == 2 && same(prop(doc,"status"),"satisfied"))) { continue }
+      if (json && emitted) { put(",") }
+      canonical(doc)
+      if (json == 0) { put("\n") }
+      emitted += 1
+    }
+  }
+  if (json) { put("]}") }
+  0
+}

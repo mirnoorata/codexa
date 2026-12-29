@@ -1,0 +1,211 @@
+// File estimates for compact summaries. Keep query scores
+// and the graph queue intact. File history is sampled once per request.
+@static let rank_ready, rank_git, rank_bytes, rank_count: i32[1] = {0}
+@static let rank_dirty, rank_churn, rank_new, rank_done: i32[65536] = {0}
+@static let rank_usage, rank_imports, rank_symbols, rank_risk: i32[65536] = {0}
+@static let file_score: f64[65536] = {0.0}
+rank_changes(n: i32,worktree: i32) -> void = {
+  let s: str = ic_str_view(delta_buf,n)
+  let i: i32 = 0
+  while (i < n) {
+    let a: i32 = i
+    while (i < n && delta_buf[i] != 0) { i += 1 }
+    let id: i32 = file_id(part(s,a+1,i))
+    if (id >= 0 && rank_new[id] == 0) {
+      if (worktree) { rank_dirty[id] = 1 } else { rank_churn[id] += 1 }
+      if (delta_buf[a] == 'A' || delta_buf[a] == '?') { rank_new[id] = 1 }
+    }
+    i += 1
+  }
+}
+// Only the lexical counts survive a request. The inventory digest covers
+// the ordered paths, config and source bytes. A failed or partial scan
+// invalidates the cache. Recompute the graph and Git terms independently.
+@static let rank_inventory: u8[64] = {0}
+@static let rank_cached: i32[65536] = {0}
+@static let rank_inventory_n: i32[1] = {0}
+rank_prepare() -> void = {
+  rank_ready[0] = 1; rank_git[0] = 0; rank_bytes[0] = 0; rank_count[0] = 0
+  let reuse: i32 = rpc_scanned[0] && rank_inventory_n[0] == file_count[0] && same(ic_str_view(rank_inventory,64),state())
+  rank_inventory_n[0] = rpc_scanned[0] ? file_count[0] : -1
+  if (rpc_scanned[0] && reuse == 0) { ic_copy_at(rank_inventory,0,state()) }
+  for i in 0..file_count[0] {
+    if (reuse == 0) { rank_cached[i] = 0 }
+    rank_dirty[i] = 0; rank_churn[i] = 0; rank_new[i] = 0; rank_done[i] = 0
+  }
+  if (open_history()) { return }
+  let n: i32 = ic_git_diff(head_oid(),"",delta_buf,8388608)
+  if (delta_rows(n,0,0)) { return }
+  checkout_delta[0] = git_changes[0]
+  rank_git[0] = 1
+  rank_changes(n,1)
+  let ref: u8[48] = {0}
+  ic_copy_at(ref,0,head_oid())
+  for step in 0..8 {
+    ref[40+step] = u8(94)
+    let parent: str = ic_str_view(ref,41+step)
+    if (ic_git_ref(parent,ref_buf)) {
+      for i in 0..file_count[0] { if (rank_new[i] == 0) { rank_churn[i] += 1 } }
+      break
+    }
+    n = ic_git_diff(parent,ic_str_view(ref,40+step),delta_buf,8388608)
+    if (n < 0) { break }
+    rank_changes(n,0)
+  }
+}
+rank_source(id: i32,len: i32) -> void = {
+  let py: i32 = ends(paths[id],".py")
+  let n: i32 = sem_tokens(len,py)
+  let imported: i32[257] = {0}
+  let heads: i32[4096] = {0}
+  let links: i32[257] = {0}
+  let count: i32 = 0
+  let i: i32 = 4
+  while (i < n) {
+    let word: str = sx[i]
+    let prev: str = sx[i-1]
+    i += 1
+    if (sem_word(word) == 0) { continue }
+    if (same(word,"import") && same(prev,".") == 0 && same(sx[i],"(") == 0 && same(sx[i],".") == 0) {
+      rank_imports[id] += 1
+      while (i < n && same(sx[i],";") == 0 && (py == 0 || sl[i] == sl[i-1])) {
+        let token: str = sx[i]
+        i += 1
+        if (byte_at(token,0) == 34 || byte_at(token,0) == 39) { break }
+        if (sem_word(token) && same(token,"type") == 0 && same(token,"from") == 0 && same(token,"as") == 0 && same(sx[i],"as") == 0) {
+          if (count < 256) {
+            let slot: i32 = sem_slot(token)
+            count += 1; imported[count] = i-1
+            links[count] = heads[slot]; heads[slot] = count
+          } else { rank_done[id] = 2 }
+          rank_usage[id] += 1
+        }
+      }
+      continue
+    }
+    if (same(prev,"function") || same(prev,"def") || same(prev,"class") || same(prev,"interface") || same(prev,"enum") || same(prev,"type") || same(prev,"const") || same(prev,"let") || same(prev,"var")) {
+      rank_symbols[id] += 1; continue
+    }
+    // A constructor declaration and a new-expression are not call sites.
+    if (py == 0 && same(sx[i],"(") && (same(prev,"new") || (same(word,"constructor") && pair_at[i] > i && same(sx[pair_at[i]+1],"{")))) { continue }
+    if (same(sx[i],"(") && same(word,"if") == 0 && same(word,"for") == 0 && same(word,"while") == 0 && same(word,"switch") == 0 && same(word,"catch") == 0 && same(word,"return") == 0) { rank_usage[id] += 1 }
+    if (count && same(prev,".") == 0) {
+      let j: i32 = heads[sem_slot(word)]
+      while (j) {
+        if (same(sx[imported[j]],word)) { rank_usage[id] += 1; break }
+        j = links[j]
+      }
+    }
+  }
+}
+rank_file(id: i32) -> void = {
+  if (rank_ready[0] == 0) { rank_prepare() }
+  if (rank_done[id]) { return }
+  rank_done[id] = 1
+  if (rank_cached[id] == 0) { rank_usage[id] = 0; rank_imports[id] = 0; rank_symbols[id] = 0 }
+  let path: str = paths[id]
+  let len: i32 = sizes[id]
+  if (len > 0 && rank_bytes[0]+len <= 2097152 && rank_count[0] < 64) {
+    rank_count[0] += 1; rank_bytes[0] += len
+    let end: i32 = retained_end[id]
+    if (rank_cached[id] == 0) {
+      if (end >= len) {
+        ic_copy_at(source,0,part(ic_str_view(retained,end),end-len,end)); rank_source(id,len)
+        if (rpc_scanned[0] && rank_done[id] == 1) { rank_cached[id] = 1 }
+      } else if (read_source(id) == len) { rank_source(id,len) }
+      else { rank_done[id] = 2 }
+    }
+  } else if (len != 0) {
+    rank_done[id] = 2; rank_cached[id] = 0
+    rank_usage[id] = 0; rank_symbols[id] = 0
+  }
+  rank_risk[id] = sem_public(path)*2
+  let value: f64 = log2(1.0+f64(degree[id]))+log2(1.0+f64(rank_usage[id]))
+  value += f64(rank_symbols[id] > 20 ? 20 : rank_symbols[id])/4.0
+  value += f64(rank_surface(path))
+  value += f64(rank_churn[id])/4.0
+  if (is_test(path)) { value += 0.5 }
+  if (rank_dirty[id]) { value += 3.0 }
+  value += f64(rank_risk[id])
+  if (generated_path(path)) { value -= 2.0 }
+  file_score[id] = value
+}
+rank_number(v: f64) -> void = {
+  if (v == f64(i32(v))) { num(i32(v)); return }
+  let buf: u8[64] = {0}
+  for prec in 1..21 {
+    let n: i32 = ic_fmt_f64(v,prec,buf,64)
+    if (ic_parse_f64(buf,n) == v || prec == 20) { put(ic_str_view(buf,n)); return }
+  }
+}
+rank_surface(path: str) -> i32 = {
+  (ic_str_indexof(path,"/api/") >= 0 || ic_str_indexof(path,"app.") >= 0 || ic_str_indexof(path,"index.") >= 0) ? 2 : 0
+}
+rank_counts(id: i32) -> void = {
+  if (rank_git[0]) { put(",\"dirty\":"); boolean(rank_dirty[id]) }
+  if (rank_done[id] == 1) {
+    put(",\"symbolCount\":"); num(rank_symbols[id]); put(",\"usageCount\":"); num(rank_usage[id])
+    put(",\"importCount\":"); num(rank_imports[id])
+  } else { put(",\"partial\":true") }
+}
+// A file identity is directly observed only when this call read the
+// whole file and the index still represents that exact inventory.
+file_observed(id: i32) -> i32 = {
+  if (id < 0 || id >= file_count[0] || skipped[0] || rpc_scanned[0] == 0 || symbol_stamp_n[0] == 0) { return 0 }
+  sizes[id] >= 0 && retained_end[id] >= sizes[id] && rank_git[0] && rank_dirty[id] == 0
+}
+symbol_rank(id: i32) -> void = {
+  let prior: i32 = incomplete[0]
+  rank_file(id)
+  incomplete[0] = prior
+  let path: str = paths[id]
+  put(",\"source\":\"instacalc\",\"confidence\":"); quoted(file_observed(id) ? "authoritative" : "derived")
+  symbol_snapshot()
+  // The total includes findings beyond the displayed twenty. Only the
+  // rank contribution is capped, matching the indexer's scoring rule.
+  let score: f64 = f64(rank_risk[id])
+  if (risk_available[0] == 1 && same(ic_str_view(tool_bytes,tool_length[0]),"symbol_context")) { score = f64(risk_sum[0])/100.0 }
+  let weight: f64 = score > 12.0 ? 12.0 : score
+  rank_counts(id)
+  put(",\"rank\":"); rank_number(file_score[id]-f64(rank_risk[id])+weight); put(",\"riskScore\":"); rank_number(score)
+  put(",\"rankReasons\":{\"centrality\":"); rank_number(log2(1.0+f64(degree[id])))
+  // Rank reasons are contributions. Neither experimental transitive
+  // scoring nor a task-outcome boost contributes to this estimator.
+  put(",\"transitiveCentrality\":0,\"outcomeHistory\":0")
+  put(",\"usage\":"); rank_number(log2(1.0+f64(rank_usage[id])))
+  put(",\"symbols\":"); rank_number(f64(rank_symbols[id] > 20 ? 20 : rank_symbols[id])/4.0)
+  put(",\"publicSurface\":"); num(rank_surface(path))
+  put(",\"churn\":"); rank_number(f64(rank_churn[id])/4.0)
+  put(",\"testProximity\":"); rank_number(is_test(path) ? 0.5 : 0.0)
+  put(",\"dirtyRisk\":"); num(rank_dirty[id]*3)
+  put(",\"riskScore\":"); rank_number(weight)
+  put(",\"generatedPenalty\":"); num(generated_path(path) ? -2 : 0); put("}")
+}
+compact_file(id: i32,short: i32) -> void = {
+  rank_file(id)
+  let path: str = paths[id]
+  put("{\"path\":"); quoted(path)
+  if (short == 0) {
+    put(",\"language\":"); quoted(source_language(path))
+    rank_counts(id)
+    put(",\"generated\":"); boolean(generated_path(path)); put(",\"test\":"); boolean(is_test(path))
+  }
+  put(",\"rank\":"); rank_number(file_score[id]); put(",\"riskScore\":"); num(rank_risk[id]); put("}")
+}
+proof_files(limit: i32) -> void = {
+  let top: i32[64] = {0}
+  let count: i32 = 0
+  for i in 0..plan_extent[0] {
+    if (i >= 64) { break }
+    let id: i32 = queue[i]
+    rank_file(id)
+    let j: i32 = i
+    while (j && file_score[top[j-1]] < file_score[id]) { top[j] = top[j-1]; j -= 1 }
+    top[j] = id; count += 1
+  }
+  for i in 0..plan_extent[0] {
+    if (i >= limit) { break }
+    if (i) { put(",") }
+    compact_file(i < count ? top[i] : queue[i],1)
+  }
+}
