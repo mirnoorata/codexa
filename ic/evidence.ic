@@ -1,0 +1,352 @@
+// Native records are redacted. Explicit --portable also stores the validated
+// manifest in the original CLI cache, including its producer-supplied text.
+load_doc(path: str) -> i32 = {
+  let n: i32 = ic_read_document(path,request,65536)
+  if (n < 1 || n >= 65536) { return 0 }
+  document(ic_str_view(request,n))
+}
+outcome_ok(o: str,run: i32) -> i32 = {
+  if (same(o,"passed") || same(o,"failed") || same(o,"unknown")) { return 1 }
+  if (run) { return same(o,"timed_out") || same(o,"cancelled") }
+  same(o,"skipped")
+}
+// Read an original CLI record only when both native cache entries are
+// absent. Never fall back after a damaged or inaccessible native entry.
+original_record(key: str,task: str,head: str,current: str) -> i32 = {
+  if (ic_str_len(task) == 0 || ic_str_len(head) != 40 || hex_digest(current) == 0) { return 19 }
+  let size: i32 = ic_area_read(repo(),7,leaf_name(key,".json"),request,65536)
+  if (size <= 0 || size >= 65536) { return 19 }
+  let record: i32 = document(ic_str_view(request,size))
+  if (same(raw[field(record,"schemaVersion")],"1") == 0 || same(prop(record,"artifactId"),key) == 0) { return 19 }
+  if (ic_iso_date(prop(record,"ingestedAt")) == 0 || hex_digest(prop(record,"sourceSha256")) == 0) { return 19 }
+  let id: i32 = field(record,"manifest")
+  if (same(raw[field(id,"schemaVersion")],"1") == 0 || same(prop(id,"kind"),"codexa-verification-summary") == 0 || manifest_ok(id) == 0) { return 19 }
+  let bind: i32 = field(id,"binding")
+  if (same(prop(bind,"taskId"),task) == 0 || same(prop(bind,"headCommit"),head) == 0 || same(prop(bind,"workspaceStateDigest"),current) == 0) { return 19 }
+  let run_status: str = prop(field(id,"run"),"outcome")
+  if (outcome_ok(run_status,1) == 0) { return 19 }
+  let passed: i32 = same(run_status,"passed")
+  let checks: i32 = field(id,"checks")
+  if (kind_of[checks] != 91 || after[checks] <= checks+1) { return 19 }
+  let i: i32 = checks+1
+  while (i < after[checks]) {
+    let kind: str = prop(i,"kind")
+    let status: str = prop(i,"outcome")
+    if ((same(kind,"workflow") == 0 && same(kind,"dependency") == 0) || outcome_ok(status,0) == 0) { return 19 }
+    if (same(status,"passed") == 0) { passed = 0 }
+    i = after[i]
+  }
+  let start: i32 = written[0]
+  canonical(id)
+  let valid: i32 = same(part(key,3,67),digest(part(output(),start,written[0])))
+  written[0] = start
+  if (overflow[0] || valid == 0) { return 19 }
+  if (passed == 0) { failed_reports[0] += 1 }
+  0
+}
+@static let portable_record: u8[65536] = {0}
+prepare_record(key: str,doc: i32,size: i32) -> i32 = {
+  let stamp: u8[21] = {0}
+  if (ic_timestamp(stamp) != 20) { return 0 }
+  reset_output()
+  put("{\"schemaVersion\":1,\"artifactId\":"); quoted(key)
+  put(",\"sourceSha256\":"); quoted(digest(ic_str_view(request,size)))
+  put(",\"ingestedAt\":"); quoted(ic_str_view(stamp,20))
+  put(",\"manifest\":"); canonical(doc); put("}\n")
+  if (overflow[0] || written[0] >= 65536) { return 0 }
+  ic_copy_at(portable_record,0,output())
+  written[0]
+}
+artifact(head: str) -> i32 = {
+  let session: str = opt("--session-id","")
+  if (has("--session-id") && valid_id(session) == 0) { return 9 }
+  let size: i32 = ic_read_document(opt("--file",""),request,65536)
+  if (size <= 0 || size >= 65536) { return 17 }
+  let id: i32 = document(ic_str_view(request,size))
+  if (same(raw[field(id,"schemaVersion")],"1") == 0 || same(prop(id,"kind"),"codexa-verification-summary") == 0) { return 17 }
+  if (manifest_ok(id) == 0) { return 17 }
+  let binding: i32 = field(id,"binding")
+  let task_copy: u8[161] = {0}
+  let task: str = ic_str_view(task_copy,ic_str_copy(prop(binding,"taskId"),task_copy,161))
+  if (same(opt("--task-id",task),task) == 0 || same(prop(binding,"headCommit"),head) == 0) { return 19 }
+  let supplied: str = prop(binding,"workspaceStateDigest")
+  let imported: i32 = same(supplied,state()) == 0
+  if (has("--portable") && imported == 0) { return 19 }
+  if (imported && (hex_digest(supplied) == 0 || same(supplied,git_binding(head)) == 0)) { return 19 }
+  if (ic_str_len(head) == 0 && same(raw[field(binding,"headCommit")],"null") == 0) { return 19 }
+  let run: i32 = field(id,"run")
+  let outcome: str = prop(run,"outcome")
+  if (outcome_ok(outcome,1) == 0 || ic_str_len(prop(run,"id")) == 0 || ic_str_len(prop(run,"category")) == 0) { return 17 }
+  let checks: i32 = field(id,"checks")
+  if (kind_of[checks] != 91 || after[checks] <= checks+1) { return 17 }
+  reset_output(); canonical(id)
+  let canonical_buf: u8[68] = {0}
+  let name: str = leaf_name("va_",digest(output()))
+  let artifact_id: str = ic_str_view(canonical_buf,ic_str_copy(name,canonical_buf,68))
+  let export_size: i32 = 0
+  if (has("--portable")) {
+    export_size = prepare_record(artifact_id,id,size)
+    if (export_size == 0) { return 5 }
+  }
+  reset_output()
+  put("{\"taskId\":"); quoted(task); put(",\"workspaceStateDigest\":"); quoted(state())
+  if (imported) { put(",\"gitWorkspaceStateDigest\":"); quoted(supplied) }
+  put(",\"headCommit\":"); quoted(head); put(",\"outcome\":"); quoted(outcome)
+  put(",\"artifactId\":"); quoted(artifact_id); put(",\"checks\":[")
+  let j: i32 = checks+1
+  let pass: i32 = same(outcome,"passed")
+  while (j < after[checks]) {
+    let kind: str = prop(j,"kind")
+    let status: str = prop(j,"outcome")
+    let target: str = prop(j,"target")
+    if ((same(kind,"workflow") == 0 && same(kind,"dependency") == 0) || outcome_ok(status,0) == 0 || ic_str_len(target) == 0) { return 17 }
+    if (same(status,"passed") == 0) { pass = 0 }
+    if (j > checks+1) { put(",") }
+    put("{\"kind\":"); quoted(kind); put(",\"outcome\":"); quoted(status)
+    put(",\"targetSha256\":"); quoted(digest(target)); put("}")
+    j = after[j]
+  }
+  put("],\"allPassed\":"); boolean(pass); put("}")
+  if (written[0] >= 65536) { return 5 }
+  let leaf: str = leaf_name("@artifact.",artifact_id)
+  if (ic_area_publish(repo(),0,leaf,result,written[0],0) && same(small_read(repo(),0,leaf),output()) == 0) { return 15 }
+  let seal: str = leaf_name("@seal.",artifact_id)
+  let hash: str = digest(output())
+  if (ic_area_publish(repo(),0,seal,hash_buf,64,0) && same(small_read(repo(),0,seal),hash) == 0) { return 15 }
+  if (export_size && ic_area_publish(repo(),7,leaf_name(artifact_id,".json"),portable_record,export_size,0)) {
+    if (original_record(artifact_id,task,head,git_binding(head))) { return 15 }
+  }
+  let recorded: i32 = 0
+  if (ic_str_len(session)) {
+    reset_output(); put("{\"kind\":\"verification\",\"summary\":\"External summary ")
+    put(artifact_id); put(pass ? " reported success.\"}" : " did not report full success.\"}")
+    // Append through the same validated journal and lock as session-memory.
+    if (rpc_arg("--task-id",task) || rpc_arg("--action","remember") || rpc_arg("--entry-json",output())) { return 5 }
+    let lock: i32 = ic_lock_area(repo(),0)
+    if (lock >= 0) {
+      recorded = session_memory(1) == 0
+      ic_unlock_area(lock)
+    }
+  }
+  reset_output(); put("{\"artifactId\":"); quoted(artifact_id); put(",\"allPassed\":"); boolean(pass)
+  if (export_size) { put(",\"portable\":true") }
+  if (ic_str_len(session)) { put(",\"sessionMemoryRecorded\":"); boolean(recorded) }
+  put("}\n")
+  0
+}
+@static let findings: i32[1] = {0}
+analysis_items(a: i32,sarif: i32) -> i32 = {
+  if (kind_of[a] != 91) { return 17 }
+  let j: i32 = a+1
+  while (j < after[a]) {
+    let path: str = prop(j,"path")
+    if (ic_str_len(path) == 0) { path = prop(j,"file") }
+    let rule: str = prop(j,"ruleId")
+    if (ic_str_len(rule) == 0) { rule = prop(j,"check_id") }
+    if (ic_str_len(rule) == 0) { rule = prop(j,"name") }
+    let line: i32 = field(j,"line")
+    if (line == 0) { line = field(field(j,"start"),"line") }
+    if (sarif == 1) {
+      let loc: i32 = field(j,"locations")
+      if (kind_of[loc] != 91 || after[loc] <= loc+1) { return 17 }
+      let physical: i32 = field(loc+1,"physicalLocation")
+      path = prop(field(physical,"artifactLocation"),"uri")
+      line = field(field(physical,"region"),"startLine")
+    }
+    if (begins(path,"./")) { path = part(path,2,ic_str_len(path)) }
+    if (file_id(path) < 0 || ic_str_len(rule) > 256) { return 4 }
+    if (findings[0]) { put(",") }
+    put("{\"path\":"); quoted(path); put(",\"rule\":")
+    if (sarif == 2) {
+      let code: i32 = integer(raw[field(j,"code")])
+      if (code <= 0 || line == 0) { return 17 }
+      put("\"SC"); num(code); put("\"")
+    } else { quoted(rule) }
+    if (line) {
+      if (integer(raw[line]) < 1) { return 17 }
+      put(",\"line\":"); put(raw[line])
+    }
+    put("}"); findings[0] += 1
+    j = after[j]
+  }
+  0
+}
+analysis_import() -> i32 = {
+  let count: i32 = 0
+  put("{\"workspaceStateDigest\":"); quoted(state()); put(",\"findings\":[")
+  for i in 0..nargs[0] {
+    let key: str = keys[i]
+    if (same(key,"--scip-report")) { continue }
+    if (ends(key,"-report") == 0 && same(key,"--sarif") == 0) { continue }
+    let doc: i32 = load_doc(args[i])
+    if (doc == 0) { return 17 }
+    count += 1
+    if (same(key,"--sarif") || same(key,"--codeql-report") || (same(key,"--semgrep-report") && field(doc,"runs"))) {
+      let runs: i32 = field(doc,"runs")
+      if (kind_of[runs] != 91) { return 17 }
+      let j: i32 = runs+1
+      while (j < after[runs]) {
+        let rc: i32 = analysis_items(field(j,"results"),1)
+        if (rc) { return rc }
+        j = after[j]
+      }
+    } else {
+      let items: i32 = field(doc,"results")
+      if (same(key,"--symbol-report")) { items = field(doc,"symbols") }
+      if (same(key,"--generic-report")) {
+        items = field(doc,"findings")
+        if (items == 0) { items = field(doc,"risks") }
+        if (kind_of[doc] == 91) { items = doc }
+      }
+      let rc: i32 = analysis_items(items,0)
+      if (rc) { return rc }
+    }
+  }
+  let status: i32 = run_scanners()
+  if (status) { return status }
+  count += has("--run-codeql")+has("--run-shellcheck")+has("--run-semgrep")
+  if (has("--scip-report")) {
+    put("],\"symbols\":[")
+    for i in 0..nargs[0] {
+      if (same(keys[i],"--scip-report")) {
+        let rc: i32 = scip_read(args[i])
+        if (rc) { return rc }
+        count += 1
+      }
+    }
+  }
+  if (count == 0) { return 1 }
+  put("],\"reports\":"); num(count); put(",\"count\":"); num(findings[0]); put("}\n")
+  if (store_doc(output()) == 0) { return 5 }
+  let rc: i32 = publish("@analysis")
+  if (rc) { return rc }
+  if (has("--no-index") == 0 && publish_index()) { return 15 }
+  0
+}
+@static let artifact_count: i32[1] = {0}
+bound_artifacts(head: str,task: str,json: i32) -> i32 = {
+  let current: str = ""
+  if (json) { put(",\"artifacts\":[") }
+  let count: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--file")) {
+      let file: i32 = file_id(args[i])
+      if (file < 0) { return 4 }
+      in_scope[file] = 1
+    }
+    if (same(keys[i],"--artifact-id")) {
+      let key: str = args[i]
+      let portable: i32 = begins(key,"va_")
+      let expected: str = key
+      let seal: u8[65] = {0}
+      if (portable) {
+        if (hex_digest(part(key,3,ic_str_len(key))) == 0) { return 19 }
+        let size: i32 = ic_area_read(repo(),0,leaf_name("@seal.",key),seal,65)
+        if (size == -1 && ic_area_read(repo(),0,leaf_name("@artifact.",key),seal,1) == -1) {
+          if (ic_str_len(current) == 0) { current = git_binding(head) }
+          if (original_record(key,task,head,current)) { return 19 }
+          if (json) { if (count) { put(",") }; quoted(key) }
+          count += 1
+          continue
+        }
+        if (size != 64) { return 19 }
+        expected = ic_str_view(seal,64)
+      } else if (hex_digest(key) == 0) { return 19 }
+      let body: str = small_read(repo(),0,leaf_name("@artifact.",key))
+      if (same(expected,digest(body)) == 0) { return 19 }
+      let id: i32 = document(body)
+      if (portable && same(prop(id,"artifactId"),key) == 0) { return 19 }
+      if (ic_str_len(task) == 0 || same(prop(id,"taskId"),task) == 0 || same(prop(id,"workspaceStateDigest"),state()) == 0 || same(prop(id,"headCommit"),head) == 0) { return 19 }
+      if (field(id,"gitWorkspaceStateDigest")) {
+        if (ic_str_len(current) == 0) { current = git_binding(head) }
+        if (ic_str_len(current) == 0 || same(prop(id,"gitWorkspaceStateDigest"),current) == 0) { return 19 }
+      }
+      if (same(raw[field(id,"allPassed")],"true") == 0) { failed_reports[0] += 1 }
+      if (json) { if (count) { put(",") }; quoted(key) }
+      count += 1
+    }
+  }
+  if (json) { put("]") }
+  else { num(count); put(" external summaries.\n") }
+  artifact_count[0] = count
+  0
+}
+
+proof(head: str) -> i32 = {
+  let task: str = opt("--task-id","")
+  if (ic_str_len(task) && valid_id(task) == 0) { return 9 }
+  put("{\"workspaceStateDigest\":"); quoted(state()); put(",\"headCommit\":")
+  if (ic_str_len(head)) { quoted(head) } else { put("null") }
+  let git_state: str = git_binding(head)
+  if (ic_str_len(git_state)) { put(",\"gitWorkspaceStateDigest\":"); quoted(git_state) }
+  put(",\"taskId\":"); quoted(task); put(",\"task\":"); quoted(opt("--task",serving[0] ? "Codexa proof card" : ""))
+  let budget: i32 = integer(opt("--budget","1800"))
+  if (budget < 128 || budget > 262144) { return 1 }
+  let limit: i32 = budget/60
+  if (limit > 100) { limit = 100 }
+  let fresh: i32 = same(small_read(repo(),0,"@index"),state())
+  put(",\"freshness\":")
+  if (serving[0]) {
+    put("{\"stale\":"); boolean(fresh == 0)
+    put(",\"reason\":"); quoted(fresh ? "fresh" : "native index missing or stale")
+    symbol_inventory()
+    facts_live[0] = fact_inventory(fresh)
+    if (facts_live[0]) { put(",\"indexedAt\":"); put(fact_stamp[0]) }
+    else if (symbol_stamp_n[0]) { put(",\"indexedAt\":"); quoted(ic_str_view(symbol_stamp,symbol_stamp_n[0])) }
+    if (rank_ready[0] == 0) { rank_prepare() }
+    if (rank_git[0]) {
+      put(",\"headCommit\":"); quoted(head_oid())
+      put(",\"dirtyFileCount\":"); num(checkout_delta[0])
+    }
+    put(",\"parserErrorCount\":"); num(parse_errors[0]); put("}")
+  } else { quoted(fresh ? "fresh" : "missing-or-stale") }
+  put(",\"plan\":")
+  legacy_review[0] = 0; inv_count[0] = 0
+  let native_size: i32 = ic_str_len(task) ? ic_area_read(repo(),0,task,manifest,1) : -1
+  if (native_size != -1 && native_size != 1) { return 12 }
+  let loaded: i32 = native_size == 1 || (ic_str_len(task) && ic_read_beneath(repo(),legacy_leaf(task,0),request,1) >= 0)
+  if (loaded) {
+    put("{\"taskId\":"); quoted(task)
+    let status: i32 = native_size == 1 ? compare_plan(task,1,limit) : legacy_compare(task,1,limit)
+    if (status) { return status }
+    put("}")
+  } else { put("null") }
+  proof_policies()
+  let bound: i32 = bound_artifacts(head,task,1)
+  if (bound) { return bound }
+  let count: i32 = artifact_count[0]
+  if (has("--diff") || (ic_str_len(head) && has("--no-diff") == 0)) {
+    put(",\"changes\":[")
+    let status: i32 = delta_rows(ic_git_diff("HEAD","",delta_buf,8388608),1,1)
+    if (status) { return status }
+    put("]")
+  }
+  plan_sections(1,limit,8,"proof")
+  let rc: i32 = report_inputs(1)
+  if (rc) { return rc }
+  let analysis: i32 = store_doc(analysis_data())
+  if (analysis && kind_of[field(analysis,"findings")] == 91 && same(prop(analysis,"workspaceStateDigest"),state())) {
+    put(",\"analysisFindings\":"); put(raw[field(analysis,"findings")])
+  }
+  put(",\"evidence\":"); quoted(failed_reports[0] ? "failed" : (count ? "external-summary" : (reports[0] ? "self-reported" : "missing")))
+  if (serving[0]) {
+    let attempts: i32 = loaded ? read_attempts(task) : 0
+    if (attempts < 0) { return 12 }
+    packet_proof(task,loaded,limit,attempts)
+  }
+  put(",\"verifiedByCodexa\":false}\n")
+  0
+}
+evidence(cmd: str) -> i32 = {
+  if (serving[0] && same(cmd,"prove") && has("--task-id") == 0) {
+    let latest: str = small_read(repo(),0,"latest")
+    if (valid_id(latest) && rpc_arg("--task-id",latest)) { return 1 }
+  }
+  let rc: i32 = scan_state()
+  if (rc) { return rc }
+  if (same(cmd,"static-analysis")) { return analysis_import() }
+  let head: str = ""
+  if (open_history() == 0) { head = head_oid() }
+  if (same(cmd,"verification-artifact")) { return artifact(head) }
+  proof(head)
+}

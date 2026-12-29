@@ -1,0 +1,147 @@
+// Intent is advisory. Use whole words from the request, independently of
+// search token expansion (a symbol like testServer is not a test request).
+intent_name(i: i32) -> str = {
+  if (i == 0) { return "architecture" }
+  if (i == 1) { return "workflow" }
+  if (i == 2) { return "debugging" }
+  if (i == 3) { return "testing" }
+  if (i == 4) { return "frontend" }
+  if (i == 5) { return "backend" }
+  if (i == 6) { return "configuration" }
+  if (i == 7) { return "risk" }
+  "implementation"
+}
+intent_terms(i: i32) -> str = {
+  if (i == 0) { return "|architecture|understand|overview|map|module|subsystem|competitor|sourcegraph|aider|deepwiki|" }
+  if (i == 1) { return "|workflow|flow|execution|route|endpoint|job|process|queue|polling|" }
+  if (i == 2) { return "|debug|bug|fix|error|failure|broken|trace|" }
+  if (i == 3) { return "|test|verify|validation|pytest|vitest|coverage|regression|" }
+  if (i == 4) { return "|frontend|react|tsx|component|hook|ui|canvas|web|" }
+  if (i == 5) { return "|backend|api|python|server|adapter|store|database|route|" }
+  if (i == 6) { return "|config|env|service|script|deploy|package|manifest|init|hook|session|" }
+  if (i == 7) { return "|risk|security|shell|filesystem|sql|danger|unsafe|blast|" }
+  "|add|adjust|allow|build|change|configure|convert|correct|create|delete|edit|fix|harden|implement|improve|introduce|migrate|modify|move|optimize|patch|port|refactor|remove|rename|replace|rewrite|simplify|support|update|upgrade|write|"
+}
+intent_word(c: i32) -> i32 = {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+intent_mask(q: str) -> i32 = {
+  let flags: i32 = 0
+  let pos: i32 = 0
+  let head: i32 = 1
+  let previous: i32 = 0
+  let buf: u8[32] = {0}
+  let n: i32 = ic_str_len(q)
+  buf[0] = 124
+  while (pos < n) {
+    if (intent_word(byte_at(q,pos)) == 0) { pos += 1; continue }
+    let start: i32 = pos
+    while (pos < n && intent_word(byte_at(q,pos))) {
+      let c: i32 = byte_at(q,pos)
+      if (pos-start < 30) { buf[pos-start+1] = u8(c >= 65 && c <= 90 ? c+32 : c) }
+      pos += 1
+    }
+    if (pos-start > 30) { head = 0; previous = 0; continue }
+    buf[pos-start+1] = 124
+    let token: str = ic_str_view(buf,pos-start+2)
+    for i in 0..8 {
+      if (ic_str_indexof(intent_terms(i),token) >= 0) { flags = flags | (1 << i) }
+    }
+    if (previous == 1 && same(token,"|path|")) { flags = flags | 2 }
+    if (previous == 2 && same(token,"|cause|")) { flags = flags | 4 }
+    previous = (same(token,"|call|") || same(token,"|dependency|")) ? 1 : same(token,"|root|") ? 2 : 0
+    if (ic_str_indexof("|test|tests|spec|specs|pytest|vitest|coverage|verification|verify|",token) >= 0) { flags = flags | 512 }
+    // Limit implementation hints to direct requests, never embedded verbs.
+    if (head && same(token,"|please|") == 0) {
+      if (ic_str_indexof(intent_terms(8),token) >= 0 && (pos == n || byte_at(q,pos) <= 32)) { flags = flags | 256 }
+      head = 0
+    }
+  }
+  flags
+}
+emit_intents(flags: i32) -> void = {
+  let added: i32 = 0
+  put(",\"intents\":[")
+  for i in 0..9 {
+    if (flags & (1 << i)) {
+      if (added) { put(",") }
+      quoted(intent_name(i)); added = 1
+    }
+  }
+  if (added == 0) { quoted("unknown") }
+  put("]")
+}
+// Emit only observed anchors. Sorted bounded insertion keeps this independent
+// of ranking order and limits the preview to eight distinct source files.
+@static let intent_missing: str[6] = {""}
+intent_evidence(flags: i32,count: i32,partial: i32,decls: i32) -> void = {
+  let anchors: i32[8] = {0}
+  let used: i32 = 0
+  let tests: i32 = 0
+  let omitted: i32 = 0
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    if (definition[id] == 0 && task_decl[id] == 0 && hits[id] == 0 && anchor_match[id] != 1) { continue }
+    if (is_test(paths[id]) && (flags & 512) == 0) { tests += 1; continue }
+    let pos: i32 = 0
+    while (pos < used && compare_path(paths[anchors[pos]],paths[id]) < 0) { pos += 1 }
+    if (pos < used && anchors[pos] == id) { continue }
+    if (used == 8) { omitted += 1 } else { used += 1 }
+    let j: i32 = used-1
+    while (j > pos) { anchors[j] = anchors[j-1]; j -= 1 }
+    if (pos < 8) { anchors[pos] = id }
+  }
+  let primary: str = "unknown"
+  for i in 0..9 { if (flags & (1 << i)) { primary = intent_name(i); break } }
+  let edit: i32 = flags & 256
+  let broad: i32 = broad_task()
+  let gaps: i32 = 0
+  if (count == 0) { intent_missing[gaps] = "no retrieval matches"; gaps += 1 }
+  if (edit && used == 0) {
+    intent_missing[gaps] = "no authoritative or derived edit anchor"; gaps += 1
+    if (tests) { intent_missing[gaps] = "only test anchors for edit prompt"; gaps += 1 }
+    if (broad && count) { intent_missing[gaps] = "broad prompt matched only weak lexical evidence"; gaps += 1 }
+  }
+  if (flags & 2) { intent_missing[gaps] = "no workflow trace matched"; gaps += 1 }
+  if (partial) { intent_missing[gaps] = "incomplete coverage"; gaps += 1 }
+  // Keep the same order of binary64 operations as the retrieval scorer.
+  // Reconciliation with displayed packet anchors comes after raw scoring.
+  let tool: str = ic_str_view(tool_bytes,tool_length[0])
+  let packet: i32 = same(tool,"task_brief") || same(tool,"context_pack")
+  let briefing: i32 = packet || same(tool,"session_context") || same(tool,"focus_brief")
+  let score: f64 = 0.18+(used > 4 ? 0.36 : f64(used)*0.08)
+  if (used && broad == 0) { score += 0.22 }
+  score -= f64(gaps)*0.16
+  if (broad && edit) { score -= 0.08 }
+  if (score < 0.0) { score = 0.0 }
+  if (packet) {
+    score += used > 5 ? 0.16 : f64(used)*0.03
+    if (used && (has("--file") || has("--symbol"))) { score += 0.08 }
+    if (score > 1.0) { score = 1.0 }
+  }
+  put("{\"mode\":"); quoted(edit ? "edit" : "orientation")
+  put(",\"intent\":"); quoted(primary)
+  put(",\"confidence\":"); rank_number(score)
+  put(",\"anchors\":[")
+  for i in 0..used { if (i) { put(",") }; quoted(paths[anchors[i]]) }
+  put("],\"selectedAnchorCount\":"); num(used)
+  put(",\"discardedAnchorCount\":"); num(omitted)
+  put(",\"missingAnchors\":[")
+  for i in 0..gaps { if (i) { put(",") }; quoted(intent_missing[i]) }
+  put("],\"editReady\":false,\"verdict\":\"orientation-only\",\"recommendedNextTool\":")
+  // Unindexed source has no validated context graph. Prefer a direct
+  // declaration lookup there. A selected brief can go straight to source.
+  let lookup: i32 = decls == 1 && used && (rpc_scanned[0] == 0 || same(small_read(repo(),0,"@index"),state()) == 0)
+  quoted(gaps ? "search" : edit ? "change_plan" : briefing && used ? "source" : lookup ? "symbol_context" : "find_context")
+  put(",\"reasons\":[")
+  if (packet && used) { put("\""); num(used); put(" selected packet anchor(s)\",") }
+  if (packet) { quoted(broad ? "broad natural-language prompt" : "anchored prompt"); put(",") }
+  quoted(edit ? "mode edit" : "mode orientation")
+  put(",\"primary intent "); put(primary); put("\"")
+  if (packet == 0) {
+    put(","); quoted(broad ? "broad natural-language prompt" : "anchored prompt")
+    if (used) { put(",\""); num(used); put(" direct anchor(s)\"") } else { put(",\"no direct anchors\"") }
+  } else if (used == 0) { put(",\"no selected packet anchors\"") }
+  for i in 0..gaps { put(",\"missing "); put(intent_missing[i]); put("\"") }
+  put("]}")
+}

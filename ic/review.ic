@@ -1,0 +1,699 @@
+// A plan is a set of explicit paths or one suggested starting point. Capture
+// fingerprints during the graph scan, including any pre-existing local edits.
+@static let scope_files: str[64] = {""}
+@static let scope_count, capture, allow_snapshots: i32[1] = {0}
+@static let in_scope, affected, prior_test: i32[65536] = {0}
+@static let stamps: i64[65536] = {0}
+@static let manifest: u8[19922945] = {0}
+@static let cursor_pos: i32[1] = {0}
+@static let id_buf: u8[65] = {0}
+
+// Non-cryptographic change detector. Unsigned arithmetic wraps modulo 2^64.
+fingerprint(buf: const u8[], n: i32) -> i64 = {
+  let h: u64 = u64(2166136261)
+  for i in 0..n { h = (h ^ u64(buf[i])) * u64(16777619) }
+  i64(h)
+}
+valid_id(s: str) -> i32 = {
+  if (ic_str_len(s) < 1 || ic_str_len(s) > 64 || same(s,"latest")) { return 0 }
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if (ident(c) == 0 && c != '-') { return 0 }
+  }
+  1
+}
+append_manifest(s: str) -> void = {
+  ic_buf_str(manifest,cursor_pos,19922944,s)
+}
+// MCP supports explicit replanning. Keep the verified predecessor immutable
+// before replacing the current manifest. CLI saves remain create-only.
+@static let plan_revision, predecessor_size: i32[1] = {0}
+archive_predecessor(task: str) -> i32 = {
+  let leaf: u8[80] = {0}
+  let pos: i32[1] = {0}
+  ic_buf_str(leaf,pos,80,"@revision-")
+  ic_buf_i64(leaf,pos,80,plan_revision[0]-1)
+  ic_buf_str(leaf,pos,80,"-")
+  if (pos[0]+ic_str_len(task) >= 80) { return 10 }
+  ic_buf_str(leaf,pos,80,task)
+  let name: str = ic_str_view(leaf,pos[0])
+  let n: i32 = predecessor_size[0]
+  if (ic_area_publish(repo(),0,name,manifest,n,0) == 0) { return 0 }
+  // Recover a retry following interruption between archive and promotion.
+  let sha: u8[65] = {0}
+  ic_sha_text(ic_str_view(manifest,n),sha)
+  if (ic_area_read(repo(),0,name,manifest,19922945) != n) { return 10 }
+  if (same(ic_str_view(sha,64),digest(ic_str_view(manifest,n))) == 0) { return 10 }
+  0
+}
+// IC5 preserves the bounded plan presented to an MCP client. The live
+// traversal can change after an edit and must not substitute for that list.
+@static let saved_paths: str[50] = {""}
+@static let saved_type: str[1] = {""}
+@static let saved_length, saved_required, saved_partial, saved_more: i32[1] = {0}
+change_type_ok(s: str) -> i32 = {
+  same(s,"style") || same(s,"api") || same(s,"behavior") || same(s,"rename") || same(s,"delete") || same(s,"unknown")
+}
+save_plan_context(limit: i32) -> i32 = {
+  let change: str = opt("--change-type","unknown")
+  if (change_type_ok(change) == 0 || limit < 1 || limit > 50) { return 1 }
+  append_manifest(change); append_manifest("\t")
+  ic_buf_i64(manifest,cursor_pos,19922944,check_total[0]); append_manifest("\t")
+  ic_buf_i64(manifest,cursor_pos,19922944,check_partial[0]); append_manifest("\t")
+  ic_buf_i64(manifest,cursor_pos,19922944,plan_extent[0] > limit ? 1 : 0); append_manifest("\n")
+  for i in 0..plan_extent[0] {
+    if (i >= limit) { break }
+    append_manifest(">\t"); append_manifest(paths[queue[i]]); append_manifest("\n")
+  }
+  0
+}
+load_plan_context(s: str) -> i32 = {
+  saved_type[0] = take_field(s,9)
+  saved_required[0] = integer(take_field(s,9))
+  saved_partial[0] = integer(take_field(s,9))
+  saved_more[0] = integer(take_field(s,10))
+  if (change_type_ok(saved_type[0]) == 0 || saved_required[0] < 0 || saved_required[0] > 1000 || saved_partial[0] < 0 || saved_partial[0] > 1 || saved_more[0] < 0 || saved_more[0] > 1) { return 12 }
+  while (cursor_pos[0] < ic_str_len(s) && byte_at(s,cursor_pos[0]) == '>') {
+    if (saved_length[0] >= 50 || same(take_field(s,9),">") == 0) { return 12 }
+    let path: str = take_field(s,10)
+    if (ic_str_len(path) > 4095 || safe_name(path) == 0) { return 12 }
+    for i in 0..saved_length[0] { if (same(saved_paths[i],path)) { return 12 } }
+    saved_paths[saved_length[0]] = path; saved_length[0] += 1
+  }
+  0
+}
+save_plan(task_id: str,limit: i32) -> i32 = {
+  if (plan_revision[0] > 1 && (plan_has_time[0] == 0 || archive_predecessor(task_id))) { return 10 }
+  cursor_pos[0] = 0
+  let context: i32 = serving[0] && plan_has_time[0]
+  append_manifest(context ? "IC5\t" : plan_revision[0] > 1 ? "IC4\t" : plan_has_time[0] ? "IC3\t" : inv_count[0] ? "IC2\t" : "IC1\t")
+  append_manifest(task_id)
+  if (plan_has_time[0]) {
+    append_manifest("\t"); append_manifest(ic_str_view(plan_time,20)); append_manifest("\t")
+    if (context || plan_revision[0] > 1) {
+      ic_buf_i64(manifest,cursor_pos,19922944,plan_revision[0]); append_manifest("\t")
+    }
+    if (plan_has_head[0]) { append_manifest(ic_str_view(plan_head,40)) }
+  }
+  append_manifest("\n")
+  if (context && save_plan_context(limit)) { return 1 }
+  for i in 0..inv_count[0] {
+    append_manifest("=\t"); append_manifest(inv_statement[i]); append_manifest("\n")
+  }
+  // Stored paths total <16 MiB. Each of <=65536 rows adds <=34 bytes.
+  for i in 0..file_count[0] {
+    append_manifest(in_scope[i] ? "+" : "-")
+    append_manifest((visited[i] >= 0 && is_test(paths[i])) ? "t" : ".")
+    ic_buf_i64(manifest,cursor_pos,19922944,stamps[i])
+    append_manifest("\t")
+    ic_buf_i64(manifest,cursor_pos,19922944,i64(signal_count[i]))
+    append_manifest("\t")
+    append_manifest(paths[i])
+    append_manifest("\n")
+  }
+  let checksum: i64 = fingerprint(manifest,cursor_pos[0])
+  append_manifest("!")
+  ic_buf_i64(manifest,cursor_pos,19922944,checksum)
+  append_manifest("\n")
+  let root: str = ic_str_view(root_path,root_size[0])
+  if (ic_area_publish(root,0,task_id,manifest,cursor_pos[0],plan_revision[0] > 1) != 0) { return 10 }
+  let len: i32 = ic_str_copy(task_id,id_buf,65)
+  if (ic_area_publish(root,0,"latest",id_buf,len,1) != 0) { return 11 }
+  0
+}
+take_field(s: str, delim: i32) -> str = {
+  let a: i32 = cursor_pos[0]
+  let i: i32 = a
+  while (i < ic_str_len(s) && byte_at(s,i) != delim) { i += 1 }
+  cursor_pos[0] = i+1
+  if (i >= ic_str_len(s)) { return "" }
+  part(s,a,i)
+}
+equal_stamp(s: str,v: i64) -> i32 = {
+  let buf: u8[32] = {0}
+  let p: i32[1] = {0}
+  ic_buf_i64(buf,p,32,v)
+  same(s,ic_str_view(buf,p[0]))
+}
+@static let changed, unplanned: i32[1] = {0}
+change_row(path: str,kind: str,planned: i32,json: i32,limit: i32,delta: i32) -> void = {
+  changed[0] += 1
+  if (planned == 0) { unplanned[0] += 1 }
+  if (changed[0] > limit) { return }
+  if (json) {
+    if (changed[0] > 1) { put(",") }
+    put("{\"path\":"); quoted(path)
+    put(",\"change\":"); quoted(kind)
+    put(",\"placeholderDelta\":"); num(delta)
+    put(",\"planned\":"); put(planned ? "true" : "false"); put("}")
+  } else {
+    put(kind); put("  "); put(path)
+    if (planned == 0) { put("  [outside plan]") }
+    if (delta != 0) {
+      put("  [placeholder signals ")
+      if (delta > 0) { put("+") }
+      num(delta); put("]")
+    }
+    put("\n")
+  }
+}
+// Merge sorted baseline and live inventories. Never treat stored strings as
+// filesystem instructions. No output is returned until the footer validates.
+compare_plan(task_id: str,json: i32,limit: i32) -> i32 = {
+  let root: str = ic_str_view(root_path,root_size[0])
+  let n: i32 = ic_area_read(root,0,task_id,manifest,19922945)
+  if (n <= 0 || n > 19922944) { return 12 }
+  predecessor_size[0] = n
+  let s: str = ic_str_view(manifest,n)
+  cursor_pos[0] = 0
+  let version: str = take_field(s,9)
+  saved_type[0] = ""; saved_length[0] = 0
+  let context: i32 = same(version,"IC5")
+  let revisioned: i32 = context || same(version,"IC4")
+  let meta: i32 = revisioned || same(version,"IC3")
+  plan_revision[0] = 1
+  plan_has_time[0] = 0; plan_has_head[0] = 0
+  if ((meta == 0 && same(version,"IC1") == 0 && same(version,"IC2") == 0) || same(take_field(s,meta ? 9 : 10),task_id) == 0) { return 12 }
+  if (meta) {
+    let time: str = take_field(s,9)
+    if (revisioned) {
+      let revision: str = take_field(s,9)
+      plan_revision[0] = integer(revision)
+      if (plan_revision[0] < (context ? 1 : 2) || equal_stamp(revision,plan_revision[0]) == 0) { return 12 }
+    }
+    let head: str = take_field(s,10)
+    if (ic_str_len(time) != 20 || ic_iso_date(time) == 0 || (ic_str_len(head) && (ic_str_len(head) != 40 || safe_name(head) == 0))) { return 12 }
+    ic_copy_at(plan_time,0,time); plan_has_time[0] = 1
+    if (ic_str_len(head)) { ic_copy_at(plan_head,0,head); plan_has_head[0] = 1 }
+  }
+  if (context && load_plan_context(s)) { return 12 }
+  if (meta || same(version,"IC2")) {
+    while (cursor_pos[0] < n && byte_at(s,cursor_pos[0]) == '=') {
+      let before: i32 = inv_count[0]
+      if (same(take_field(s,9),"=") == 0 || add_invariant(take_field(s,10)) || inv_count[0] == before) { return 12 }
+    }
+    if (meta == 0 && inv_count[0] == 0) { return 12 }
+  }
+  changed[0] = 0
+  unplanned[0] = 0
+  let k: i32 = 0
+  let previous: str = ""
+  if (json) { put(",\"changes\":[") }
+  while (cursor_pos[0] < n && byte_at(s,cursor_pos[0]) != '!') {
+    let flags: str = take_field(s,9)
+    let count: str = take_field(s,9)
+    if (ic_str_len(count) < 1 || ic_str_len(count) > 7) { return 12 }
+    let before: i32 = 0
+    for i in 0..ic_str_len(count) {
+      let d: i32 = byte_at(count,i)-48
+      if (d < 0 || d > 9) { return 12 }
+      before = before*10+d
+    }
+    let path: str = take_field(s,10)
+    if (ic_str_len(flags) < 3 || compare_path(previous,path) >= 0 || safe_name(path) == 0) { return 12 }
+    previous = path
+    let planned: i32 = begins(flags,"+")
+    let stamp: str = part(flags,2,ic_str_len(flags))
+    while (k < file_count[0] && compare_path(paths[k],path) < 0) {
+      affected[k] = 1
+      change_row(paths[k],"added",0,json,limit,signal_count[k])
+      k += 1
+    }
+    if (k == file_count[0] || same(paths[k],path) == 0) {
+      change_row(path,"deleted",planned,json,limit,0-before)
+    } else {
+      in_scope[k] = planned
+      prior_test[k] = (byte_at(flags,1) == 't') ? 1 : 0
+      if (equal_stamp(stamp,stamps[k]) == 0) {
+        affected[k] = 1
+        change_row(path,"modified",planned,json,limit,signal_count[k]-before)
+      }
+      k += 1
+    }
+  }
+  let stop: i32 = cursor_pos[0]
+  if (byte_at(s,stop) != '!') { return 12 }
+  cursor_pos[0] += 1
+  let footer: str = take_field(s,10)
+  if (cursor_pos[0] != n || equal_stamp(footer,fingerprint(manifest,stop)) == 0) { return 12 }
+  while (k < file_count[0]) {
+    affected[k] = 1
+    change_row(paths[k],"added",0,json,limit,signal_count[k])
+    k += 1
+  }
+  if (json) {
+    if (serving[0] && response_format[0] == 0) {
+      let mark: i32 = written[0]
+      num(changed[0]); put(" changed source files, "); num(unplanned[0]); put(" outside the plan.\n")
+      let shown: i32 = 0
+      for i in 0..file_count[0] {
+        if (shown == limit) { break }
+        if (in_scope[i] || affected[i]) {
+          put(affected[i] ? "Changed  " : "Planned  "); put(paths[i]); put("\n"); shown += 1
+        }
+      }
+      capture_text(mark)
+    }
+    put("],\"changed\":"); num(changed[0])
+    put(",\"outsidePlan\":"); num(unplanned[0])
+    put(",\"changesTruncated\":"); put((changed[0] > limit) ? "true" : "false")
+  } else {
+    num(changed[0]); put(" changed source files, "); num(unplanned[0]); put(" outside the plan.\n")
+    if (changed[0] > limit) { put("Change list truncated. Increase the limit.\n") }
+  }
+  0
+}
+
+plan_sections(json: i32,limit: i32,depth: i32,section: str) -> void = {
+  let testing: i32 = same(section,"test-plan")
+  let count: i32 = 0
+  if (json) { put(",\"scope\":[") } else { put("Planned files\n") }
+  let seeds: i32 = 0
+  for i in 0..file_count[0] {
+    visited[i] = -1
+    if (in_scope[i] || (affected[i] && (testing == 0 || scope_count[0] == 0))) {
+      visited[i] = 0
+      queue[seeds] = i
+      seeds += 1
+    }
+    if (in_scope[i]) {
+      emit_file(i,count,json,2,has("--snippets"))
+      count += 1
+    }
+  }
+  if (json && (testing || (serving[0] && same(section,"plan")))) {
+    put(testing == 0 ? "],\"plannedEditTargets\":[" : "],\"targetFiles\":[")
+    let targets: i32 = 0
+    for j in 0..seeds {
+      if (in_scope[queue[j]] == 0) { continue }
+      if (targets) { put(",") }
+      quoted(paths[queue[j]]); targets += 1
+    }
+  }
+  let n: i32 = expand_walk(seeds,0,depth)
+  plan_extent[0] = n
+  let summary: i32 = serving[0] && same(section,"review") && same(ic_str_view(tool_bytes,tool_length[0]),"change_review")
+  if (json && summary) {
+    put("],\"impact\":{\"sourceFileCount\":"); num(seeds)
+    put(",\"analyzedSourceFileCount\":"); num(seeds)
+    put(",\"affectedFileCount\":"); num(n-seeds)
+    put(",\"truncated\":"); boolean(n-seeds > limit)
+    put(",\"affectedFiles\":[")
+  } else if (json) { put("],\"impact\":[") } else { put("Affected importers\n") }
+  for j in seeds..n {
+    if (j-seeds >= limit) { break }
+    emit_file(queue[j],j-seeds,json,8,0)
+  }
+  if (json) {
+    put(summary ? "]},\"impactCount\":" : "],\"impactCount\":"); num(n-seeds); put(",\"tests\":[")
+  } else {
+    if (n-seeds > limit) { put("Showing "); num(limit); put(" of "); num(n-seeds); put(" importers.\n") }
+    put(verifying[0] ? "Selected tests\n" : "Suggested tests (not run)\n")
+  }
+  if (testing) { test_report(json,limit,seeds,depth); return }
+  let tests: i32 = 0
+  for i in 0..file_count[0] {
+    if ((visited[i] >= 0 || prior_test[i]) && is_test(paths[i])) {
+      if (tests < limit) { emit_file(i,tests,json,2,0) }
+      tests += 1
+    }
+  }
+  let status: str = targeted_tests(tests)
+  if (json) {
+    put("],\"testCount\":"); num(tests); put(",\"testsRun\":"); boolean(executed[0])
+    if (verifying[0]) { put(",\"autoVerifyStatus\":"); quoted(status) }
+  } else if (verifying[0]) { put("Targeted verification  "); put(status); put("\n") }
+  else if (tests == 0) { put("No linked tests found. Check the project test suite.\n") }
+  else if (tests > limit) { put("Showing "); num(limit); put(" of "); num(tests); put(" tests.\n") }
+}
+change_depth(fallback: i32) -> i32 = {
+  let kind: str = opt("--change-type","unknown")
+  if (same(kind,"api") || same(kind,"rename") || same(kind,"delete")) { fallback = 8 }
+  else if (same(kind,"style")) { fallback = 1 }
+  else if (same(kind,"behavior") == 0 && same(kind,"unknown") == 0) { return -1 }
+  has("--depth") ? integer(opt("--depth","")) : fallback
+}
+plan_command(cmd: str,limit: i32) -> i32 = {
+  let review: i32 = same(cmd,"post-edit-review") || same(cmd,"post-edit")
+  let testing: i32 = same(cmd,"test-plan")
+  let format: str = opt("--format",has("--json") ? "json" : "text")
+  let json: i32 = same(format,"json")
+  let depth: i32 = change_depth(3)
+  let budget: i32 = integer(opt("--budget","3200"))
+  if ((json == 0 && same(format,"text") == 0) || depth < 1 || depth > 64 || budget < 128 || budget > 1000000) { return 1 }
+  if (has("--budget") && limit > budget/100) { limit = budget/100 }
+  scope_count[0] = 0
+  let scanned: i32 = 0
+  // Paths point into the inventory and must be copied before the next scan.
+  for i in 0..nargs[0] {
+    let is_symbol: i32 = same(keys[i],"--symbol")
+    if (same(keys[i],"--file") == 0 && is_symbol == 0) { continue }
+    if (scope_count[0] >= 64) { return 1 }
+    let path: str = args[i]
+    if (is_symbol) {
+      if (ic_str_len(path) == 0) { return 1 }
+      let rc: i32 = run_query(testing ? "test-plan" : "explain",path,"","",1,1,1,0)
+      scanned = testing
+      if (rc) { return rc }
+      path = paths[brief_origin[0]]
+    }
+    if (ic_str_len(path) >= 4096) { return 4 }
+    let a: i32 = scope_count[0]*4096
+    ic_copy_at(brief_pool,a,path)
+    scope_files[scope_count[0]] = part(ic_str_view(brief_pool,a+ic_str_len(path)),a,a+ic_str_len(path))
+    scope_count[0] += 1
+  }
+  if (testing) {
+    let rc: i32 = 0
+    if (scanned == 0) { rc = run_query("test-plan","","","",1,1,0,0) }
+    reset_output()
+    if (rc) { return rc }
+    for i in 0..file_count[0] { in_scope[i] = 0; affected[i] = 0; prior_test[i] = 0 }
+    for i in 0..scope_count[0] {
+      let k: i32 = file_id(scope_files[i])
+      if (k >= 0 && sizes[k] == -2) { sizes[k] = read_source(k); plan_deferred[0] -= 1 }
+      if (k < 0 || sizes[k] < 0) { return 4 }
+      in_scope[k] = 1
+    }
+    let git: i32 = has("--no-diff") == 0 && open_history() == 0
+    if (git == 0 && (has("--diff") || (scope_count[0] == 0 && has("--no-diff") == 0))) { return 18 }
+    if (json) { put("{\"command\":\"test-plan\",\"changes\":[") }
+    git_changes[0] = 0; uncovered[0] = 0
+    let delta: i32 = 0
+    if (git) {
+      delta = ic_git_diff("HEAD","",delta_buf,8388608)
+      rc = delta_rows(delta,json,1)
+      if (rc) { return rc }
+    }
+    if (json) {
+      put("],\"changed\":"); num(git_changes[0]); put(",\"unmapped\":"); num(uncovered[0])
+      put(",\"changeType\":"); quoted(opt("--change-type","unknown"))
+      if (serving[0]) { test_changes(delta) }
+    }
+    plan_sections(json,limit,depth,"test-plan")
+    if (json) {
+      verification_origin()
+      if (serving[0]) { rpc_worktree(git ? git_changes[0] : -1) }
+      put("}\n")
+    }
+    return 0
+  }
+  let query: str = opt("--query",opt("--task",""))
+  let combined: u8[1025] = {0}
+  if (has("--task") && has("--query")) {
+    let pos: i32[1] = {0}
+    if (ic_str_len(query)+ic_str_len(opt("--task","")) >= 1024) { return 2 }
+    ic_buf_str(combined,pos,1025,opt("--task","")); ic_buf_str(combined,pos,1025," "); ic_buf_str(combined,pos,1025,query)
+    query = ic_str_view(combined,pos[0])
+  }
+  run_plan(review,review ? "" : query,"",opt("--task-id",""),has("--save-snapshot"),limit,depth,json)
+}
+candidate_id(task: str,file: i32) -> str = {
+  let buf: u8[32] = {0}
+  let pos: i32[1] = {0}
+  ic_buf_i64(buf,pos,32,stamps[file])
+  ic_hash_begin(); ic_hash_add(task); ic_hash_add(paths[file]); ic_hash_add(ic_str_view(buf,pos[0])); ic_hash_end(hash_buf)
+  ic_str_view(hash_buf,32)
+}
+run_plan(review: i32,task: str,symbol: str,id: str,save: i32,limit: i32,depth: i32,json: i32) -> i32 = {
+  legacy_review[0] = 0
+  inv_count[0] = 0; inv_blocked[0] = 0
+  plan_revision[0] = 1
+  if (serving[0] && allow_snapshots[0] && save && valid_id(id)) {
+    let exists: i32 = ic_area_read(repo(),0,id,manifest,1)
+    if (exists != -1) {
+      if (exists != 1) { return 12 }
+      // Validate all saved rows and recover invariants before accepting input.
+      let previous: i32 = file_count[0]
+      file_count[0] = 0
+      let prior: i32 = compare_plan(id,0,0)
+      file_count[0] = previous
+      changed[0] = 0; unplanned[0] = 0
+      if (prior || plan_revision[0] >= 9999) { return 12 }
+      plan_revision[0] += 1
+    }
+  }
+  let declarations: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--invariant")) {
+      declarations += 1
+      if (declarations > 12 || add_invariant(args[i])) { return 1 }
+    }
+  }
+  let task_id: str = id
+  if (review && (ic_str_len(task) || ic_str_len(symbol) || save)) { return 1 }
+  if (review && (ic_str_len(id) == 0 || same(id,"latest"))) {
+    let size: i32 = ic_area_read(ic_str_view(root_path,root_size[0]),0,"latest",id_buf,65)
+    if (size < 1 || size > 64) { return 12 }
+    task_id = ic_str_view(id_buf,size)
+  }
+  let generated: u8[32] = {0}
+  let p: i32[1] = {0}
+  if (save && ic_str_len(id) == 0) {
+    ic_buf_i64(generated,p,32,ic_epoch_ms())
+    task_id = ic_str_view(generated,p[0])
+  }
+  if (ic_str_len(task_id) && valid_id(task_id) == 0) { return 9 }
+  let diff: i32 = review == 0 && (has("--diff") || (has("--no-diff") == 0 && (has("--task") || has("--file") || has("--symbol") || has("--query")) && open_history() == 0))
+  if (review == 0 && scope_count[0] == 0 && ic_str_len(task) == 0 && ic_str_len(symbol) == 0 && diff == 0) { return 14 }
+  let suggest: i32 = (review == 0 && ic_str_len(task) && scope_count[0] == 0 && ic_str_len(symbol) == 0) ? 1 : 0
+  if (has("--follow-candidate") && suggest == 0) { return 1 }
+  capture[0] = save || review || suggest || has("--snippets")
+  if (review && (has("--artifact-id") || verifying[0])) { ic_hash_begin(); capture[0] = 3 }
+  let cmd: str = suggest ? "brief" : ((ic_str_len(symbol) > 0) ? "explain" : "index")
+  let rc: i32 = run_query(cmd,suggest ? task : symbol,"","",limit,depth,0,0)
+  capture[0] = 0
+  if (verifying[0]) { ic_hash_end(verify_before) }
+  if (rc) { return rc }
+  if ((save || review) && skipped[0]) { return 13 }
+  written[0] = 0
+  for i in 0..file_count[0] {
+    in_scope[i] = 0
+    affected[i] = 0
+    prior_test[i] = 0
+    role[i] = 0; mentioned[i] = 0
+    if (ic_str_len(symbol) && sizes[i] >= 0 && definition[i]) { in_scope[i] = 1 }
+  }
+  let choices: i32 = 0
+  let candidates: i32[64] = {0}
+  if (suggest) {
+    if (match_count[0] == 0) { return 14 }
+    classify_roles(task,match_count[0] < limit ? match_count[0] : limit,0)
+    let best: i32 = -1
+    for i in 0..match_count[0] {
+      if (i >= limit) { break }
+      let id: i32 = ranked[i]
+      if (role[id] >= 2) { continue }
+      if (best < 0) { best = id }
+      if (is_test(paths[id]) == 0) { best = id; break }
+    }
+    if (has("--follow-candidate")) { best = -1 }
+    for i in 0..match_count[0] {
+      if (i >= limit || choices >= 64) { break }
+      let file: i32 = ranked[i]
+      if (role[file] >= 2) { continue }
+      candidates[choices] = file
+      choices += 1
+      if (has("--follow-candidate") && same(opt("--follow-candidate",""),candidate_id(task,file))) { best = file }
+    }
+    if (best < 0) { return 14 }
+    in_scope[best] = 1
+  }
+  for i in 0..scope_count[0] {
+    let file: i32 = file_id(scope_files[i])
+    if (file < 0) { return 4 }
+    if (sizes[file] < 0) { return 8 }
+    if (review) { affected[file] = 1 } else { in_scope[file] = 1 }
+  }
+  if (diff) {
+    if (open_history()) { return 18 }
+    let status: i32 = delta_rows(ic_git_diff("HEAD","",delta_buf,8388608),0,1)
+    reset_output()
+    if (status) { return status }
+    let selected: i32 = 0
+    for i in 0..file_count[0] {
+      if (affected[i]) { in_scope[i] = 1 }
+      selected += in_scope[i]
+    }
+    if (selected == 0) { return 14 }
+  }
+  if (review == 0 && plan_roles(task,suggest) == 0) { return 14 }
+  if (review == 0 && lsp_timeout[0]) {
+    let count: i32 = 0
+    for i in 0..file_count[0] {
+      if (in_scope[i]) { ranked[count] = i; line_no[i] = 0; count += 1 }
+    }
+    lsp_assist(-1,0,count)
+    reset_output()
+  }
+  let action: str = review ? "post-edit-review" : "change-plan"
+  if (json) {
+    put("{\"engine\":\"instacalc\",\"command\":"); quoted(action)
+    if (review && has("--task")) { put(",\"task\":"); quoted(opt("--task","")) }
+    put(",\"taskId\":"); quoted(task_id)
+    put(",\"snapshotSaved\":"); put(save ? "true" : "false")
+    put(",\"skipped\":"); num(skipped[0])
+  } else {
+    put("Codexa IC | "); put(action)
+    if (ic_str_len(task_id)) { put(" | "); put(task_id) }
+    if (skipped[0]) { put(" | skipped "); num(skipped[0]) }
+    put("\n")
+  }
+  if (review == 0 && lsp_timeout[0]) {
+    put(json ? ",\"lsp\":[" : "LSP ["); put(ic_str_view(assistance,assist_size[0])); put(json ? "]" : "]\n")
+  }
+  if (choices) {
+    if (json) { put(",\"targetCandidates\":[") } else { put("Candidate files\n") }
+    for i in 0..choices {
+      if (i >= limit) { break }
+      let file: i32 = candidates[i]
+      let key: str = candidate_id(task,file)
+      if (json) {
+        if (i) { put(",") }
+        put("{\"id\":"); quoted(key); put(",\"path\":"); quoted(paths[file]); put("}")
+      } else { put(key); put("  "); put(paths[file]); put("\n") }
+    }
+    if (json) { put("]") }
+  }
+  if (review) {
+    if (valid_id(id) && ic_area_read(repo(),0,task_id,manifest,1) == -1) {
+      rc = legacy_compare(task_id,json,limit)
+    } else { rc = compare_plan(task_id,json,limit) }
+    if (rc) { return rc }
+  }
+  rc = review_invariants(review,json)
+  if (rc) { return rc }
+  plan_sections(json,limit,depth,"plan")
+  if (verify_dirty[0]) { return 19 }
+  if (save) { plan_metadata() }
+  if (json && review == 0) {
+    plan_guidance(suggest,limit,save)
+    if (serving[0]) { packet_plan(task_id,save,limit,suggest) }
+  }
+  if (review) {
+    artifact_count[0] = 0
+    if (has("--artifact-id")) {
+      ic_hash_end(state_hash)
+      let head: str = ""
+      if (open_history() == 0) { head = head_oid() }
+      rc = bound_artifacts(head,task_id,json)
+      if (rc) { return rc }
+    }
+    rc = report_inputs(json)
+    if (rc) { return rc }
+    let violated: i32 = 0
+    for i in 0..inv_count[0] { if (inv_status[i] == 2) { violated = 1 } }
+    let blocked: i32 = unplanned[0] || inv_blocked[0]
+    let verdict: str = "inspect"
+    let authority: str = blocked ? "blocking_inspect" : "advisory_inspect"
+    if (legacy_review[0] || unplanned[0] >= 3 || violated) {
+      blocked = 1
+      verdict = "replan"
+      authority = "replan_required"
+    } else if (blocked == 0 && (failed_reports[0] || (changed[0] && passed_reports[0] == 0))) {
+      verdict = "run_tests"
+      authority = "tests_required"
+    }
+    attempt_size[0] = 0
+    if (json && serving[0]) {
+      review_sections[0] = written[0]
+      rc = review_attempt(task_id,authority)
+      review_sections[1] = written[0]
+      if (rc) { return rc }
+      if (attempt_stop[0]) { verdict = "replan"; authority = "replan_required"; blocked = 1 }
+    }
+    let inspect: i32 = same(verdict,"inspect")
+    if (json) {
+      if (serving[0]) { packet_post(task_id,limit,verdict) }
+      decision_fields("post_edit_review","review",plan_extent[0],0,unplanned[0],review_test_count(),0,blocked)
+      review_sections[4] = written[0]
+      put(",\"verdict\":"); quoted(verdict)
+      put(",\"completionAuthority\":"); quoted(authority)
+      put(",\"inspectMode\":"); quoted(inspect ? (blocked ? "blocking" : "advisory") : "none")
+      put(",\"inspectReasons\":[")
+      if (inspect) {
+        if (unplanned[0]) { quoted("edited files outside planned scope") }
+        if (inv_blocked[0]) {
+          if (unplanned[0]) { put(",") }
+          quoted("task invariants lack explicit review or have unknown identifiers")
+        }
+        if (blocked == 0) {
+          if (quality_low[0]) { quoted("context quality is low") }
+          else if (quality_tests[0] == 0) { quoted("context quality is medium") }
+          else { quoted(changed[0] ? "inspect the verified changes" : "no source changes since snapshot") }
+        }
+      }
+      put("]")
+      if (serving[0]) { review_sections[5] = written[0]; review_outcome(task_id) }
+    } else {
+      put("Next step  "); put(verdict); put("  "); put(authority); put("\n")
+    }
+    if (has("--exit-code") && (blocked || same(verdict,"run_tests"))) { exit_status[0] = 2 }
+  }
+  if (json) { put("}\n") }
+  else if (save) {
+    put("After editing, run codexa-ic post-edit-review --task-id "); put(task_id); put(" in this repository.\n")
+  }
+  // Apply the delivery bound before committing any revision.
+  if (overflow[0] || (serving[0] && written[0] > 524288)) { return 5 }
+  if (save) { return save_plan(task_id,limit) }
+  if (review && json && serving[0] && attempt_size[0] && ic_area_publish(repo(),0,leaf_name("@loop-",task_id),attempt_next,attempt_size[0],1)) { return 15 }
+  0
+}
+
+plan_guidance(suggest: i32,limit: i32,save: i32) -> void = {
+  let explicit: i32 = suggest == 0 || has("--follow-candidate")
+  let checks: i32 = 0
+  let files: i32 = 0
+  let tests: i32 = 0
+  put(",\"requiredDependencyChecks\":[")
+  for i in 0..file_count[0] {
+    if (visited[i] >= 0 && is_test(paths[i])) { tests += 1 }
+    if (in_scope[i] == 0) { continue }
+    files += 1
+    if (serving[0]) { continue }
+    let e: i32 = first_in[i]
+    while (e >= 0) {
+      if (checks < limit) {
+        if (checks) { put(",") }
+        put("{\"kind\":\"dependency\",\"target\":"); quoted(paths[src_id[e]])
+        put(",\"dependency\":"); quoted(paths[i])
+        put(",\"reason\":\"direct importer of a planned target\"}")
+      }
+      checks += 1
+      e = next_in[e]
+    }
+  }
+  if (serving[0]) { collect_checks(limit); review_checks(0) }
+  let truncated: i32 = serving[0] ? check_partial[0] : checks > limit
+  let editable: i32 = explicit && files && skipped[0] == 0 && inv_blocked[0] == 0 && truncated == 0 && role_missing[0] == 0
+  put("],\"dependencyChecksTruncated\":"); boolean(truncated)
+  rpc_readiness[0] = written[0]
+  put(",\"editReadiness\":{\"status\":"); quoted(editable ? "edit-ready" : "inspect")
+  put(",\"editable\":"); boolean(editable)
+  put(",\"reason\":")
+  quoted(editable ? (suggest ? "resolved edit scope" : "explicit file or symbol target provided") : role_missing[0] ? "resolve the reference before editing" : explicit ? "coverage or invariant requires inspection" : "confirm a suggested target before editing")
+  put(",\"source\":"); quoted(suggest ? (explicit ? "selected-candidate" : "inferred") : "explicit-target")
+  put(",\"snapshotBlocked\":"); boolean(skipped[0]); put("}")
+  rpc_readiness[1] = written[0]
+  put(",\"steps\":[")
+  if (explicit && plan_extent[0] > 0) {
+    put("\"1. Read ")
+    for j in 0..plan_extent[0] {
+      if (j >= limit || j >= 12) { put(" and remaining scoped files"); break }
+      if (j) { put(", ") }
+      put_escaped(paths[queue[j]])
+    }
+    put(" before editing.\"")
+  } else { quoted("1. Choose the intended target from targetCandidates.") }
+  put(",\"2. Use callers, callees, or dependency_path if this focused edit changes an exported API or runtime contract.\"")
+  put(","); quoted(tests ? "3. Run linked tests and inspect their results." : "3. No targeted tests were proven; inspect repo test metadata before inventing a command.")
+  let mask: i32 = plan_mask()
+  if (mask) { put(",\"4. Verification:"); recipe_items(mask,1); put("\"") }
+  if (save) {
+    put(mask ? ",\"5." : ",\"4.")
+    put(" After planned verification, run post_edit_review once with the saved task id and verification evidence.\"")
+  }
+  put("]")
+  decision_fields("change_plan",editable ? "edit_ready" : "orientation",explicit ? plan_extent[0] : 0,0,explicit ? 0 : files,tests,0,skipped[0] || truncated || role_missing[0])
+}

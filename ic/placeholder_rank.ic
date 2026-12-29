@@ -1,0 +1,133 @@
+// The first 12 slots hold one file's strongest findings. Merge only those
+// into the bounded report, keeping full counts independent of display limits.
+@static let ph_kind, ph_row, ph_file, ph_score, ph_context: i32[1012] = {0}
+@static let ph_size, ph_shown, ph_group_n, ph_ctx: i32[1] = {0}
+@static let ph_group_file, ph_group_score, ph_group_count, ph_group_mask: i32[12] = {0}
+@static let ph_counts: i32[6] = {0}
+@static let ph_seen: i32[18] = {0}
+
+placeholder_context(path: str) -> i32 = {
+  if (generated_path(path)) { return 3 }
+  let folded: u8[4096] = {0}
+  let n: i32 = ic_str_len(path)
+  if (n >= 4096) { return 0 }
+  for i in 0..n {
+    let c: i32 = byte_at(path,i)
+    folded[i] = u8(c >= 65 && c <= 90 ? c+32 : c)
+  }
+  let lower: str = ic_str_view(folded,n)
+  if (is_test(lower) || ic_str_indexof(lower,"/test/") >= 0 || ic_str_indexof(lower,".cy.") >= 0) { return 1 }
+  if (ends(path,".txt") || ends(path,".service") || ends(path,".rst") || ends(path,".md") || ends(path,".mdx") || begins(path,"docs/") || begins(path,"doc/") || ic_str_indexof(path,"/docs/") >= 0 || ic_str_indexof(path,"/doc/") >= 0) { return 2 }
+  0
+}
+ph_label(ctx: i32) -> str = {
+  ctx == 0 ? "production" : (ctx == 1 ? "test" : (ctx == 2 ? "docs" : "generated"))
+}
+ph_category(k: i32) -> i32 = {
+  if (k <= 2 || k == 17) { return 3 }
+  if (k <= 7) { return 2 }
+  if (k <= 9) { return 0 }
+  if (k == 10) { return 1 }
+  k == 16 ? 4 : 5
+}
+ph_signal(cat: i32) -> str = {
+  if (cat == 0) { return "placeholder.dummy-data" }
+  if (cat == 1) { return "placeholder.dummy-literal" }
+  if (cat == 2) { return "placeholder.no-op-body" }
+  if (cat == 3) { return "placeholder.not-implemented" }
+  cat == 4 ? "placeholder.placeholder-comment" : "placeholder.todo-comment"
+}
+ph_name(cat: i32) -> str = {
+  let signal: str = ph_signal(cat)
+  part(signal,12,ic_str_len(signal))
+}
+ph_reason(k: i32) -> str = {
+  if (k == 1) { return "throws a placeholder/not-implemented error" }
+  if (k == 2) { return "raises NotImplementedError" }
+  if (k == 3) { return "empty function body" }
+  if (k == 4) { return "empty method body" }
+  if (k == 5) { return "empty arrow function body" }
+  if (k == 6) { return "Python pass body" }
+  if (k == 7) { return "Python ellipsis body" }
+  if (k == 8) { return "dummy/fake/sample variable assignment" }
+  if (k == 9) { return "dummy/fake/sample JSON key" }
+  if (k == 10) { return "placeholder-like literal value" }
+  if (k == 11) { return "TODO comment" }
+  if (k == 12) { return "FIXME comment" }
+  if (k == 13) { return "HACK comment" }
+  if (k == 14) { return "XXX comment" }
+  if (k == 15) { return "TBD comment" }
+  if (k == 17) { return "Rust todo! or unimplemented! macro" }
+  "placeholder-like comment"
+}
+ph_base(k: i32) -> i32 = {
+  if (k <= 2 || k == 17) { return 350 }
+  if (k == 3) { return 220 }
+  if (k == 4) { return 200 }
+  if (k <= 7) { return 180 }
+  if (k == 8) { return 170 }
+  if (k == 9) { return 150 }
+  if (k == 10) { return 140 }
+  k == 16 ? 80 : 90
+}
+ph_weight(k: i32,ctx: i32) -> i32 = {
+  let v: i32 = ph_base(k)
+  if (ctx == 0) { return v }
+  // Match the indexed report's JS toFixed(2) rounding at half cents.
+  if (ctx == 1) { return (v*35+(v == 350 || v == 170 || v == 150 ? 49 : 50))/100 }
+  if (ctx == 2) { return (v*25+(v == 170 ? 49 : 50))/100 }
+  v/5
+}
+ph_copy(dst: i32,src: i32) -> void = {
+  ph_score[dst] = ph_score[src]; ph_file[dst] = ph_file[src]
+  ph_kind[dst] = ph_kind[src]; ph_row[dst] = ph_row[src]; ph_context[dst] = ph_context[src]
+}
+ph_add(row: i32,k: i32) -> void = {
+  if (ph_seen[k] == row) { return }
+  ph_seen[k] = row
+  let score: i32 = ph_weight(k,ph_ctx[0])
+  let i: i32 = ph_size[0]
+  while (i > 0 && ph_score[i-1] < score) {
+    if (i < 12) { ph_copy(i,i-1) }
+    i -= 1
+  }
+  if (i == 12) { return }
+  ph_kind[i] = k; ph_row[i] = row; ph_score[i] = score; ph_context[i] = ph_ctx[0]
+  if (ph_size[0] < 12) { ph_size[0] += 1 }
+}
+ph_merge(id: i32,limit: i32) -> void = {
+  let score: i32 = 0
+  let mask: i32 = 0
+  for j in 0..ph_size[0] {
+    let cat: i32 = ph_category(ph_kind[j])
+    mask = mask | (1 << cat)
+    ph_counts[cat] += 1
+    score += ph_score[j]
+    // Discovery visits paths in order, so equal scores stay stable.
+    let i: i32 = 12+ph_shown[0]
+    while (i > 12 && ph_score[i-1] < ph_score[j]) {
+      if (i < 12+limit) { ph_copy(i,i-1) }
+      i -= 1
+    }
+    if (i < 12+limit) {
+      ph_copy(i,j); ph_file[i] = id
+      if (ph_shown[0] < limit) { ph_shown[0] += 1 }
+    }
+  }
+  let pos: i32 = ph_group_n[0]
+  let cap: i32 = limit < 12 ? limit : 12
+  while (pos > 0) {
+    let prev: i32 = pos-1
+    if (ph_group_score[prev] > score || (ph_group_score[prev] == score && ph_group_count[prev] >= ph_size[0])) { break }
+    if (pos < cap) {
+      ph_group_score[pos] = ph_group_score[prev]; ph_group_file[pos] = ph_group_file[prev]
+      ph_group_count[pos] = ph_group_count[prev]; ph_group_mask[pos] = ph_group_mask[prev]
+    }
+    pos -= 1
+  }
+  if (pos < cap) {
+    ph_group_file[pos] = id; ph_group_score[pos] = score
+    ph_group_count[pos] = ph_size[0]; ph_group_mask[pos] = mask
+    if (ph_group_n[0] < cap) { ph_group_n[0] += 1 }
+  }
+}

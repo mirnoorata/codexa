@@ -1,0 +1,196 @@
+// Store argument positions, never lexer tokens, across the two graph passes.
+// Only a single unconditional return can prove a value flows through a
+// generic function. An annotation alone can hide a cast or a second source.
+@static let generic_position: i32[65537] = {0}
+// A type parameter shadows a same-named class, including when its
+// value cannot be inferred. Walk the immediate type list only.
+generic_parameter(open: i32,name: str) -> i32 = {
+  if (open < 7 || same(sx[open-1],">") == 0) { return 0 }
+  let j: i32 = open-2
+  let depth: i32 = 0
+  while (j > 4 && open-j <= 256) {
+    if (same(sx[j],">")) { depth += 1 }
+    if (same(sx[j],"<")) {
+      if (depth == 0) { break }
+      depth -= 1
+    } else if (depth == 0 && same(sx[j],name) && (same(sx[j-1],"<") || same(sx[j-1],",") || same(sx[j-1],"const"))) { return j }
+    j -= 1
+  }
+  0
+}
+generic_declaration(fn: i32,token: i32,open: i32,body: i32,last: i32) -> void = {
+  if (open < 6 || same(sx[open-1],">") == 0 || same(sx[open],"(") == 0) { return }
+  let value: i32 = body
+  if (same(sx[body],"{")) {
+    if (same(sx[body+1],"return") == 0 || sl[body+1] != sl[body+2]) { return }
+    value = body+2
+    if (last != value+1 && (last != value+2 || same(sx[value+1],";") == 0)) { return }
+  } else if (last != body) { return }
+  if (sem_word(sx[value]) == 0) { return }
+  let arg: i32 = open+1
+  let close: i32 = pair_at[open]
+  for k in 1..17 {
+    if (arg+2 >= close || same(sx[arg+1],":") == 0 || sem_word(sx[arg+2]) == 0) { return }
+    if (arg+3 < close && same(sx[arg+3],",") == 0) { return }
+    if (same(sx[arg],sx[value])) {
+      if (generic_parameter(open,sx[arg+2])) {
+        generic_position[fn] = k
+        if (same(sx[token-1],"async") || same(sx[token-2],"async") || same(sx[token+2],"async")) { graph_async[fn] = 1 }
+      }
+      return
+    }
+    arg += 4
+  }
+}
+// A class method returning its readonly constructor parameter forwards the
+// corresponding constructor argument. Restrict this to a single type slot.
+generic_field(fn: i32,owner: i32,close: i32,body: i32,last: i32) -> void = {
+  if (same(sx[owner+1],"<") == 0 || same(sx[owner+3],">") == 0 || same(sx[owner+4],"{") == 0) { return }
+  if (body != close+3 || same(sx[close+2],sx[owner+2]) == 0 || same(sx[body+1],"return") == 0 || same(sx[body+2],"this") == 0 || same(sx[body+3],".") == 0) { return }
+  if (sl[body+1] != sl[body+2] || (last != body+5 && (last != body+6 || same(sx[body+5],";") == 0))) { return }
+  let j: i32 = owner+5
+  while (j < pair_at[owner+4] && j-owner < 512) {
+    if (same(sx[j],"constructor") && same(sx[j+1],"(")) {
+      let k: i32 = j+2
+      if (same(sx[k],"private") || same(sx[k],"public") || same(sx[k],"protected")) { k += 1 }
+      if (same(sx[k],"readonly") && same(sx[k+1],sx[body+4]) && same(sx[k+2],":") && same(sx[k+3],sx[owner+2]) && same(sx[k+4],")") && same(sx[k+5],"{") && pair_at[k+5] == k+6) {
+        generic_position[fn] = -1
+      }
+      return
+    }
+    j = pair_at[j] > j ? pair_at[j]+1 : j+1
+  }
+}
+generic_constraint(id: i32,decl: i32,t: i32) -> i32 = {
+  let open: i32 = outer_scope[decl]
+  let param: i32 = generic_parameter(open,sx[t])
+  if (param == 0) { return 0 }
+  if (same(sx[param+1],"extends") && (same(sx[param+3],",") || param+3 == open-1) && same(sx[t+1],"[") == 0 && same(sx[t+1],"<") == 0) {
+    let slot: i32 = dispatch_type(id,param+2,0)
+    if (slot) { return slot }
+  }
+  -1
+}
+// Bind an initializer to its declaration, including named union annotations.
+// Only consume a complete simple annotation so a later assignment cannot
+// accidentally act as an initializer.
+@static let initializer: i32[65552] = {0}
+receiver_init(decl: i32,n: i32) -> i32 = {
+  let eq: i32 = decl+1
+  if (same(sx[eq],":")) {
+    for k in 0..16 {
+      if (eq+1 >= n || sem_word(sx[eq+1]) == 0) { return 0 }
+      eq += 2
+      if (same(sx[eq],"|") == 0) { break }
+    }
+  }
+  same(sx[eq],"=") ? eq : 0
+}
+// An inferred value carries an optional shared identity as well as its
+// class. Each top-level inference starts with a fresh result.
+@static let flow_ref: i32[1] = {0}
+@static let boxed_type, boxed_ref: i32[8193] = {0}
+// Evaluate complete expressions only. The end is exclusive, or zero for
+// a statement initializer. Bound both recursion and argument scanning.
+infer_value(id: i32,start: i32,end: i32,n: i32,depth: i32) -> i32 = {
+  flow_ref[0] = 0
+  if (depth >= 12 || start < 4 || start >= n || sem_steps[0] >= 1000000) { return 0 }
+  sem_steps[0] += 1
+  let construct: i32 = same(sx[start],"new")
+  let awaited: i32 = same(sx[start],"await")
+  let name: i32 = start+construct+awaited
+  if (sem_word(sx[name]) == 0) { return 0 }
+  let open: i32 = name+1
+  if (same(sx[open],"<")) { open = sem_type_args(open,n) }
+  let call: i32 = same(sx[open],"(") && pair_at[open] > open
+  let stop: i32 = call ? pair_at[open]+1 : open
+  if (end ? stop != end : alias_end(stop,n) == 0) { return 0 }
+  if (construct) { return dispatch_type(id,name,1) }
+  if (call) {
+    let fn: i32 = member_factory(id,name)
+    if (generic_position[fn] > 0 && overload_head[fn] == 0) {
+      if (graph_async[fn] && awaited == 0) { return 0 }
+      return infer_argument(id,open,generic_position[fn],n,depth+1)
+    }
+    return dispatch_result(id,fn,open,awaited)
+  }
+  if (awaited) { return 0 }
+  let b: i32 = sem_lookup(name)
+  let decl: i32 = receiver_decl[b]
+  if (decl == 0 || decl >= start || reassigned[b]) { return 0 }
+  flow_ref[0] = object_id(b)
+  if (receiver_result[b] > 0) { return receiver_result[b] }
+  let eq: i32 = param_number[decl] ? 0 : receiver_init(decl,n)
+  if (eq) {
+    let slot: i32 = infer_value(id,eq+1,0,n,depth+1)
+    flow_ref[0] = receiver_object[b]
+    return slot
+  }
+  let t: i32 = annotation(decl)
+  if (t == 0 || same(sx[t+1],"[")) { return 0 }
+  let constraint: i32 = generic_constraint(id,decl,t)
+  if (constraint < 0) { return 0 }
+  constraint ? constraint : dispatch_type(id,t,0)
+}
+infer_argument(id: i32,open: i32,position: i32,n: i32,depth: i32) -> i32 = {
+  flow_ref[0] = 0
+  let start: i32 = open+1
+  let j: i32 = start
+  let close: i32 = pair_at[open]
+  while (j <= close && j-open <= 512) {
+    sem_steps[0] += 1
+    if (sem_steps[0] >= 1000000 || same(sx[j],".") && same(sx[j+1],".")) { return 0 }
+    if (same(sx[j],"<")) {
+      let next: i32 = sem_type_args(j,close)
+      if (next <= j || next >= close || same(sx[next],"(") == 0) { return 0 }
+      j = next
+    }
+    if (j == close || same(sx[j],",")) {
+      if (position == 1) { return infer_value(id,start,j,n,depth) }
+      position -= 1; start = j+1
+    }
+    j = pair_at[j] > j ? pair_at[j]+1 : j+1
+  }
+  0
+}
+inferred_result(id: i32,fn: i32,open: i32,awaited: i32,receiver: i32,n: i32) -> i32 = {
+  flow_ref[0] = 0
+  let pos: i32 = generic_position[fn]
+  if (pos == 0 || overload_head[fn]) { return dispatch_result(id,fn,open,awaited) }
+  if (graph_async[fn] && awaited == 0) { return 0 }
+  if (pos > 0) { return infer_argument(id,open,pos,n,0) }
+  let decl: i32 = receiver_decl[receiver]
+  if (decl == 0 || reassigned[receiver]) { return 0 }
+  let t: i32 = annotation(decl)
+  if (t && same(sx[t+1],"<") && same(sx[t+3],">")) { return dispatch_type(id,t+2,0) }
+  flow_ref[0] = boxed_ref[receiver]
+  boxed_type[receiver]
+}
+
+capture_box(id: i32,i: i32,n: i32) -> void = {
+  let dest: i32 = initializer[i-1]
+  if (dest == 0 || sem_word(sx[i+1]) == 0) { return }
+  let ctor: i32 = i+2
+  if (same(sx[ctor],"<")) { ctor = sem_type_args(ctor,n) }
+  if (same(sx[ctor],"(") == 0 || pair_at[ctor] <= ctor+1 || alias_end(pair_at[ctor]+1,n) == 0) { return }
+  boxed_type[dest] = infer_argument(id,ctor,1,n,0)
+  boxed_ref[dest] = flow_ref[0]
+}
+
+// Capture a generic result when it is produced. Re-evaluating the call
+// at a later use could pick up a different value of a mutable argument.
+capture_generic(id: i32,i: i32,n: i32) -> void = {
+  let awaited: i32 = same(sx[i-1],"await")
+  let eq: i32 = i-1-awaited
+  if (eq < 6 || same(sx[eq],"=") == 0 || initializer[eq] == 0) { return }
+  let fn: i32 = member_factory(id,i)
+  if (generic_position[fn] <= 0 || overload_head[fn]) { return }
+  let args: i32 = i+1
+  if (same(sx[args],"<")) { args = sem_type_args(args,n) }
+  if (same(sx[args],"(") == 0 || pair_at[args] <= args || alias_end(pair_at[args]+1,n) == 0) { return }
+  let dest: i32 = initializer[eq]
+  let slot: i32 = inferred_result(id,fn,args,awaited,0,n)
+  receiver_object[dest] = flow_ref[0]
+  receiver_result[dest] = slot
+  reassigned[dest] = slot == 0
+}

@@ -1,0 +1,114 @@
+// Auto is one stdio connection per checkout. Keep only numbers and role
+// flags for recent receipts. Lifetime totals never require task text.
+@static let selection_calls, selection_cost, selection_bytes: i64[1] = {0}
+@static let selection_routes: i64[4] = {0}
+@static let selection_ids: u8[4096] = {0}
+@static let selection_keys: str[64] = {""}
+@static let selection_roles, outcome_base, outcome_time, outcome_kind: i32[64] = {0}
+@static let reported_count, timed_count, time_delta, mistake_count, selection_assessed: i64[1] = {0}
+selection_record(route: str,cost: i64,bytes: i32,importer: i32,test: i32,count: i32) -> void = {
+  let slot: i32 = i32(selection_calls[0] % 64)
+  selection_calls[0] += 1; selection_cost[0] += cost; selection_bytes[0] += bytes
+  let k: i32 = same(route,"direct") ? 0 : same(route,"lookup") ? 1 : same(route,"impact") ? 2 : 3
+  selection_routes[k] += 1
+  let pos: i32[1] = {0}
+  pos[0] = slot*64
+  ic_buf_i64(selection_ids,pos,4096,ic_clock_ns())
+  ic_buf_str(selection_ids,pos,4096,"-")
+  ic_buf_i64(selection_ids,pos,4096,selection_calls[0])
+  selection_keys[slot] = part(ic_str_view(selection_ids,pos[0]),slot*64,pos[0])
+  selection_roles[slot] = (count ? 1 : 0) + 2*importer + 4*test
+  outcome_kind[slot] = -1
+  put(",\"selectionId\":"); quoted(selection_keys[slot])
+}
+selection_stats() -> void = {
+  reset_output()
+  put("{\"scope\":\"connection\",\"selections\":"); num(selection_calls[0])
+  put(",\"direct\":"); num(selection_routes[0])
+  put(",\"lookup\":"); num(selection_routes[1])
+  put(",\"impact\":"); num(selection_routes[2])
+  put(",\"clarify\":"); num(selection_routes[3])
+  put(",\"selectionUs\":"); num(selection_cost[0])
+  put(",\"evidenceBytes\":"); num(selection_bytes[0])
+  put(",\"reported\":{\"outcomes\":"); num(reported_count[0])
+  put(",\"timedPairs\":"); num(timed_count[0])
+  put(",\"netSavedMs\":"); if (timed_count[0]) { num(time_delta[0]) } else { put("null") }
+  put(",\"assessed\":"); num(selection_assessed[0])
+  put(",\"preventedMistakes\":"); if (selection_assessed[0]) { num(mistake_count[0]) } else { put("null") }
+  put("}}")
+}
+selection_outcome(args: i32) -> i32 = {
+  let key: str = prop(args,"selectionId")
+  if (ic_str_len(key) == 0) { return 1 }
+  let slot: i32 = -1
+  for i in 0..64 { if (same(key,selection_keys[i])) { slot = i; break } }
+  if (slot < 0) { return 4 }
+  let a: i32 = field(args,"baselineMs")
+  let b: i32 = field(args,"assistedMs")
+  let base: i32 = -1
+  let ms: i32 = -1
+  if (a || b) {
+    if (kind_of[a] != 48 || kind_of[b] != 48) { return 1 }
+    base = integer(raw[a]); ms = integer(raw[b])
+    if (base < 0 || ms < 0 || base > 86400000 || ms > 86400000) { return 1 }
+  }
+  let reason: str = prop(args,"preventedBy")
+  let k: i32 = 0
+  if (field(args,"preventedBy")) {
+    if (same(reason,"none")) { k = 8 }
+    else if (same(reason,"target")) { k = 1 }
+    else if (same(reason,"importer")) { k = 2 }
+    else if (same(reason,"test")) { k = 4 }
+    else { return 1 }
+    if (k != 8 && (selection_roles[slot] & k) == 0) { return 1 }
+  } else if (base < 0) { return 1 }
+  let retry: i32 = outcome_kind[slot] >= 0
+  if (retry) {
+    if (k != outcome_kind[slot] || base != outcome_base[slot] || ms != outcome_time[slot]) { return 6 }
+  } else {
+    outcome_kind[slot] = k; outcome_base[slot] = base; outcome_time[slot] = ms
+    reported_count[0] += 1
+    if (base >= 0) { timed_count[0] += 1; time_delta[0] += base-ms }
+    if (k) { selection_assessed[0] += 1; if (k != 8) { mistake_count[0] += 1 } }
+  }
+  reset_output()
+  put("{\"source\":\"client-reported\",\"duplicate\":"); boolean(retry)
+  put(",\"netSavedMs\":"); if (base >= 0) { num(base-ms) } else { put("null") }
+  put(",\"preventedBy\":"); if (k) { quoted(reason) } else { put("null") }
+  put("}")
+  0
+}
+selection_tool() -> void = {
+  put("{\"name\":\"select_context\",\"description\":\"Start here for an unclear target or shared change. Supply task and optional repo-relative file. Returns up to three locations. Optional outcome records only observed paired times or a confirmed prevented mistake in this connection. Never estimate. Use stats for totals.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{")
+  put("\"action\":{\"type\":\"string\",\"enum\":[\"select\",\"outcome\",\"stats\"],\"default\":\"select\"},\"task\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1024},\"file\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":3799},")
+  put("\"selectionId\":{\"type\":\"string\"},\"baselineMs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":86400000},\"assistedMs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":86400000},\"preventedBy\":{\"type\":\"string\",\"enum\":[\"none\",\"target\",\"importer\",\"test\"]}}},\"annotations\":{\"readOnlyHint\":true}}")
+}
+selection_call(id: i32,args: i32) -> void = {
+  let action: str = field(args,"action") ? prop(args,"action") : "select"
+  let select: i32 = same(action,"select")
+  let outcome: i32 = same(action,"outcome")
+  if (kind_of[args] != 123 || (select == 0 && outcome == 0 && same(action,"stats") == 0)) { rpc_error(id,-32602,"Expected select, outcome or stats"); return }
+  let j: i32 = args+1
+  while (j < after[args]) {
+    let k: str = value[j]
+    let allowed: i32 = same(k,"action") || (select && (same(k,"task") || same(k,"file"))) || (outcome && (same(k,"selectionId") || same(k,"baselineMs") || same(k,"assistedMs") || same(k,"preventedBy")))
+    if (allowed == 0 || field(args,k) != j+1 || (same(k,"file") && ic_str_len(prop(args,k)) == 0)) { rpc_error(id,-32602,"Invalid or duplicate selection argument"); return }
+    j = after[j+1]
+  }
+  let saved: str = save_rpc_id(id)
+  if (select) {
+    let rc: i32 = select_context(prop(args,"task"),prop(args,"file"),0)
+    raw[id] = saved
+    if (rc) { rpc_error(id,-32602,problem(rc)); return }
+  } else if (outcome) {
+    let rc: i32 = selection_outcome(args)
+    if (rc) { rpc_error(id,-32602,rc == 4 ? "Unknown or expired selection" : rc == 6 ? "Conflicting outcome" : "Supply a paired timing or a role present in this selection"); return }
+  } else { selection_stats() }
+  // Avoid wrapping three locations in the larger general-purpose report.
+  let body: i32 = written[0]
+  ic_copy_at(reply_body,0,output())
+  reset_output()
+  put("{\"content\":[{\"type\":\"text\",\"text\":"); quoted(ic_str_view(reply_body,body))
+  put("}],\"structuredContent\":"); put(ic_str_view(reply_body,body)); put("}")
+  rpc_prefix(id); wire(",\"result\":"); wire(output()); wire("}\n")
+}

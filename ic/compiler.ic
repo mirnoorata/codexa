@@ -1,0 +1,289 @@
+// Read each local project and inherited config once. Borrow sorted paths
+// until the next discovery, but copy decoded strings before opening JSON.
+@static let config_bytes, alias_bytes: u8[1048576] = {0}
+@static let alias_saved, config_input: u8[65536] = {0}
+@static let alias_from, alias_to: str[4096] = {""}
+@static let config_size, alias_count, project_count, alias_pos: i32[1] = {0}
+@static let project_dir, project_file, project_base: str[513] = {""}
+@static let project_root, project_first, project_end, own_paths, inherited_paths, parent_first, parent_stop, project_done: i32[513] = {0}
+@static let parent_file: str[4096] = {""}
+@static let parent_id: i32[4096] = {0}
+@static let parent_count: i32[1] = {0}
+@static let project_join: u8[4096] = {0}
+
+project_copy(s: str) -> str = {
+  let a: i32 = alias_pos[0]
+  if (a+ic_str_len(s) >= 1048576) { return "" }
+  ic_buf_str(alias_bytes,alias_pos,1048576,s)
+  part(ic_str_view(alias_bytes,alias_pos[0]),a,alias_pos[0])
+}
+// Normalize inside the repository. The returned view is temporary.
+project_path(base: str,rel: str) -> str = {
+  if (begins(rel,"/") || ic_str_len(base)+ic_str_len(rel)+2 >= 4096) { return "" }
+  let p: i32 = same(base,".") ? 0 : ic_str_copy(base,project_join,4096)
+  let i: i32 = 0
+  while (i < ic_str_len(rel)) {
+    let end: i32 = component_end(rel,i)
+    let name: str = part(rel,i,end)
+    i = end+1
+    if (ic_str_len(name) == 0 || same(name,".")) { continue }
+    if (same(name,"..")) {
+      if (p == 0) { return "" }
+      p = basename_at(ic_str_view(project_join,p))
+      if (p) { p -= 1 }
+    } else {
+      if (p) { project_join[p] = 47; p += 1 }
+      ic_copy_at(project_join,p,name); p += ic_str_len(name)
+    }
+  }
+  p ? ic_str_view(project_join,p) : "."
+}
+register_project(path: str,root: i32) -> i32 = {
+  for i in 1..(project_count[0]+1) { if (same(project_file[i],path)) { return i } }
+  if (project_count[0] >= 512) { return 0 }
+  project_count[0] += 1
+  let id: i32 = project_count[0]
+  let offset_dir: i32 = basename_at(path)
+  project_dir[id] = offset_dir ? part(path,0,offset_dir-1) : ""
+  project_file[id] = path
+  project_root[id] = root
+  parent_first[id] = parent_count[0]; parent_stop[id] = parent_count[0]
+  inherited_paths[id] = 0; project_done[id] = 0; project_base[id] = ""; own_paths[id] = 0
+  roots[id] = 0; suffixes[id] = 0
+  project_first[id] = alias_count[0]; project_end[id] = alias_count[0]
+  let n: i32 = ic_read_beneath(repo(),path,config_input,65536)
+  if (n <= 0 || n >= 65536 || config_size[0]+n+ic_str_len(path)+2 >= 1048576) { return id }
+  if (offset_dir || root == 0) {
+    config_bytes[config_size[0]] = 0; config_size[0] += 1
+    ic_buf_str(config_bytes,config_size,1048576,path)
+    config_bytes[config_size[0]] = 0; config_size[0] += 1
+  }
+  ic_copy_at(config_bytes,config_size[0],ic_str_view(config_input,n)); config_size[0] += n
+  let doc: i32 = compiler_document(n)
+  let cfg: i32 = field(doc,"compilerOptions")
+  let base: str = prop(cfg,"baseUrl")
+  if (ic_str_len(base)) {
+    project_base[id] = project_copy(project_path(project_dir[id],base))
+    // An invalid base must not turn into an implicit project-relative path.
+    if (ic_str_len(project_base[id]) == 0) { project_base[id] = "/" }
+  }
+  project_list(id,field(cfg,"moduleSuffixes"),0)
+  project_list(id,field(cfg,"rootDirs"),1)
+  let mapping: i32 = field(cfg,"paths")
+  if (kind_of[mapping] == 123) {
+    own_paths[id] = 1
+    let i: i32 = mapping+1
+    while (i < after[mapping]) {
+      let arr: i32 = i+1
+      let pattern: str = project_copy(value[i])
+      if (kind_of[arr] == 91 && ic_str_len(pattern)) {
+        let j: i32 = arr+1
+        while (j < after[arr] && alias_count[0] < 4096) {
+          if (kind_of[j] == 34 && ic_str_len(value[j]) && alias_pos[0]+ic_str_len(value[j]) < 1048576) {
+            alias_from[alias_count[0]] = pattern
+            alias_to[alias_count[0]] = project_copy(value[j])
+            alias_count[0] += 1
+          }
+          j = after[j]
+        }
+      }
+      i = after[arr]
+    }
+  }
+  project_end[id] = alias_count[0]
+  let ext: i32 = field(doc,"extends")
+  let j: i32 = kind_of[ext] == 91 ? ext+1 : ext
+  while (j && j < after[ext]) {
+    let spec: str = value[j]
+    if (kind_of[j] == 34 && (begins(spec,"./") || begins(spec,"../"))) {
+      let target: str = project_path(project_dir[id],spec)
+      if (ic_str_len(target)) {
+        let k: i32 = file_id(target)
+        if (k < 0) { k = try_module(target,".json") }
+        if (k < 0) { k = try_module(target,"/tsconfig.json") }
+        if (k >= 0 && ends(paths[k],".json")) {
+          if (parent_count[0] == 4096) { project_done[id] = -1; break }
+          parent_file[parent_count[0]] = paths[k]; parent_count[0] += 1
+        }
+      }
+    }
+    j = after[j]
+  }
+  parent_stop[id] = parent_count[0]
+  id
+}
+// Resolve each project once. Later parents override earlier options.
+// A paths table replaces its predecessor as a unit and keeps its origin.
+// Cyclic and over-budget projects have no effective mapping.
+inherit_projects() -> void = {
+  for pass in 0..project_count[0] {
+    let progress: i32 = 0
+    for id in 1..(project_count[0]+1) {
+      if (project_done[id]) { continue }
+      let base: str = ""
+      let owner: i32 = 0
+      let suffix_owner: i32 = 0
+      let root_owner: i32 = 0
+      let ready: i32 = 1
+      for j in parent_first[id]..parent_stop[id] {
+        let base_id: i32 = parent_id[j]
+        if (base_id == 0 || project_done[base_id] != 1) { ready = 0; break }
+        if (ic_str_len(project_base[base_id])) { base = project_base[base_id] }
+        if (inherited_paths[base_id]) { owner = inherited_paths[base_id] }
+        if (suffixes[base_id]) { suffix_owner = suffixes[base_id] }
+        if (roots[base_id]) { root_owner = roots[base_id] }
+      }
+      if (ready == 0) { continue }
+      if (ic_str_len(project_base[id]) == 0) { project_base[id] = base }
+      if (suffixes[id] == 0) { suffixes[id] = suffix_owner }
+      if (roots[id] == 0) { roots[id] = root_owner }
+      inherited_paths[id] = own_paths[id] ? id : owner
+      project_done[id] = 1; progress = 1
+    }
+    if (progress == 0) { break }
+  }
+}
+compiler_paths() -> void = {
+  pkg_count[0] = 0; pkg_entries[0] = 0; pkg_disabled[0] = 0
+  option_count[0] = 0
+  parent_count[0] = 0; config_size[0] = 0; alias_count[0] = 0; project_count[0] = 0; alias_pos[0] = 0
+  if (task_overlay[0]) { return }
+  let old: i32 = used[0]
+  ic_copy_at(alias_saved,0,ic_str_view(decoded,old))
+  let packages: i32[512] = {0}
+  let manifests: i32 = 0
+  for i in 0..file_count[0] {
+    let path: str = paths[i]
+    if (ends(path,".json") == 0) { continue }
+    if (same(path,"package.json") || ends(path,"/package.json")) {
+      if (manifests == 512) { pkg_disabled[0] = 1 }
+      else { packages[manifests] = i; manifests += 1 }
+      continue
+    }
+    if (ends(path,"config.json") == 0) { continue }
+    let name: str = part(path,basename_at(path),ic_str_len(path))
+    if (same(name,"tsconfig.json")) { register_project(path,2) }
+    else if (same(name,"jsconfig.json")) { register_project(path,1) }
+  }
+  let project_idx: i32 = 1
+  while (project_idx <= project_count[0]) {
+    for j in parent_first[project_idx]..parent_stop[project_idx] {
+      parent_id[j] = register_project(parent_file[j],0)
+    }
+    project_idx += 1
+  }
+  inherit_projects()
+  for i in 0..manifests {
+    if (pkg_disabled[0]) { break }
+    register_package(paths[packages[i]])
+  }
+  ic_copy_at(decoded,0,ic_str_view(alias_saved,old)); used[0] = old
+}
+nearest_project(path: str) -> i32 = {
+  let best: i32 = 0
+  let score: i32 = 0
+  for i in 1..(project_count[0]+1) {
+    let n: i32 = ic_str_len(project_dir[i])
+    let priority: i32 = n*2+project_root[i]
+    if (project_root[i] == 0 || priority <= score) { continue }
+    if (n && (byte_at(path,n) != '/' || begins(path,project_dir[i]) == 0)) { continue }
+    best = i; score = priority
+  }
+  best
+}
+alias_lookup(spec: str,root: i32) -> i32 = {
+  let best: i32 = -1
+  let answer: i32 = -1
+  let chosen_pattern: str = ""
+  let n: i32 = ic_str_len(spec)
+  if (root == 0 || project_done[root] != 1) { return -1 }
+  let dir: str = project_base[root]
+  let owner: i32 = inherited_paths[root]
+  if (same(dir,"/")) { return -1 }
+  let base: str = ic_str_len(dir) ? dir : project_dir[owner]
+  for i in project_first[owner]..(project_end[owner]+1) {
+    let subst: str = spec
+    let middle: str = ""
+    let priority: i32 = 0
+    if (i == project_end[owner]) {
+      if (ic_str_len(dir) == 0 || best >= 0) { break }
+    } else {
+      let pat: str = alias_from[i]
+      let at: i32 = ic_byte_index(pat,42,0)
+      if (at < 0) {
+        if (same(pat,spec) == 0) { continue }
+        priority = 65536
+      } else {
+        let tail: str = part(pat,at+1,ic_str_len(pat))
+        if (ic_byte_index(tail,42,0) >= 0 || n < at+ic_str_len(tail) || begins(spec,part(pat,0,at)) == 0 || ends(spec,tail) == 0) { continue }
+        priority = at+1
+        middle = part(spec,at,n-ic_str_len(tail))
+      }
+      subst = alias_to[i]
+    }
+    if (priority < best || (priority == best && (answer >= 0 || same(chosen_pattern,alias_from[i]) == 0))) { continue }
+    if (priority > best) {
+      answer = -1
+      if (i < project_end[owner]) { chosen_pattern = alias_from[i] }
+    }
+    best = priority
+    let tmp: u8[4096] = {0}
+    let p: i32[1] = {0}
+    if (ic_str_len(subst)+ic_str_len(middle) >= 4094) { continue }
+    let star: i32 = ic_byte_index(subst,42,0)
+    if (star >= 0 && ic_byte_index(subst,42,1) != star) { continue }
+    if (star >= 0) {
+      ic_buf_str(tmp,p,4096,part(subst,0,star)); ic_buf_str(tmp,p,4096,middle)
+      subst = part(subst,star+1,ic_str_len(subst))
+    }
+    ic_buf_str(tmp,p,4096,subst)
+    answer = project_stem(project_path(base,ic_str_view(tmp,p[0])),root)
+  }
+  answer
+}
+hash_compiler_config() -> void = {
+  if (config_size[0]) {
+    ic_hash_add("compilerOptions")
+    ic_hash_add(ic_str_view(config_bytes,config_size[0]))
+  }
+}
+
+// TypeScript accepts comments and trailing commas. Preserve the original
+// bytes for freshness and only normalize the decoder's private copy.
+compiler_document(n: i32) -> i32 = {
+  let data: str = ic_str_view(config_input,n)
+  ic_copy_at(packet,0,data)
+  let i: i32 = 0
+  let comma: i32 = -1
+  if (n >= 3 && packet[0] == 239 && packet[1] == 187 && packet[2] == 191) {
+    packet[0] = 32; packet[1] = 32; packet[2] = 32; i = 3
+  }
+  while (i < n) {
+    let c: i32 = i32(packet[i])
+    i += 1
+    if (c == 34) {
+      comma = -1
+      while (i < n) {
+        let next: i32 = i32(packet[i])
+        i += 1
+        if (next == 34) { break }
+        if (next == 92) { i += 1 }
+      }
+    } else if (c == 47 && i < n && (packet[i] == 47 || packet[i] == 42)) {
+      let block: i32 = packet[i] == 42
+      packet[i-1] = 32; packet[i] = 32; i += 1
+      while (i < n) {
+        if (block == 0 && (packet[i] == 10 || packet[i] == 13)) { break }
+        if (block && packet[i] == 42 && i+1 < n && packet[i+1] == 47) {
+          packet[i] = 32; packet[i+1] = 32; i += 2; block = 0; break
+        }
+        packet[i] = 32; i += 1
+      }
+      if (block) { return 0 }
+    } else if (c > 32) {
+      if ((c == 93 || c == 125) && comma >= 0) { packet[comma] = 32 }
+      comma = c == 44 ? i-1 : -1
+    }
+  }
+  document(ic_str_view(packet,n))
+}

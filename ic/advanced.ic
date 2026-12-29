@@ -1,0 +1,221 @@
+// Bind the extended MCP tools to a closed subset of CLI options. A caller
+// cannot select a different repository, supply a local report path or publish.
+advanced_cmd(name: str) -> str = {
+  if (same(name,"task_brief") || same(name,"context_pack")) { return "brief" }
+  if (same(name,"change_plan")) { return "change-plan" }
+  if (same(name,"post_edit_review")) { return "post-edit-review" }
+  if (same(name,"test_plan")) { return "test-plan" }
+  if (same(name,"session_context")) { return "session-context" }
+  if (same(name,"focus_brief")) { return "focus-brief" }
+  if (same(name,"workflow_path")) { return "workflow-path" }
+  if (same(name,"session_memory")) { return "session-memory" }
+  if (same(name,"diff_impact")) { return "diff-impact" }
+  if (same(name,"change_review")) { return "review" }
+  if (same(name,"proof_card")) { return "prove" }
+  if (same(name,"freshness")) { return "doctor" }
+  ""
+}
+@static let rpc_pos, allow_memory: i32[1] = {0}
+rpc_arg(key: str,s: str) -> i32 = {
+  let a: i32 = rpc_pos[0]
+  if (nargs[0] >= 255 || ic_str_len(s) == 0 || a+ic_str_len(s) >= 262144) { return 1 }
+  ic_buf_str(argv_pool,rpc_pos,262144,s)
+  keys[nargs[0]] = key
+  args[nargs[0]] = part(ic_str_view(argv_pool,rpc_pos[0]),a,rpc_pos[0])
+  nargs[0] += 1
+  0
+}
+// Limits shared by the advertised schema and request decoder.
+rpc_items(cmd: str,label: str) -> i32 = {
+  if (same(label,"refs") || (same(cmd,"session-memory") && (same(label,"files") || same(label,"symbols")))) { return 80 }
+  if (same(label,"invariants") || same(label,"invariantReviews") || same(label,"kinds")) { return 12 }
+  if (same(label,"files") && (same(cmd,"change-plan") || same(cmd,"post-edit-review"))) { return 64 }
+  if (same(label,"topics")) { return 40 }
+  if (same(label,"files") || same(label,"symbols") || same(label,"entries") || same(label,"artifactIds")) { return 20 }
+  30
+}
+rpc_length(cmd: str,label: str) -> i32 = {
+  if (same(label,"base") || same(label,"head")) { return 256 }
+  if (same(label,"planSnapshot") || (same(cmd,"session-memory") && same(label,"task"))) { return 500 }
+  if (same(label,"sessionId") || (same(label,"taskId") && (same(cmd,"session-memory") || same(cmd,"review")))) { return 120 }
+  if (same(label,"followCandidate")) { return 160 }
+  0
+}
+rpc_string_limit(s: str,cap: i32) -> i32 = {
+  if (cap == 0 || ic_str_len(s) <= cap) { return 1 }
+  let count: i32 = 0
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if ((c & 192) != 128) { count += c >= 240 ? 2 : 1 }
+    if (count > cap) { return 0 }
+  }
+  1
+}
+// Use one field table for schema generation and argument validation.
+rpc_option(doc: i32,label: str,key: str,kind: i32) -> i32 = { rpc_field("",doc,label,key,kind) }
+rpc_field(cmd: str,doc: i32,label: str,key: str,kind: i32) -> i32 = {
+  if (doc < 0) {
+    quoted(label); put(":{\"type\":")
+    if (kind == 0) {
+      put("\"string\",\"minLength\":1")
+      let cap: i32 = rpc_length(cmd,label)
+      if (cap) { put(",\"maxLength\":"); num(cap) }
+      if (same(label,"changeType")) { put(",\"enum\":[\"style\",\"api\",\"behavior\",\"rename\",\"delete\",\"unknown\"]") }
+      if (same(label,"mode")) { put(",\"enum\":[\"observe\",\"warn\",\"fail\"]") }
+      if (same(label,"action")) {
+        put(allow_memory[0] ? ",\"enum\":[\"read\",\"remember\",\"summary\",\"compact\"]" : ",\"enum\":[\"read\",\"summary\"]")
+      }
+    }
+    if (kind == 4) { put("\"integer\",\"minimum\":0,\"maximum\":999999999") }
+    if (kind == 1) { put("\"boolean\"") }
+    if (kind == 2 || kind == 3) {
+      put("\"array\",\"maxItems\":")
+      num(rpc_items(cmd,label))
+      put(",\"items\":{\"type\":")
+      quoted((kind == 2) ? "string" : "object"); put("}")
+    }
+    put("},")
+    return 0
+  }
+  let token: i32 = field(doc,label)
+  if (token == 0) { return 0 }
+  if (kind == 4) {
+    if (kind_of[token] != 48 || integer(raw[token]) < 0 || rpc_arg(key,raw[token])) { return -1 }
+    return 1
+  }
+  if (kind == 0) {
+    if (kind_of[token] != 34 || rpc_string_limit(value[token],rpc_length(cmd,label)) == 0 || rpc_arg(key,value[token])) { return -1 }
+    if (same(label,"changeType") && change_depth(1) < 0) { return -1 }
+  } else if (kind == 1) {
+    if (same(raw[token],"true")) { if (rpc_arg(key,"true")) { return -1 } }
+    else if (same(raw[token],"false")) {
+      if (same(label,"semantic") && rpc_arg("--no-semantic","true")) { return -1 }
+      if ((same(label,"snippets") || same(label,"includeSnippets")) && rpc_arg("--no-snippets","true")) { return -1 }
+      if (same(label,"diff") && rpc_arg("--no-diff","true")) { return -1 }
+      if (same(label,"includeStale") && rpc_arg("--no-include-stale","true")) { return -1 }
+    } else { return -1 }
+  } else {
+    if (kind_of[token] != 91) { return -1 }
+    let j: i32 = token+1
+    let count: i32 = 0
+    while (j < after[token]) {
+      if (count >= (rpc_items(cmd,label)) || kind_of[j] != ((kind == 2) ? 34 : 123)) { return -1 }
+      if (rpc_arg(key,(kind == 2) ? value[j] : raw[j])) { return -1 }
+      count += 1; j = after[j]
+    }
+  }
+  1
+}
+rpc_budget(cmd: str,doc: i32) -> i32 = {
+  let brief: i32 = same(cmd,"brief") || same(cmd,"change-plan")
+  let min: i32 = brief || same(cmd,"placeholder_report") || same(cmd,"session-memory") ? 500 : (same(cmd,"repo_map") ? 400 : 600)
+  let max: i32 = brief ? 12000 : (same(cmd,"post-edit-review") ? 10000 : 8000)
+  if (doc < 0) {
+    put("\"tokenBudget\":{\"type\":\"integer\",\"minimum\":"); num(min); put(",\"maximum\":"); num(max); put("},")
+    return 0
+  }
+  let token: i32 = field(doc,"tokenBudget")
+  if (token == 0) { return 0 }
+  let n: i32 = rpc_number(token,0,max)
+  if (n < min || rpc_arg("--budget",raw[token])) { return -1 }
+  1
+}
+advanced_fields(cmd: str,doc: i32) -> i32 = {
+  let count: i32 = 0
+  let planning: i32 = same(cmd,"change-plan")
+  let post: i32 = same(cmd,"post-edit-review")
+  let testing: i32 = same(cmd,"test-plan")
+  let brief: i32 = same(cmd,"brief")
+  let memory: i32 = same(cmd,"session-memory")
+  let proof_tool: i32 = same(cmd,"prove")
+  let focus_tool: i32 = brief || same(cmd,"session-context") || same(cmd,"focus-brief")
+  if (focus_tool || proof_tool || memory || planning || post) {
+    count += rpc_budget(cmd,doc)
+    count += rpc_field(cmd,doc,"task","--task",0)
+  }
+  if (focus_tool || proof_tool || planning || testing) { count += rpc_field(cmd,doc,"diff","--diff",1) }
+  if (focus_tool || same(cmd,"workflow-path")) { count += rpc_field(cmd,doc,"semantic","--semantic",1) }
+  if (brief || planning || post || testing || proof_tool || memory) { count += rpc_field(cmd,doc,"files","--file",2) }
+  if (brief || planning || post || testing) { count += rpc_field(cmd,doc,"symbols","--symbol",2) }
+  if (planning || testing) { count += rpc_field(cmd,doc,"symbol","--symbol",0) }
+  if (testing) { count += rpc_field(cmd,doc,"file","--file",0) }
+  if (brief || planning) { count += lsp_fields(doc) }
+  if (brief || planning) { count += rpc_field(cmd,doc,"query","--query",0) }
+  if (brief) { count += rpc_field(cmd,doc,"snippets","--snippets",1) }
+  if (brief || planning || post) { count += rpc_field(cmd,doc,"includeSnippets","--snippets",1) }
+  if (planning) {
+    count += rpc_field(cmd,doc,"followCandidate","--follow-candidate",0)
+    count += rpc_field(cmd,doc,"invariants","--invariant",2)
+  }
+  if (post) { count += rpc_field(cmd,doc,"invariantReviews","--invariant-review",3) }
+  if (planning && allow_snapshots[0]) { count += rpc_field(cmd,doc,"saveSnapshot","--save-snapshot",1) }
+  if (proof_tool || memory || same(cmd,"review") || planning || post) { count += rpc_field(cmd,doc,"taskId","--task-id",0) }
+  if (proof_tool || same(cmd,"review") || post || brief || testing || planning) { count += rpc_field(cmd,doc,"changeType","--change-type",0) }
+  if (proof_tool || same(cmd,"review") || post) {
+    count += rpc_field(cmd,doc,"ranCommands","--ran-command",2)
+    count += rpc_field(cmd,doc,"ranTests","--ran-test",2)
+    count += rpc_field(cmd,doc,"ranCommandReports","--ran-command-report",3)
+  }
+  if (proof_tool || post) {
+    count += rpc_field(cmd,doc,"artifactIds","--artifact-id",2)
+    count += rpc_field(cmd,doc,"waivers","--waiver",3)
+    count += rpc_field(cmd,doc,"waivedChecks","--waive-check",2)
+  }
+  if (memory) {
+    count += rpc_field(cmd,doc,"ifRevision","--if-revision",4)
+    count += rpc_field(cmd,doc,"sessionId","--session-id",0)
+    count += rpc_field(cmd,doc,"action","--action",0)
+    count += rpc_field(cmd,doc,"kinds","--kind",2)
+    count += rpc_field(cmd,doc,"symbols","--symbol",2)
+    count += rpc_field(cmd,doc,"topics","--topic",2)
+    count += rpc_field(cmd,doc,"includeStale","--include-stale",1)
+    count += rpc_field(cmd,doc,"refs","--ref-json",3)
+    if (allow_memory[0]) { count += rpc_field(cmd,doc,"entries","--entry-json",3) }
+  }
+  if (same(cmd,"review")) {
+    count += rpc_field(cmd,doc,"planSnapshot","--plan-snapshot",0)
+    count += rpc_field(cmd,doc,"base","--base",0)
+    count += rpc_field(cmd,doc,"head","--head",0)
+    count += rpc_field(cmd,doc,"mode","--mode",0)
+  }
+  if (same(cmd,"workflow-path")) {
+    count += rpc_field(cmd,doc,"symbol","--symbol",0)
+    count += rpc_field(cmd,doc,"file","--file",0)
+    count += rpc_field(cmd,doc,"query","--query",0)
+  }
+  count
+}
+advanced_call(id: i32,cmd: str,doc: i32) -> void = {
+  let expected: i32 = 0
+  let i: i32 = doc+1
+  while (doc && i < after[doc]) {
+    if (field(doc,value[i]) != i+1) { rpc_error(id,-32602,"Duplicate argument"); return }
+    expected += 1; i = after[i+1]
+  }
+  if (same(cmd,"review") && field(doc,"base") == 0) { rpc_error(id,-32602,"A base revision is required"); return }
+  let limit: i32 = rpc_query_limit(doc,ic_str_view(tool_bytes,tool_length[0]))
+  let found: i32 = advanced_fields(cmd,doc)
+  if (field(doc,"responseFormat")) { found += 1 }
+  if (field(doc,"limit")) { found += 1; rpc_arg("--limit",raw[field(doc,"limit")]) }
+  let action: str = opt("--action","read")
+  if (same(action,"sync") || same(action,"import") || same(action,"export") || limit < 1 || found != expected || (allow_memory[0] == 0 && same(action,"read") == 0 && same(action,"summary") == 0)) {
+    rpc_error(id,-32602,"Invalid or unavailable argument"); return
+  }
+  if (field(doc,"snippets") && field(doc,"includeSnippets")) { rpc_error(id,-32602,"Choose one snippet option"); return }
+  if (same(cmd,"test-plan") && has("--file") && has("--symbol")) { rpc_error(id,-32602,"Choose files or symbols"); return }
+  tool_json[0] = 1
+  if (tool_json[0]) { rpc_arg("--json","true") }
+  // Nested documents use the same bounded decoder. Preserve the request ID.
+  let request_id: str = save_rpc_id(id)
+  reset_output()
+  let lock: i32 = -1
+  if ((same(cmd,"change-plan") && has("--save-snapshot")) || (same(cmd,"post-edit-review") && allow_snapshots[0] && has("--task-id"))) {
+    lock = ic_lock_area(repo(),0)
+    if (lock < 0) { send_tool_result(id,15); return }
+  }
+  let rc: i32 = dispatch(cmd,0,limit)
+  if (lock >= 0) { ic_unlock_area(lock) }
+  raw[id] = request_id
+  if (overflow[0]) { rc = 5 }
+  send_tool_result(id,rc)
+}

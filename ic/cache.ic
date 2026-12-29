@@ -1,0 +1,132 @@
+// Cache only derived work. Every request discovers and reads the current files.
+// Unchanged source and the same ordered path set imply identical local imports.
+@static let retained: u8[33554432] = {0}
+@static let retained_end: i32[65536] = {0}
+@static let saved_edges: i32[524288] = {0}
+@static let last_graph: u8[65] = {0}
+@static let retained_size, graph_valid, serving: i32[1] = {0}
+// Only a complete inventory can supply its digest to another graph query.
+// start_cache checks compiler configuration and the entire ordered path
+// set. On the first different file, hash the already validated prefix
+// from retained memory, then continue with the live bytes.
+@static let graph_digest: u8[65] = {0}
+@static let graph_digest_valid: i32[1] = {0}
+hash_inventory_prefix(stop: i32) -> void = {
+  ic_hash_begin(); hash_compiler_config()
+  for i in 0..stop {
+    let end: i32 = retained_end[i]
+    ic_hash_add(paths[i]); ic_hash_add(part(ic_str_view(retained,end),end-sizes[i],end))
+  }
+}
+
+start_cache(n: i32,graph: i32) -> i32 = {
+  retained_size[0] = 0
+  let reuse: i32 = 0
+  if (graph && serving[0]) {
+    let current: u8[65] = {0}
+    ic_hash_begin()
+    ic_hash_add(ic_str_view(config_bytes,config_size[0]))
+    for i in 0..n { ic_hash_add(paths[i]) }
+    ic_hash_end(current)
+    reuse = graph_valid[0] && same(ic_str_view(last_graph,64),ic_str_view(current,64))
+    ic_str_copy(ic_str_view(current,64),last_graph,65)
+  }
+  graph_valid[0] = 0
+  reuse
+}
+retain_bytes(id: i32,len: i32,reuse: i32) -> i32 = {
+  let pos: i32 = retained_size[0]
+  retained_end[id] = -1
+  if (len < 0 || len > 33554432-pos) { return 0 }
+  let end: i32 = pos+len
+  let text: str = ic_str_view(source,len)
+  let equal: i32 = reuse && end == previous_end[id] && pos == previous_start[id] && same(text,part(ic_str_view(retained,end),pos,end))
+  if (equal == 0) { ic_copy_at(retained,pos,text) }
+  retained_end[id] = end
+  retained_size[0] = end
+  equal
+}
+@static let previous_end, previous_start, edge_offset, edge_count: i32[65536] = {0}
+restore_imports(id: i32) -> i32 = {
+  for j in 0..edge_count[id] {
+    if (append_edge(id,saved_edges[edge_offset[id]+j]) < 0) { return -1 }
+  }
+  0
+}
+save_graph(n: i32,complete: i32) -> void = {
+  graph_digest_valid[0] = complete
+  if (complete) { ic_copy_at(graph_digest,0,state()) }
+  for i in 0..n {
+    previous_end[i] = retained_end[i]
+    previous_start[i] = retained_end[i]-sizes[i]
+    edge_count[i] = 0
+  }
+  for j in 0..edges[0] {
+    let i: i32 = src_id[j]
+    if (edge_count[i] == 0) { edge_offset[i] = j }
+    edge_count[i] += 1
+    saved_edges[j] = dst_id[j]
+  }
+  graph_valid[0] = 1
+}
+
+// A repeated local MCP search can reuse the rendered result only after
+// rediscovery, matching the query options and comparing every source byte.
+// Return 1 for a full hit. On a miss, return the negated count of files
+// already checked in this request. The caller may consume that prefix in
+// place before overwriting the tail. A different key always returns 0.
+@static let response_key, next_key, cached_inventory: u8[65] = {0}
+@static let cached_facts, response_size: i32[1] = {0}
+@static let last_response: u8[524288] = {0}
+matches_last(cmd: str,q: str,n: i32,limit: i32,depth: i32,snippets: i32,json: i32,previous: i32) -> i32 = {
+  let opts: u8[64] = {0}
+  let p: i32[1] = {0}
+  ic_buf_i64(opts,p,64,i64(limit*1024+depth*4+snippets*2+literal_only[0]))
+  ic_hash_begin(); ic_hash_add(response_format[0] == 2 ? "detailed" : response_format[0] ? "concise" : "auto"); ic_hash_add(cmd); ic_hash_add(ic_str_view(tool_bytes,tool_length[0])); ic_hash_add(q); ic_hash_add(json ? "json" : "text"); ic_hash_add(ic_str_view(opts,p[0]))
+  if (command_id(cmd) == 5 || response_format[0] == 2 || view_size[0]) { ic_hash_add(ic_str_view(config_bytes,config_size[0])) }
+  // The indexed/unindexed routing hint is part of the rendered packet.
+  if (command_id(cmd) == 4 && (response_format[0] == 2 || view_size[0])) {
+    ic_hash_add(small_read(repo(),0,"@index"))
+  }
+  if (command_id(cmd) == 5) {
+    for i in 0..nargs[0] { ic_hash_add(keys[i]); ic_hash_add(args[i]) }
+  }
+  for i in 0..n { ic_hash_add(paths[i]) }
+  ic_hash_end(next_key)
+  if (previous <= 0 || skipped[0] || same(ic_str_view(response_key,64),ic_str_view(next_key,64)) == 0) { return 0 }
+  let start: i32 = 0
+  for i in 0..n {
+    let end: i32 = retained_end[i]
+    // Byte equality with validated text also proves absence of NUL.
+    let len: i32 = read_bytes(i)
+    if (len < 0 || end != start+len || same(ic_str_view(source,len),part(ic_str_view(retained,end),start,end)) == 0) { return -i }
+    start = end
+  }
+  if (response_format[0] == 2 || view_size[0]) {
+    ic_copy_at(state_hash,0,ic_str_view(cached_inventory,64)); rpc_scanned[0] = 1
+  }
+  put(ic_str_view(last_response,previous))
+  rpc_text_n[0] = cached_text_n[0]
+  ic_copy_at(rpc_text,0,ic_str_view(cached_text,rpc_text_n[0]))
+  facts_live[0] = cached_facts[0]
+  rpc_action[0] = cached_action[0]
+  for i in 0..2 { rpc_quality[i] = cached_quality[i] }
+  response_size[0] = previous
+  1
+}
+save_response(n: i32) -> void = {
+  if (skipped[0] || written[0] >= 524288) { return }
+  for i in 0..n { if (retained_end[i] < 0) { return } }
+  if (response_format[0] == 2 || view_size[0]) {
+    if (rpc_scanned[0] == 0) { return }
+    ic_copy_at(cached_inventory,0,state())
+  }
+  ic_copy_at(response_key,0,ic_str_view(next_key,64))
+  ic_copy_at(last_response,0,output())
+  cached_text_n[0] = rpc_text_n[0]
+  ic_copy_at(cached_text,0,ic_str_view(rpc_text,rpc_text_n[0]))
+  cached_facts[0] = facts_live[0]
+  cached_action[0] = rpc_action[0]
+  for i in 0..2 { cached_quality[i] = rpc_quality[i] }
+  response_size[0] = written[0]
+}

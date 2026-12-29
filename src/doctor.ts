@@ -1,3 +1,5 @@
+import { standalonePath } from "./instacalc.js";
+import { CODEXA_VERSION } from "./version.js";
 import { execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -195,7 +197,7 @@ async function checkMcpReadiness(
         error: routing?.error ?? "MCP routing was not inspected."
       };
   const configText = await readTextIfExists(path.join(repoRoot, ".codex/config.toml"));
-  const packageJson = await readJsonIfExists(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../package.json"));
+  const packageJson = standalonePath ? { name: "@mirnoorata/codexa", version: CODEXA_VERSION } : await readJsonIfExists(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../package.json"));
   const packageRecord = packageJson && typeof packageJson === "object" ? (packageJson as Record<string, unknown>) : {};
   const sessionMemoryMode = /^\s*session_memory\s*=\s*"off"\s*$/imu.test(configText ?? "") ? "off" : "auto";
   const autonomy = await effectiveAutonomyMode(repoRoot);
@@ -389,6 +391,11 @@ function sameStringSet(left: string[], right: string[]): boolean {
 }
 
 function checkNode(checks: DoctorCheck[]): DoctorResult["data"]["node"] {
+  if (standalonePath) {
+    const version = `Bun ${process.versions.bun}`;
+    checks.push({ name: "runtime", status: "ok", message: `Standalone Codexa with Instacalc and ${version} (${standalonePath})` });
+    return { version, supported: true, execPath: standalonePath };
+  }
   const supported = nodeSupported();
   checks.push({
     name: "node",
@@ -420,7 +427,7 @@ async function checkNodeWiring(repoRoot: string, checks: DoctorCheck[], nextActi
     return;
   }
   const command = match[1].replace(/\\(["\\])/gu, "$1");
-  if (command === "npx") {
+  if (command === standalonePath || command === "npx") {
     return;
   }
   if (command === "node") {

@@ -1,3 +1,4 @@
+import { compilerLibraries } from "../instacalc.js";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -152,6 +153,17 @@ export function loadCompilerProject(
   }
 
   const host = ts.createCompilerHost(config.options);
+  const libraries = compilerLibraries;
+  if (libraries) {
+    // TypeScript normally reads lib.*.d.ts beside its own JS module.
+    // Only supply embedded files in that virtual directory.
+    const libDir = path.dirname(host.getDefaultLibFileName(config.options));
+    const library = (file: string) => path.dirname(file) === libDir && Object.hasOwn(libraries, path.basename(file))
+      ? libraries[path.basename(file)] : undefined;
+    const { readFile, fileExists } = host;
+    host.readFile = (file) => library(file) ?? readFile(file);
+    host.fileExists = (file) => library(file) !== undefined || fileExists(file);
+  }
   if (oldProgram) {
     const parseSourceFile = host.getSourceFile.bind(host);
     host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {

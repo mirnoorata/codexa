@@ -1,0 +1,249 @@
+// Convert global SCIP occurrences to definition locations and file references.
+// Local IDs are document-specific and cannot connect two files.
+@static let symbol_rows, reference_rows: i32[1] = {0}
+@static let scip_data, saved_strings: u8[1048577] = {0}
+@static let scip_hash: u8[65] = {0}
+@static let compiler_target, compiler_line: i32[2] = {0}
+scip_name(s: str,infos: i32) -> str = {
+  let j: i32 = infos+1
+  while (j < after[infos]) {
+    if (same(prop(j,"symbol"),s)) {
+      let name: str = prop(j,"displayName")
+      if (ic_str_len(name) == 0) { name = prop(j,"display_name") }
+      if (ic_str_len(name)) { return name }
+    }
+    j = after[j]
+  }
+  scip_fallback(s)
+}
+scip_fallback(s: str) -> str = {
+  let b: i32 = ic_str_len(s)
+  // A namespace descriptor can end in an escaped file name, e.g. 'api.ts'.
+  if (b >= 3 && byte_at(s,b-1) == 47 && byte_at(s,b-2) == 96) {
+    let quote: i32 = b-3
+    while (quote >= 0 && byte_at(s,quote) != 96) { quote -= 1 }
+    if (quote >= 0) { return part(s,quote+1,b-2) }
+  }
+  while (b > 0 && ident(byte_at(s,b-1)) == 0) { b -= 1 }
+  let a: i32 = b
+  while (a > 0 && ident(byte_at(s,a-1))) { a -= 1 }
+  part(s,a,b)
+}
+@static let scip_range: i32[4] = {0}
+// The previous spelling is borrowed from this report only. Keep the
+// digest separately from digest(), which uses shared temporary storage.
+@static let scip_last: str[1] = {""}
+@static let scip_id: u8[65] = {0}
+scip_emit(path: str,s: str,name: str,flags: i32,length: i32,encoding: i32) -> i32 = {
+  if (flags < 0 || (length != 3 && length != 4) || safe_name(s) == 0 || encoding < 0 || encoding > 3) { return 17 }
+  for i in 0..length { if (scip_range[i] < 0 || scip_range[i] >= 999999999) { return 17 } }
+  let start: i32 = scip_range[0]
+  let end: i32 = length == 3 ? start : scip_range[2]
+  if (end < start || (end == start && scip_range[length-1] < scip_range[1])) { return 17 }
+  if (symbol_rows[0] || reference_rows[0]) { put(",") }
+  put("{\"path\":"); quoted(path); put(",\"line\":"); num(start+1)
+  if (same(s,scip_last[0]) == 0) { ic_sha_text(s,scip_id); scip_last[0] = s }
+  put(",\"id\":\""); put(ic_str_view(scip_id,64)); put("\"")
+  put(",\"range\":[")
+  for i in 0..length {
+    if (i) { put(",") }
+    num(scip_range[i])
+  }
+  put("],\"symbolRoles\":"); num(flags)
+  if (encoding) { put(",\"positionEncoding\":"); num(encoding) }
+  if (flags & 1) {
+    if (ic_str_len(name) == 0 || safe_name(name) == 0) { return 17 }
+    put(",\"name\":"); quoted(name)
+    symbol_rows[0] += 1
+  } else { reference_rows[0] += 1 }
+  put("}")
+  written[0] > 1048576 ? 5 : 0
+}
+analysis_data() -> str = {
+  let n: i32 = ic_area_read(repo(),0,"@analysis",scip_data,1048577)
+  ic_str_view(scip_data,(n < 1 || n > 1048576) ? 0 : n)
+}
+// Match protobuf JSON output, including omitted default-valued fields.
+scip_json_offset(obj: i32,camel: str,snake: str) -> i32 = {
+  let k: i32 = field(obj,camel)
+  if (k == 0) { k = field(obj,snake) }
+  k ? integer(raw[k]) : 0
+}
+scip_json_range(item: i32) -> i32 = {
+  let one: i32 = field(item,"singleLineRange")
+  if (one == 0) { one = field(item,"single_line_range") }
+  let many: i32 = field(item,"multiLineRange")
+  if (many == 0) { many = field(item,"multi_line_range") }
+  if (one || many) {
+    let obj: i32 = one ? one : many
+    if (kind_of[obj] != 123 || (one && many)) { return 0 }
+    scip_range[0] = one ? scip_json_offset(obj,"line","line") : scip_json_offset(obj,"startLine","start_line")
+    scip_range[1] = scip_json_offset(obj,"startCharacter","start_character")
+    if (many) { scip_range[2] = scip_json_offset(obj,"endLine","end_line") }
+    scip_range[one ? 2 : 3] = scip_json_offset(obj,"endCharacter","end_character")
+    return one ? 3 : 4
+  }
+  let r: i32 = field(item,"range")
+  let length: i32 = after[r]-r-1
+  if (kind_of[r] != 91 || (length != 3 && length != 4)) { return 0 }
+  for k in 0..length { scip_range[k] = integer(raw[r+1+k]) }
+  length
+}
+scip_encoding(k: i32) -> i32 = {
+  if (k == 0 || same(value[k],"UnspecifiedPositionEncoding")) { return 0 }
+  if (same(value[k],"UTF8CodeUnitOffsetFromLineStart")) { return 1 }
+  if (same(value[k],"UTF16CodeUnitOffsetFromLineStart")) { return 2 }
+  if (same(value[k],"UTF32CodeUnitOffsetFromLineStart")) { return 3 }
+  integer(raw[k])
+}
+scip_items(doc: i32) -> i32 = {
+  let docs: i32 = field(doc,"documents")
+  if (kind_of[docs] != 91) { return 17 }
+  let d: i32 = docs+1
+  while (d < after[docs]) {
+    let path: str = prop(d,"relativePath")
+    if (ic_str_len(path) == 0) { path = prop(d,"relative_path") }
+    if (begins(path,"./")) { path = part(path,2,ic_str_len(path)) }
+    if (file_id(path) < 0) { return 4 }
+    let pos: i32 = field(d,"positionEncoding")
+    if (pos == 0) { pos = field(d,"position_encoding") }
+    let encoding: i32 = scip_encoding(pos)
+    let infos: i32 = field(d,"symbols")
+    let items: i32 = field(d,"occurrences")
+    if ((items && kind_of[items] != 91) || (infos && kind_of[infos] != 91)) { return 17 }
+    let j: i32 = items+1
+    while (j < after[items]) {
+      let item: i32 = j
+      j = after[j]
+      let s: str = prop(item,"symbol")
+      if (ic_str_len(s) == 0 || begins(s,"local ")) { continue }
+      let roles: i32 = field(item,"symbolRoles")
+      if (roles == 0) { roles = field(item,"symbol_roles") }
+      let flags: i32 = roles ? integer(raw[roles]) : 0
+      let length: i32 = scip_json_range(item)
+      let name: str = (flags & 1) ? scip_name(s,infos) : ""
+      let rc: i32 = scip_emit(path,s,name,flags,length,encoding)
+      if (rc) { return rc }
+    }
+    d = after[d]
+  }
+  0
+}
+scip_available() -> i32 = {
+  let n: i32 = ic_str_len(analysis_data())
+  if (n < 1 || n > 1048576 || ic_str_indexof(ic_str_view(scip_data,n),"\"symbols\":[{") < 0) { return 0 }
+  ic_hash_begin()
+  n
+}
+// Bucket references by compiler identity. Only compare full IDs inside the
+// bucket. Preserve input order and retain slices of scip_data, never decoded.
+@static let scip_head, scip_tail: i32[4096] = {0}
+@static let scip_next, scip_file: i32[65536] = {0}
+@static let scip_def: i32[2] = {0}
+@static let scip_matches: i32[1] = {0}
+@static let scip_rows: str[65536] = {""}
+@static let scip_origins: i32[65536] = {0}
+resolve_compiler_symbol(slot: i32,row: i32,id: i32,line: i32) -> void = {
+  let prev: i32 = scip_def[slot]
+  if (prev && (compiler_target[slot] != id || same(prop(prev,"id"),prop(row,"id")) == 0)) {
+    compiler_target[slot] = -2
+    return
+  }
+  scip_def[slot] = row
+  compiler_target[slot] = id
+  compiler_line[slot] = line
+}
+merge_analysis(n: i32,q: str,to: str) -> i32 = {
+  ic_hash_end(scip_hash)
+  // Keep externally formatted records within a single stdio frame.
+  while (n > 0 && scip_data[n-1] <= 32) { n -= 1 }
+  let data: str = ic_str_view(scip_data,n)
+  if (ic_byte_index(data,10,0) >= 0 || ic_byte_index(data,13,0) >= 0) {
+    let parsed: i32 = store_doc(data)
+    if (parsed == 0) { return 0 }
+    let saved: i32 = written[0]
+    canonical(parsed)
+    n = written[0]-saved
+    written[0] = saved
+    if (n <= 0 || n > 1048576) { return 0 }
+    ic_copy_at(scip_data,0,part(ic_str_view(result,saved+n),saved,saved+n))
+  }
+  let doc: i32 = store_doc(ic_str_view(scip_data,n))
+  if (doc == 0 || same(prop(doc,"workspaceStateDigest"),ic_str_view(scip_hash,64)) == 0) { return 0 }
+  let items: i32 = field(doc,"symbols")
+  if (kind_of[items] != 91) { return 0 }
+  scip_def[0] = 0; scip_def[1] = 0
+  for h in 0..4096 { scip_head[h] = 0 }
+  let j: i32 = items+1
+  let defs: i32 = 0
+  let tail: i32 = 0
+  let last_path: str = ""
+  let last_file: i32 = -1
+  while (j < after[items]) {
+    let key: str = prop(j,"id")
+    let path: str = prop(j,"path")
+    if (same(path,last_path) == 0) { last_file = file_id(path); last_path = path }
+    let id: i32 = last_file
+    let line: i32 = integer(raw[field(j,"line")])
+    if (id < 0 || line < 1 || ic_str_len(key) != 64) { return 0 }
+    scip_file[j] = id
+    if (field(j,"name") == 0) {
+      let h: i32 = sem_slot(part(key,0,8))
+      if (scip_head[h]) { scip_next[scip_tail[h]] = j }
+      else { scip_head[h] = j }
+      scip_next[j] = 0; scip_tail[h] = j
+    } else {
+      if (tail) { scip_next[tail] = j } else { defs = j }
+      tail = j; scip_next[j] = 0
+    }
+    j = after[j]
+  }
+  while (defs) {
+    j = defs; defs = scip_next[j]
+    let name: str = prop(j,"name")
+    if (ic_str_len(name)) {
+      let id: i32 = scip_file[j]
+      let line: i32 = integer(raw[field(j,"line")])
+      let key: str = prop(j,"id")
+      if (same(name,q)) { resolve_compiler_symbol(0,j,id,line) }
+      if (same(name,to)) { resolve_compiler_symbol(1,j,id,line) }
+      let k: i32 = scip_head[sem_slot(part(key,0,8))]
+      let prior: i32 = -1
+      while (k) {
+        let from: i32 = scip_file[k]
+        if (from != id && from != prior && same(prop(k,"id"),key)) {
+          if (connect_files(from,id) < 0) { return 3 }
+          prior = from
+        }
+        k = scip_next[k]
+      }
+    }
+  }
+  if (scip_def[0] && compiler_target[0] >= 0) {
+    scip_rows[0] = raw[scip_def[0]]
+    let key: str = prop(scip_def[0],"id")
+    let k: i32 = scip_head[sem_slot(part(key,0,8))]
+    while (k) {
+      if (same(prop(k,"id"),key)) {
+        scip_matches[0] += 1
+        scip_rows[scip_matches[0]] = raw[k]
+        scip_origins[scip_matches[0]] = scip_file[k]
+      }
+      k = scip_next[k]
+    }
+  }
+  0
+}
+compiler_evidence(limit: i32) -> void = {
+  // SCIP roles are not evidence of invocation. Keep these references
+  // separate from inferred calls, preserving the original zero-based range.
+  put(",\"compilerEvidence\":{\"source\":\"scip\",\"definition\":"); put(scip_rows[0])
+  put(",\"references\":[")
+  for i in 1..(scip_matches[0]+1) {
+    if (i > limit) { break }
+    if (i > 1) { put(",") }
+    put(scip_rows[i])
+  }
+  put("],\"referenceCount\":"); num(scip_matches[0])
+  put(",\"truncated\":"); boolean(scip_matches[0] > limit); put("}")
+}

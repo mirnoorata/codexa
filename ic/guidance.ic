@@ -1,0 +1,345 @@
+task_kind() -> str = {
+  for i in 0..word_count[0] {
+    let s: str = word[i]
+    if (same(s,"fix") || same(s,"bug") || same(s,"failure") || same(s,"debug")) { return "debug" }
+    if (same(s,"optimize") || same(s,"speed") || same(s,"performance")) { return "performance" }
+    if (same(s,"test") || same(s,"tests") || same(s,"verify")) { return "verification" }
+    if (same(s,"refactor") || same(s,"rename") || same(s,"migrate")) { return "refactor" }
+  }
+  "explore"
+}
+workflow(limit: i32) -> i32 = {
+  if (has("--query")+has("--file")+has("--symbol") != 1) { return 1 }
+  let file: str = opt("--file","")
+  let q: str = opt("--query",opt("--symbol",""))
+  let rc: i32 = run_query(has("--query") ? "brief" : "explain",q,file,"",limit,8,1,0)
+  if (rc) { return rc }
+  let start: i32 = file_id(file)
+  if (has("--query")) {
+    if (match_count[0] == 0) { return 14 }
+    start = ranked[0]
+  }
+  if (has("--symbol")) {
+    for i in 0..file_count[0] { if (sizes[i] >= 0 && definition[i]) { start = i; break } }
+  }
+  if (start < 0) { return 4 }
+  reset_output(); put("{\"target\":"); quoted(paths[start]); put(",\"traces\":[")
+  let count: i32 = 0
+  for direction in 0..2 {
+    let n: i32 = walk(start,direction,16)
+    for j in 1..n {
+      let node: i32 = queue[j]
+      if (count == limit) { break }
+      if (direction == 0 && first_in[node] >= 0 && is_test(paths[node]) == 0 && visited[node] < 16) { continue }
+      if (direction && first_out[node] >= 0 && visited[node] < 16) { continue }
+      if (count) { put(",") }
+      put("{\"kind\":"); quoted(direction ? "dependency" : (is_test(paths[node]) ? "test" : "importer"))
+      put(",\"path\":[")
+      let chain: i32[17] = {0}
+      let depth: i32 = visited[node]
+      for step in 0..(depth+1) {
+        chain[step] = node
+        if (step < depth) { node = parent[node] }
+      }
+      for step in 0..(depth+1) {
+        if (step) { put(",") }
+        quoted(paths[chain[direction ? depth-step : step]])
+      }
+      put("]}"); count += 1
+    }
+  }
+  put("],\"count\":"); num(count)
+  if (serving[0]) {
+    put(",\"query\":"); quoted(ic_str_len(q) ? q : file)
+    // Dependency paths are inferred. They cannot establish a workflow.
+    // File and symbol lookups run explain, which never scores a query.
+    // Never attach scores or unparsed terms from a preceding request.
+    if (has("--query") == 0) { points[start] = 0.0 }
+    if (ic_str_len(q) == 0 && prepare_query(file) < 0) {
+      word_count[0] = 0; query_n[0] = 0; total_hits[0] = 0
+    }
+    ranked[0] = start; match_count[0] = 1
+    if (ic_str_len(q) == 0) {
+      for id in 0..file_count[0] {
+        hits[id] = 0; definition[id] = 0; task_decl[id] = 0; anchor_match[id] = 0
+      }
+      if (lane_eligible(file,1)) { lane_active[0] = lane_prepare(file,1,limit) }
+      if (lane_active[0]) {
+        match_count[0] = lane_size[0]
+        for i in 0..lane_size[0] {
+          let id: i32 = lane_order[i]
+          ranked[i] = id
+          anchor_match[id] = (lane_exact[id] > 0.0 || lane_symbol[id] > 0.0) ? 1 : 0
+        }
+      }
+    }
+    rpc_retrieval(ic_str_len(q) ? q : file,match_count[0],intent_mask(ic_str_len(q) ? q : file),0,has("--query") == 0)
+    decision_fields("workflow_path","blocked",0,0,0,-1,broad_task(),skipped[0])
+  }
+  put("}\n")
+  0
+}
+focus(session: i32,limit: i32) -> i32 = {
+  let task: str = opt("--task","")
+  if (session == 0 && ic_str_len(task) == 0) { return 2 }
+  let budget: i32 = integer(opt("--budget","2400"))
+  if (budget < 128 || budget > 1000000) { return 1 }
+  let rc: i32 = run_query(ic_str_len(task) ? "brief" : "repo-map",task,"","",limit,8,1,0)
+  if (rc) { return rc }
+  reset_output()
+  put("{\"intent\":"); quoted(task_kind()); put(",\"files\":"); num(file_count[0])
+  let extra: i32 = 0
+  if (serving[0]) {
+    put(",\"task\":"); quoted(task)
+    put(",\"packetVerdict\":\"orientation-only\"")
+    if (ic_str_len(task)) {
+      let start: i32 = written[0]
+      rpc_retrieval(task,match_count[0] > limit ? limit : match_count[0],intent_mask(task),0,0)
+      extra = written[0]-start
+    }
+  }
+  put(",\"readFirst\":[")
+  let count: i32 = 0
+  for j in 0..match_count[0] {
+    if (j >= limit || written[0]-extra+ic_str_len(paths[ranked[j]]) > budget*2) { break }
+    if (j) { put(",") }
+    quoted(paths[ranked[j]]); count += 1
+  }
+  put("]")
+  if (serving[0]) {
+    rpc_focus_files(count,0,"")
+    put(",\"modules\":")
+    if (lane_active[0] && count == match_count[0]) { lane_modules(lane_size[0]) } else { packet_groups(count) }
+    if (ic_str_len(task)) { rpc_targets(task,count,0) }
+    decision_fields(ic_str_view(tool_bytes,tool_length[0]),"orientation",0,count ? 1 : 0,0,rank_tests(count),broad_task(),skipped[0] || count < match_count[0])
+    put(",\"nextCall\":{\"tool\":"); quoted(count ? "source" : "search")
+    put(",\"reason\":"); quoted(count ? "the packet already identifies the sources and tests; read them and stop Codexa" : "Provide an exact file or symbol."); put("}")
+  }
+  put(",\"next\":")
+  if (count) {
+    put("{\"command\":\"explain\",\"file\":"); quoted(paths[ranked[0]]); put("}")
+    let n: i32 = walk(ranked[0],0,8)
+    put(",\"tests\":[")
+    let tests: i32 = 0
+    for j in 1..n {
+      if (tests >= limit || written[0]-extra+ic_str_len(paths[queue[j]]) > budget*3) { break }
+      if (is_test(paths[queue[j]])) {
+        if (tests) { put(",") }
+        quoted(paths[queue[j]]); tests += 1
+      }
+    }
+    put("]")
+  } else { put("{\"command\":\"repo-map\"}") }
+  if (session) {
+    let latest: str = small_read(repo(),0,"latest")
+    if (valid_id(latest)) { put(",\"taskId\":"); quoted(latest) }
+    let memory: str = small_read(repo(),0,"@session")
+    if (valid_id(memory)) { put(",\"sessionId\":"); quoted(memory) }
+  }
+  if (has("--no-diff") == 0) {
+    let changes: i32 = -1
+    if (serving[0] && rank_ready[0] && rank_git[0]) { changes = checkout_delta[0] }
+    else if (open_history() == 0) { changes = dirty() }
+    put(",\"dirtyFiles\":")
+    if (changes < 0) { put("null") } else { num(changes) }
+    if (serving[0]) { rpc_worktree(changes) }
+  }
+  put(",\"skipped\":"); num(skipped[0]); put("}\n")
+  0
+}
+@static let evaluated, top_one, top_five: i32[1] = {0}
+eval_result(expected: str) -> void = {
+  evaluated[0] += 1
+  for j in 0..match_count[0] {
+    if (j >= 5) { break }
+    if (same(paths[ranked[j]],expected)) {
+      if (j == 0) { top_one[0] += 1 }
+      top_five[0] += 1
+      break
+    }
+  }
+}
+// Evaluate the same tokenizer, declaration detector and ranker against
+// seeded fixtures without writing a project or launching a test runner.
+@static let sample_pool: u8[65536] = {0}
+@static let sample_files: str[32] = {""}
+@static let sample_pos: i32[1] = {0}
+sample_text(pattern: str,seed: str) -> str = {
+  let a: i32 = sample_pos[0]
+  let start: i32 = 0
+  for i in 0..ic_str_len(pattern) {
+    if (byte_at(pattern,i) != 35) { continue }
+    ic_buf_str(sample_pool,sample_pos,65536,part(pattern,start,i))
+    ic_buf_str(sample_pool,sample_pos,65536,seed)
+    start = i+1
+  }
+  ic_buf_str(sample_pool,sample_pos,65536,part(pattern,start,ic_str_len(pattern)))
+  part(ic_str_view(sample_pool,sample_pos[0]),a,sample_pos[0])
+}
+sample_file(path: str,body: str,seed: str) -> void = {
+  paths[file_count[0]] = sample_text(path,seed)
+  sample_files[file_count[0]] = sample_text(body,seed)
+  file_count[0] += 1
+}
+sample_query(task: str,expected: str,seed: str) -> void = {
+  let q: str = sample_text(task,seed)
+  prepare_query(q); prepare_terms()
+  let bytes: i32 = 0
+  for i in 0..file_count[0] {
+    hits[i] = 0; line_no[i] = 0; definition[i] = 0; task_decl[i] = 0
+    for j in 0..word_count[0] { freq[i*16+j] = 0 }
+    sizes[i] = ic_str_copy(sample_files[i],source,4194305)
+    bytes += sizes[i]
+    exact_hits(i,sizes[i],0)
+    lexical_hits(i,sizes[i]); anchor_hits(i,sizes[i])
+  }
+  match_count[0] = 0
+  rank_results(5,f64(bytes)/f64(file_count[0]),task_sentence(q))
+  eval_result(sample_text(expected,seed))
+}
+synthetic_suite(seed: str) -> void = {
+  sample_pos[0] = 0; file_count[0] = 0
+  sample_file("a.ts","// function compute#() {}\nconst hidden = 'function compute#() {}'",seed)
+  sample_file("b.ts","export function compute#Helper() {}",seed)
+  sample_file("c.ts","export function compute#() { return 1 }",seed)
+  sample_file("d.ts","import { compute# } from './c'; compute#();",seed)
+  sample_file("worker.py","def calculate_#(a): return a",seed)
+  sample_file("index.ic","serve_#(n: i32) -> i32 = { n }",seed)
+  sample_query("compute#","c.ts",seed)
+  sample_query("calculate_#","worker.py",seed)
+  sample_query("serve_#","index.ic",seed)
+}
+historical_suite(seed: str) -> void = {
+  sample_pos[0] = 0; file_count[0] = 0
+  sample_file("pyproject.toml","[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",seed)
+  sample_file("src/shared.ts","export function normalize#(value: string) {\n  return value.trim().toLowerCase()\n}\n",seed)
+  sample_file("src/feature.ts","import { normalize# } from \"./shared\"\nexport function render#(value: string) {\n  return normalize#(value)\n}\n",seed)
+  sample_file("src/feature.test.ts","import { normalize# } from \"./shared\"\ntest(\"#\", () => expect(normalize#(\" A \")).toBe(\"a\"))\n",seed)
+  sample_file("src/shared_decoy.ts","export function normalize#Decoy(value: string) {\n  return value\n}\n",seed)
+  sample_file("src/ui/use_polling.ts","import { fetch#Queue } from \"./api_client\"\nexport function use#Polling() {\n  return fetch#Queue()\n}\n",seed)
+  sample_file("src/ui/api_client.ts","export function fetch#Queue() {\n  return fetch(\"/api/#/queue\")\n}\n",seed)
+  sample_file("src/ui/use_polling.test.ts","import { use#Polling } from \"./use_polling\"\ntest(\"#-polling\", () => expect(use#Polling).toBeTruthy())\n",seed)
+  sample_file("src/backend/store.py","def load_#_queue():\n    return []\n",seed)
+  sample_file("src/backend/routes.py","from .store import load_#_queue\n\n@router.get(\"/api/#/queue\")\ndef #_queue():\n    return load_#_queue()\n",seed)
+  sample_file("src/backend/helpers.py","def prepare_#(value):\n    return value.strip().casefold()\n",seed)
+  sample_file("src/backend/app.py","from .helpers import prepare_#\n\n@router.post(\"/api/#/prepare\")\ndef prepare_route(value):\n    return prepare_#(value)\n",seed)
+  sample_file("tests/test_backend.py","from src.backend.app import prepare_route\n\ndef test_prepare_route():\n    assert prepare_route(\" A \") == \"a\"\n",seed)
+  sample_file("tests/test_queue.py","from src.backend.routes import #_queue\n\ndef test_queue_route():\n    assert #_queue() == []\n",seed)
+  sample_file("src/backend/adapter.py","NODE_TYPE = \"#.node\"\ndef run_#_adapter():\n    return NODE_TYPE\n",seed)
+  sample_file("tests/test_adapter.py","from src.backend.adapter import run_#_adapter\n\ndef test_adapter():\n    assert run_#_adapter() == \"#.node\"\n",seed)
+  sample_file("manifests/#.json","{\"nodes\":[{\"type_id\":\"#.node\",\"adapter_key\":\"#.adapter\"}]}",seed)
+  sample_query("Refactor normalize# API without missing consumers","src/shared.ts",seed)
+  sample_query("# queue polling from UI to backend route store and tests","src/backend/routes.py",seed)
+  sample_query("Change prepare_# helper and keep route tests in scope","src/backend/helpers.py",seed)
+  sample_query("Change #.node manifest behavior and find adapter tests","manifests/#.json",seed)
+  sample_query("Edit normalize# and verify planned drift before finishing","src/shared.ts",seed)
+  sample_query("Change normalize# while unrelated queue, route, and manifest edits are already dirty","src/shared.ts",seed)
+}
+evaluate(limit: i32) -> i32 = {
+  let file_arg: u8[4096] = {0}
+  if (refreshed[0] && has("--no-fail-on-refresh") == 0) { return 19 }
+  let suite: str = opt("--suite",has("--task-pack") ? "task-pack" : "all")
+  let begin: i64 = ic_epoch_ms()
+  let seed: str = part(digest(opt("--seed","codexa")),0,10)
+  if (has("--task-pack") && same(suite,"task-pack") == 0) { return 1 }
+  if (same(suite,"task-pack")) {
+    let doc: i32 = load_doc(opt("--task-pack",""))
+    let tasks: i32 = field(doc,"tasks")
+    if (kind_of[tasks] != 91) { return 17 }
+    let j: i32 = tasks+1
+    while (j < after[tasks]) {
+      let expected: i32 = field(j,"expectedReadFirst")
+      if (kind_of[expected] != 91 || after[expected] <= expected+1 || kind_of[expected+1] != 34) { return 17 }
+      brief_active[0] = field(j,"files") > 0
+      task_overlay[0] = j
+      let rc: i32 = run_query("brief",prop(j,"task"),"","",10,3,1,0)
+      task_overlay[0] = 0
+      brief_active[0] = 0
+      if (rc) { return rc }
+      eval_result(value[expected+1])
+      if (score_task_list(expected,0) || score_task_list(field(j,"expectedTests"),1) || score_task_list(field(j,"forbiddenFiles"),2)) { return 17 }
+      j = after[j]
+    }
+  } else if (same(suite,"project") || same(suite,"all")) {
+    // Seeded, deterministic path queries. Score the first five returned
+    // files against the known source path, never the application's own rank.
+    let n: i32 = discover()
+    if (n <= 0) { return 3 }
+    index_paths(n)
+    let first: i32 = (path_bucket(seed) & 65535) % n
+    for i in 0..n {
+      if (evaluated[0] >= limit) { break }
+      let path: str = paths[(first+i)%n]
+      let a: i32 = basename_at(path)
+      let b: i32 = ic_byte_index(path,46,1)
+      if (b <= a || b-a > 1024 || ic_str_len(path) >= 4096) { continue }
+      let expected: str = ic_str_view(file_arg,ic_str_copy(path,file_arg,4096))
+      let rc: i32 = run_query("search",part(expected,a,b),"","",5,3,1,0)
+      if (rc) { return rc }
+      if (file_count[0] != n) { return 3 }
+      eval_result(expected)
+    }
+  } else if (same(suite,"synthetic") == 0 && same(suite,"historical-fixture") == 0) { return 1 }
+  if (same(suite,"synthetic") || same(suite,"all")) { synthetic_suite(seed) }
+  if (same(suite,"historical-fixture") || same(suite,"all")) { historical_suite(seed) }
+  if (evaluated[0] == 0) { return 17 }
+  let centrality: u8[65536] = {0}
+  let len: i32 = 0
+  if (has("--centrality-experiment")) {
+    let rc: i32 = centrality_experiment()
+    if (rc) { return rc }
+    len = ic_str_copy(output(),centrality,65536)
+  }
+  reset_output(); put("{\"suite\":"); quoted(suite)
+  put(",\"refreshed\":"); boolean(refreshed[0])
+  if (len) { put(",\"centrality\":"); put(ic_str_view(centrality,len)) }
+  if (same(suite,"task-pack")) {
+    put(",\"expectedFiles\":"); num(expected_files[0]); put(",\"foundFilesAt10\":"); num(found_files[0])
+    put(",\"expectedTests\":"); num(expected_tests[0]); put(",\"foundTests\":"); num(found_tests[0])
+    put(",\"forbiddenHitsAt10\":"); num(forbidden_hits[0])
+  }
+  put(",\"queries\":"); num(evaluated[0]); put(",\"top1\":"); num(top_one[0])
+  put(",\"top5\":"); num(top_five[0]); put(",\"elapsedMs\":"); num(ic_epoch_ms()-begin); put("}\n")
+  0
+}
+
+// Evaluate PageRank independently of production ranking. Edges point from
+// importer to dependency. Redistribute the dangling mass on every iteration.
+@static let score_a, score_b: f64[65536] = {0.0}
+centrality_experiment() -> i32 = {
+  let rc: i32 = run_query("index","","","",10,1,1,0)
+  if (rc) { return rc }
+  let n: i32 = file_count[0]
+  if (n == 0 || skipped[0]) { return 13 }
+  for i in 0..n {
+    score_a[i] = 1.0/f64(n)
+    degree[i] = 0
+  }
+  for j in 0..edges[0] { degree[src_id[j]] += 1 }
+  for k in 0..20 {
+    let pool: f64 = 0.15
+    for i in 0..n {
+      if (degree[i] == 0) { pool += 0.85*score_a[i] }
+    }
+    for i in 0..n { score_b[i] = pool/f64(n) }
+    for j in 0..edges[0] {
+      let from: i32 = src_id[j]
+      score_b[dst_id[j]] += 0.85*score_a[from]/f64(degree[from])
+    }
+    for i in 0..n { score_a[i] = score_b[i] }
+  }
+  let count: i32 = 0
+  for i in 0..n {
+    let pos: i32 = count
+    while (pos > 0 && score_a[ranked[pos-1]] < score_a[i]) {
+      if (pos < 10) { ranked[pos] = ranked[pos-1] }
+      pos -= 1
+    }
+    if (pos < 10) { ranked[pos] = i }
+    if (count < 10) { count += 1 }
+  }
+  reset_output(); put("{\"iterations\":20,\"top\":[")
+  for i in 0..count { if (i) { put(",") }; quoted(paths[ranked[i]]) }
+  put("]}")
+  0
+}

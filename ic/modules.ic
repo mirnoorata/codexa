@@ -1,0 +1,102 @@
+// Both the import graph and binding pass use these project options. An
+// explicitly empty array replaces inherited entries. Empty suffixes matter.
+@static let option_values: str[4096] = {""}
+@static let option_count: i32[1] = {0}
+@static let suffixes, roots, suffix_stop, roots_stop: i32[513] = {0}
+@static let suffix_begin, roots_begin: i32[513] = {0}
+project_list(id: i32,arr: i32,dirs: i32) -> void = {
+  if (arr == 0) { return }
+  if (kind_of[arr] != 91) { project_done[id] = -1; return }
+  let start: i32 = option_count[0]
+  let i: i32 = arr+1
+  while (i < after[arr]) {
+    if (kind_of[i] != 34 || option_count[0] >= 4096 || option_count[0]-start >= 32) { project_done[id] = -1; return }
+    let s: str = value[i]
+    if (dirs) {
+      s = project_path(project_dir[id],s)
+      if (ic_str_len(s) == 0) { project_done[id] = -1; return }
+    } else if (ic_str_len(s) > 128 || ic_byte_index(s,47,0) >= 0 || ic_byte_index(s,92,0) >= 0) {
+      project_done[id] = -1; return
+    }
+    if (alias_pos[0]+ic_str_len(s) >= 1048576) { project_done[id] = -1; return }
+    option_values[option_count[0]] = project_copy(s)
+    option_count[0] += 1; i = after[i]
+  }
+  if (dirs) { roots[id] = id; roots_begin[id] = start; roots_stop[id] = option_count[0] }
+  else { suffixes[id] = id; suffix_begin[id] = start; suffix_stop[id] = option_count[0] }
+}
+
+@static let suffix_buf, root_candidate, index_stem: u8[4096] = {0}
+module_extension(stem: str,ext: str,owner: i32) -> i32 = {
+  if (owner == 0) { return try_module(stem,ext) }
+  let n: i32 = ic_str_len(stem)
+  if (n >= 4096) { return -1 }
+  ic_copy_at(suffix_buf,0,stem)
+  for i in suffix_begin[owner]..suffix_stop[owner] {
+    let suffix: str = option_values[i]
+    if (n+ic_str_len(suffix) >= 4096) { continue }
+    ic_copy_at(suffix_buf,n,suffix)
+    let target: i32 = try_module(ic_str_view(suffix_buf,n+ic_str_len(suffix)),ext)
+    if (target >= 0) { return target }
+  }
+  -1
+}
+module_extensions(stem: str,owner: i32) -> i32 = {
+  let id: i32 = module_extension(stem,".ts",owner)
+  if (id < 0) { id = module_extension(stem,".tsx",owner) }
+  if (id < 0) { id = module_extension(stem,".d.ts",owner) }
+  if (id < 0) { id = module_extension(stem,".js",owner) }
+  if (id < 0) { id = module_extension(stem,".jsx",owner) }
+  id
+}
+project_stem(stem: str,project: i32) -> i32 = {
+  let n: i32 = ic_str_len(stem)
+  if (n == 0) { return -1 }
+  let owner: i32 = suffixes[project]
+  if (owner == 0 && same(stem,".") == 0) { return resolve_module("",stem,0) }
+  if (ends(stem,".js") || ends(stem,".mjs") || ends(stem,".cjs") || ends(stem,".jsx")) { return substitute_js(stem,owner) }
+  if (ends(stem,".ts") || ends(stem,".tsx") || ends(stem,".mts") || ends(stem,".cts")) {
+    let dot: i32 = ends(stem,".d.ts") ? n-5 : ic_byte_index(stem,46,1)
+    return module_extension(part(stem,0,dot),part(stem,dot,n),owner)
+  }
+  if (same(stem,".")) { return module_extensions("index",owner) }
+  let id: i32 = module_extensions(stem,owner)
+  if (id >= 0 || n+6 >= 4096) { return id }
+  ic_copy_at(index_stem,0,stem); ic_copy_at(index_stem,n,"/index")
+  module_extensions(ic_str_view(index_stem,n+6),owner)
+}
+resolve_js(path: str,spec: str,project: i32,form: i32) -> i32 = {
+  if (begins(spec,".") == 0) {
+    let mapped: i32 = alias_lookup(spec,project)
+    if (mapped >= 0) { return mapped }
+    return package_lookup(path,spec,project,form)
+  }
+  if (project_done[project] != 1) { project = 0 }
+  let dirs: i32 = roots[project]
+  if (dirs == 0 && suffixes[project] == 0 && same(spec,".") == 0 && same(spec,"..") == 0 && ends(spec,"/") == 0) { return resolve_module(path,spec,0) }
+  let parent_at: i32 = basename_at(path)
+  let stem: str = project_path(parent_at ? part(path,0,parent_at-1) : "",spec)
+  if (ic_str_len(stem) == 0) { return -1 }
+  // Normalization reuses project_join. Preserve the candidate across probes.
+  let n: i32 = ic_str_len(stem)
+  ic_copy_at(root_candidate,0,stem)
+  stem = ic_str_view(root_candidate,n)
+  let dest: i32 = project_stem(stem,project)
+  if (dest >= 0 || dirs == 0) { return dest }
+  let best: i32 = -1
+  let offset: i32 = -1
+  for i in roots_begin[dirs]..roots_stop[dirs] {
+    let dir: str = option_values[i]
+    let size: i32 = ic_str_len(dir)
+    if (same(dir,".")) { size = -1 }
+    else if (begins(stem,dir) == 0 || byte_at(stem,size) != 47) { continue }
+    if (size+1 > offset) { best = i; offset = size+1 }
+  }
+  if (best < 0) { return -1 }
+  for i in roots_begin[dirs]..roots_stop[dirs] {
+    if (i == best) { continue }
+    dest = project_stem(project_path(option_values[i],part(stem,offset,n)),project)
+    if (dest >= 0) { return dest }
+  }
+  -1
+}

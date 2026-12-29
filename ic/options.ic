@@ -1,0 +1,232 @@
+// Each option in the CLI grammar takes zero, one (=) or many (+) values.
+@static let spec_buf: u8[2048] = {0}
+scoped_options(local: str,retrieval: i32) -> str = {
+  let scope: str = " --workspace-focus-file= --workspace-session= --auto-refresh --no-auto-refresh"
+  let extra: str = retrieval ? " --semantic --no-semantic --typesafe --no-typesafe --typesafe-timeout-ms= --typesafe-max-candidates= --typesafe-model= --semantic-provider= --semantic-command= --semantic-arg+ --semantic-model= --semantic-dimensions= --semantic-batch-size= --semantic-timeout-ms=" : ""
+  if (ic_str_len(local)+ic_str_len(scope)+ic_str_len(extra) >= 2048) { return "" }
+  let pos: i32[1] = {0}
+  ic_buf_str(spec_buf,pos,2048,local)
+  ic_buf_str(spec_buf,pos,2048,extra)
+  ic_buf_str(spec_buf,pos,2048,scope)
+  ic_str_view(spec_buf,pos[0])
+}
+options(cmd: str) -> str = {
+  if (same(cmd,"select-context")) { return "--task= --file=" }
+  if (same(cmd,"auto") || same(cmd,"hook-prompt")) { return "--under=" }
+  if (same(cmd,"install-hook")) { return "--client= --under= --dry-run --remove --cli-path=" }
+  let mode: i32 = command_id(cmd)
+  if (mode == 4) { return scoped_options("--exact --query= --task= --limit= --depth= --no-raw --no-snippets --raw --pattern+",1) }
+  if (mode == 10) { return scoped_options("--from-file= --from-symbol= --to-file= --to-symbol= --file= --max-depth= --limit= --depth= --no-snippets",0) }
+  if (mode == 11) { return scoped_options("--language= --evidence --no-evidence --lsp --lsp-timeout-ms= --file= --from-file= --symbol= --limit= --depth= --no-snippets",0) }
+  if (mode == 8) { return scoped_options("--change-type= --file= --from-file= --symbol= --limit= --depth= --no-snippets",0) }
+  if (mode == 6 || mode == 7) { return scoped_options("--file= --from-file= --symbol= --limit= --depth= --no-snippets",0) }
+  if (mode == 1) { return scoped_options("--graph --limit= --depth= --no-snippets",0) }
+  if (mode >= 2 && mode <= 3) { return scoped_options("--limit= --depth= --no-snippets",0) }
+  if (same(cmd,"placeholder-report")) { return scoped_options("--include-tests --include-generated --include-docs --budget= --limit= --depth= --no-snippets",0) }
+  if (same(cmd,"serve")) { return scoped_options("--lsp --lsp-timeout-ms= --lsp-max-files= --tools= --allow-guidance --allow-view-topics --allow-memory --read-session= --use-graph --use-facts --record-views= --allow-snapshots --transport= --host= --port= --endpoint=",1) }
+  if (mode == 5) { return scoped_options("--lsp --lsp-timeout-ms= --lsp-max-files= --task= --file+ --symbol+ --query= --change-type= --diff --no-diff --budget= --limit= --depth= --snippets --no-snippets",1) }
+  if (same(cmd,"test-plan")) { return scoped_options("--file+ --symbol+ --change-type= --diff --no-diff --depth= --limit=",0) }
+  if (same(cmd,"change-plan")) { return scoped_options("--invariant+ --follow-candidate= --lsp --lsp-timeout-ms= --lsp-max-files= --file+ --symbol+ --task= --query= --task-id= --save-snapshot --change-type= --diff --no-diff --depth= --budget= --limit= --snippets --no-snippets",0) }
+  if (same(cmd,"init")) { return "--server-name= --cli-path= --tools= --hooks --no-hooks --index --no-index --policy-pack --claude --cursor --ci --auto-refresh --no-auto-refresh --claude-md --agents-md" }
+  if (same(cmd,"watch")) { return "--poll-ms= --debounce-ms= --max-runs= --initial --no-initial" }
+  if (same(cmd,"autonomy")) { return "--mode= --global" }
+  if (same(cmd,"worktree-receipt")) { return "--lane=" }
+  if (same(cmd,"policy-init")) { return "--force" }
+  if (same(cmd,"session-start")) { return scoped_options("--strict --context",0) }
+  if (same(cmd,"doctor")) { return "--mcp-readiness --workspace-focus-file= --workspace-session=" }
+  if (same(cmd,"hook-post-edit")) { return "--ran-command-report+" }
+  if (same(cmd,"hook-pre-edit") || same(cmd,"hook-review-state")) { return "--json" }
+  if (same(cmd,"diff-impact")) { return scoped_options("--json",0) }
+  if (same(cmd,"session-memory")) { return scoped_options("--read-session= --session-id= --task-id= --task= --action= --if-revision= --events-only --entry-json+ --ref-json+ --file+ --kind+ --symbol+ --topic+ --limit= --budget= --include-stale --no-include-stale",0) }
+  if (same(cmd,"workflow-path")) { return scoped_options("--file= --symbol= --query= --limit=",1) }
+  if (same(cmd,"focus-brief") || same(cmd,"session-context")) { return scoped_options("--task= --budget= --limit= --diff --no-diff",1) }
+  if (same(cmd,"semantic-index")) { return "--provider= --force --max-files= --dimensions= --command= --arg+ --model= --batch-size= --timeout-ms=" }
+  if (same(cmd,"eval")) { return scoped_options("--centrality-experiment --fail-on-refresh --no-fail-on-refresh --suite= --seed= --task-pack= --limit=",0) }
+  if (same(cmd,"review")) { return scoped_options("--plan-snapshot= --base= --head= --format= --mode= --task-id= --ran-test+ --ran-command+ --ran-command-report+ --change-type=",0) }
+  if (same(cmd,"github-sync-check")) { return "--branch= --remote= --no-network --dry-run --no-gh-check --no-push-check" }
+  if (same(cmd,"github-release")) { return "--branch= --remote= --tag= --title= --project-name= --repo= --notes-file= --dry-run --allow-dirty --allow-non-main --no-create-tag --create-tag --no-push --no-github-release --push --github-release --latest=" }
+  if (same(cmd,"static-analysis")) { return "--generic-report+ --semgrep-report+ --sarif+ --codeql-report+ --symbol-report+ --scip-report+ --run-codeql --codeql-language+ --codeql-suite= --run-shellcheck --run-semgrep --semgrep-config+ --timeout-ms= --index --no-index" }
+  if (same(cmd,"verification-artifact")) { return "--portable --file= --session-id= --task-id= --workspace-focus-file= --workspace-session=" }
+  if (same(cmd,"post-edit-review") || same(cmd,"post-edit")) { return scoped_options("--snippets --no-snippets --invariant-review+ --task-id= --task= --file+ --symbol+ --budget= --limit= --depth= --exit-code --format= --ran-test+ --ran-command+ --ran-command-report+ --artifact-id+ --change-type= --waive-check+ --waiver+",0) }
+  if (same(cmd,"prove")) { return scoped_options("--waive-check+ --waiver+ --task= --task-id= --file+ --artifact-id+ --ran-command+ --ran-command-report+ --ran-test+ --diff --no-diff --budget= --change-type=",0) }
+  ""
+}
+@static let argv_pool: u8[262144] = {0}
+@static let keys, args: str[256] = {""}
+@static let nargs, exit_status: i32[1] = {0}
+opt(key: str,fallback: str) -> str = {
+  for i in 0..nargs[0] { if (same(keys[i],key)) { return args[i] } }
+  fallback
+}
+has(key: str) -> i32 = { ic_str_len(opt(key,"")) > 0 }
+integer(s: str) -> i32 = {
+  if (ic_str_len(s) == 0 || ic_str_len(s) > 9) { return -1 }
+  let n: i32 = 0
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)-48
+    if (c < 0 || c > 9) { return -1 }
+    n = n*10+c
+  }
+  n
+}
+// Match a complete option token. The same suffix also drives command help.
+option_kind(spec: str,key: str) -> i32 = {
+  if (same(key,"--json")) { return 0 }
+  let pos: i32 = 0
+  let n: i32 = ic_str_len(spec)
+  while (pos < n) {
+    let start: i32 = pos
+    let space: i32 = ic_byte_index(part(spec,start,n),32,0)
+    pos = space < 0 ? n : start+space
+    let suffix: i32 = byte_at(spec,pos-1)
+    let arity: i32 = suffix == '=' ? 1 : suffix == '+' ? 2 : 0
+    let end: i32 = arity ? pos-1 : pos
+    if (end-start == ic_str_len(key) && same(part(spec,start,end),key)) { return arity }
+    pos += 1
+  }
+  -1
+}
+parse_options(spec: str,start: i32) -> i32 = {
+  let need: i32 = 0
+  let many: i32 = 0
+  let key: str = ""
+  rpc_pos[0] = 0
+  for i in start..ic_argc() {
+    let n: i32 = ic_argv_len(i)
+    let pos: i32 = rpc_pos[0]
+    if (n < 1 || pos+n > 262144 || nargs[0] >= 256) { return 1 }
+    for j in 0..n { argv_pool[pos+j] = u8(ic_argv_byte(i,j)) }
+    rpc_pos[0] = pos+n
+    let s: str = part(ic_str_view(argv_pool,pos+n),pos,pos+n)
+    if (clean_text(s) == 0) { return 1 }
+    if (begins(s,"--")) {
+      if (need) { return 1 }
+      let split: i32 = ic_byte_index(s,61,0)
+      key = split < 0 ? s : part(s,0,split)
+      let arity: i32 = option_kind(spec,key)
+      if (arity < 0 || (arity != 2 && has(key))) { return 1 }
+      many = arity == 2
+      if (split >= 0) {
+        if (arity == 0 || split+1 == n) { return 1 }
+        s = part(s,split+1,n)
+      } else if (arity) { need = 1; continue }
+    } else if (need == 0 && many == 0) { return 1 }
+    keys[nargs[0]] = key
+    args[nargs[0]] = s
+    nargs[0] += 1
+    need = 0
+  }
+  // Check both orders before opening the workspace or refreshing state.
+  for i in 0..nargs[0] {
+    if (begins(keys[i],"--no-")) {
+      let name: str = part(keys[i],5,ic_str_len(keys[i]))
+      for j in 0..nargs[0] {
+        if (same(name,part(keys[j],2,ic_str_len(keys[j])))) { return 1 }
+      }
+    }
+  }
+  need
+}
+repo() -> str = { ic_str_view(root_path,root_size[0]) }
+reset_output() -> void = { written[0] = 0; overflow[0] = 0; rpc_action[0] = ""; rpc_quality[1] = 0; rpc_text_n[0] = 0 }
+output() -> str = { ic_str_view(result,written[0]) }
+boolean(v: i32) -> void = { put(v ? "true" : "false") }
+document(s: str) -> i32 = {
+  if (ic_str_len(s) >= (vector_reply[0] ? 4194304 : store_mode[0] ? 1048577 : 65536) || clean_text(s) == 0) { return 0 }
+  offset[0] = 0; used[0] = 0; tokens[0] = 0
+  let id: i32 = parse_value(s,0)
+  if (id == 0 || white(s) != -1) { return 0 }
+  // Refuse ambiguous records even when conflicting keys use JSON escapes.
+  for i in 1..(tokens[0]+1) {
+    if (kind_of[i] == 123) {
+      let j: i32 = i+1
+      let members: i32 = 0
+      while (j < after[i]) {
+        members += 1
+        if (store_mode[0] && (members > 128 || ic_str_len(value[j]) == 0)) { return 0 }
+        if (field(i,value[j]) != j+1) { return 0 }
+        j = after[j+1]
+      }
+    }
+  }
+  id
+}
+prop(id: i32,k: str) -> str = {
+  let j: i32 = field(id,k)
+  if (kind_of[j] == 34) { return value[j] }
+  ""
+}
+@static let leaf_buf: u8[80] = {0}
+leaf_name(prefix: str,id: str) -> str = {
+  if (ic_str_len(prefix)+ic_str_len(id) >= 80) { return "" }
+  let p: i32[1] = {0}
+  ic_buf_str(leaf_buf,p,80,prefix)
+  ic_buf_str(leaf_buf,p,80,id)
+  ic_str_view(leaf_buf,p[0])
+}
+publish(leaf: str) -> i32 = {
+  if (overflow[0]) { return 5 }
+  if (ic_area_publish(repo(),0,leaf,result,written[0],1)) { return 15 }
+  0
+}
+@static let state_hash, hash_buf: u8[65] = {0}
+digest(s: str) -> str = { ic_sha_text(s,hash_buf); ic_str_view(hash_buf,64) }
+state() -> str = { ic_str_view(state_hash,64) }
+scan_state() -> i32 = {
+  ic_hash_begin()
+  capture[0] = has("--task-id") ? 3 : 2
+  let rc: i32 = run_query("index","","","",12,3,1,0)
+  capture[0] = 0
+  ic_hash_end(state_hash)
+  rpc_scanned[0] = rc == 0 && skipped[0] == 0
+  if (rc) { return rc }
+  if (skipped[0]) { return 13 }
+  for i in 0..file_count[0] { affected[i] = 0; in_scope[i] = 0; prior_test[i] = 0 }
+  reset_output()
+  0
+}
+command_help(cmd: str,spec: str) -> i32 = {
+  put("Usage: codexa-ic "); put(cmd)
+  if (same(cmd,"worktree-receipt")) { put(" issue|validate") }
+  put((same(cmd,"auto") || same(cmd,"hook-prompt") || same(cmd,"install-hook")) ? " --under ABSOLUTE_DIRECTORY" : " [repo]")
+  let mode: i32 = command_id(cmd)
+  if (same(cmd,"select-context")) { put(" --task TEXT [--file PATH]") }
+  if (mode == 4) { put(" --query TEXT") }
+  if (mode == 5) { put(" --task TEXT | --file PATH | --symbol NAME") }
+  if (mode == 10) { put(" (--from-file PATH | --from-symbol NAME) (--to-file PATH | --to-symbol NAME)") }
+  else if (mode >= 6 && mode != 9) { put(" (--file PATH | --symbol NAME)") }
+  if (same(cmd,"serve") == 0 && same(cmd,"hook-pre-edit") == 0 && same(cmd,"hook-review-state") == 0 && same(cmd,"diff-impact") == 0) { put(" [--json]") }
+  put("\n")
+  if (mode == 4) { put("  Example: codexa-ic search . --query getToken --exact\n  Use --query=--flag for a literal option name. Add up to seven patterns.\n") }
+  if (mode == 5) { put("  Example: codexa-ic brief . --task \"trace token refresh\"\n") }
+  if (same(cmd,"hook-prompt")) { put("  Read one UserPromptSubmit event. Emit only useful repository locations.\n") }
+  if (same(cmd,"install-hook")) { put("  Choose --client codex or --client claude. Preview with --dry-run. Use --remove to undo. If the binary moved, include --cli-path OLD_PATH with --remove.\n") }
+  if (same(cmd,"auto")) { put("  Start core MCP tools for the nearest Git checkout under this directory.\n  Use --json to print the selection and exit. No project setup required.\n") }
+  if (same(cmd,"serve")) { put("  Defaults to stdio and core tools. HTTP supports loopback only.\n") }
+  if (mode == 4 || mode == 5 || same(cmd,"serve")) { put("  OpenAI and TypeSafe providers can send source data over the network.\n") }
+  put("\nOptions\n")
+  let a: i32 = 0
+  for i in 0..(ic_str_len(spec)+1) {
+    if (i == ic_str_len(spec) || byte_at(spec,i) == 32) {
+      let c: i32 = byte_at(spec,i-1)
+      put("  ")
+      if (c == '=' || c == '+') { put(part(spec,a,i-1)); put((c == '=') ? " VALUE" : " VALUE...") }
+      else { put(part(spec,a,i)) }
+      put("\n"); a = i+1
+    }
+  }
+  if (command_id(cmd) == 1) { put("Use --graph to save the native symbol and dependency graph for serve --use-graph.\n") }
+  if (same(cmd,"serve")) { put("Use --use-graph for the saved IC graph or --use-facts for trusted Codexa facts. --read-session ID exposes one original session read-only.\n") }
+  if (same(cmd,"verification-artifact")) { put("--file PATH imports a summary. --portable also saves the full Git-bound manifest for the original CLI.\n") }
+  if (same(cmd,"review")) { put("Choose --base REF and a clean checkout. --mode observe|warn|fail --format text|json|github\n") }
+  if (same(cmd,"autonomy")) { put("Choose --mode read-only|full-access. Only hook-post-edit can run tests, with CODEXA_IC_TEST_RUNNER and full access.\n") }
+  if (same(cmd,"init")) { put("Choose --tools core|full. Existing unmanaged files are preserved.\n") }
+  if (same(cmd,"change-plan")) { put("Use --invariant for each condition to preserve. Use --follow-candidate with the same task to select a suggested file.\n") }
+  if (same(cmd,"post-edit-review")) { put("Pass --invariant-review JSON with invariantId, status and evidence for each planned condition.\n") }
+  if (same(cmd,"session-memory")) { put("Choose --action read|summary|remember|compact. Remember needs --entry-json. Use import|export|sync with an explicit --session-id for v1 snapshots. Sync also requires --if-revision. Use --read-session ID to query a v1 store directly. Add --events-only for a complete event log.\n") }
+  if (same(cmd,"semantic-index")) { put("Use local concepts, --provider local-command --command ABSOLUTE_PATH or --provider openai (sends code with OPENAI_API_KEY).\n") }
+  if (same(cmd,"eval")) { put("Choose --suite all|project|synthetic|historical-fixture or --task-pack PATH to score expectedReadFirst.\n") }
+  if (begins(cmd,"github-")) { put("Online operations require GH_TOKEN or GITHUB_TOKEN. Use --no-network for local checks or --dry-run to prevent publishing.\n") }
+  ic_write_stdout(result,written[0])
+  0
+}

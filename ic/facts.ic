@@ -1,0 +1,521 @@
+// Opt-in, read-only interchange with the original Codexa graph. Pin one
+// clean snapshot at startup. Every graph request must match its source
+// digest and Git revision before reusing any path-indexed records.
+@static let facts_bytes: u8[134217729] = {0}
+@static let fact_snapshot, fact_stamp: str[1] = {""}
+@static let facts_digest, facts_head: u8[65] = {0}
+@static let facts_live, facts_count, facts_edges, facts_files: i32[1] = {0}
+@static let fact_first_symbol: i32[65536] = {0}
+@static let fact_next_symbol, fact_line: i32[262144] = {0}
+@static let facts_file: str[65536] = {""}
+@static let fact_body, fact_key, fact_qualified, fact_id: str[262144] = {""}
+@static let fact_direct: i32[262144] = {0}
+@static let fact_kind, fact_from, fact_to, fact_order, fact_tmp: i32[262144] = {0}
+@static let fact_weight: f64[262144] = {0}
+// Byte views include the quotes. Decoded strings expire on the next row.
+fact_string(doc: i32,k: str) -> str = {
+  let i: i32 = field(doc,k)
+  kind_of[i] == 34 ? raw[i] : ""
+}
+fact_rank(k: str) -> i32 = {
+  if (same(k,"DEFINES")) { return 0 }
+  if (same(k,"ROUTE") || same(k,"JOB") || same(k,"ROUTE_HANDLES")) { return 1 }
+  if (same(k,"UI_CALLS_ENDPOINT") || same(k,"TEST_COVERS_WORKFLOW")) { return 2 }
+  if (same(k,"ROUTE_CALLS_STORE") || same(k,"STORE_DISPATCHES_ADAPTER") || same(k,"ADAPTER_REFERENCED_BY_MANIFEST")) { return 3 }
+  if (same(k,"CALLS")) { return 4 }
+  if (same(k,"REFERENCES")) { return 5 }
+  if (same(k,"IMPORTS")) { return 6 }
+  if (same(k,"TESTS")) { return 7 }
+  if (same(k,"EXTENDS") || same(k,"IMPLEMENTS")) { return 8 }
+  if (same(k,"EXPORTS") || same(k,"TYPE_EXPORTS")) { return 9 }
+  10
+}
+fact_first(a: i32,b: i32) -> i32 = {
+  if (fact_kind[a] != fact_kind[b]) { return fact_kind[a] < fact_kind[b] }
+  if (fact_weight[a] != fact_weight[b]) { return fact_weight[a] > fact_weight[b] }
+  if (fact_from[a] != fact_from[b]) { return fact_from[a] < fact_from[b] }
+  fact_to[a] <= fact_to[b]
+}
+facts_sort() -> void = {
+  let n: i32 = facts_edges[0]
+  let width: i32 = 1
+  while (width < n) {
+    let start: i32 = 0
+    while (start+width < n) {
+      let mid: i32 = start+width
+      let end: i32 = mid+width
+      if (end > n) { end = n }
+      let a: i32 = start
+      let b: i32 = mid
+      for j in start..end {
+        if (b == end || (a < mid && fact_first(fact_order[a],fact_order[b]))) {
+          fact_tmp[j] = fact_order[a]; a += 1
+        } else { fact_tmp[j] = fact_order[b]; b += 1 }
+      }
+      for j in start..end { fact_order[j] = fact_tmp[j] }
+      start = end
+    }
+    width *= 2
+  }
+}
+// Reuse validated original identities for search and maps as well as
+// graph calls. Strings borrow the immutable NDJSON, never the decoder.
+@static let fact_file_order: i32[65536] = {0}
+@static let fact_modules: str[10] = {""}
+@static let fact_module_count: i32[1] = {0}
+@static let usage_name, usage_text: str[262144] = {""}
+@static let fact_public: i32[262144] = {0}
+fact_add(doc: i32) -> i32 = {
+  let kind: str = prop(doc,"type")
+  let i: i32 = facts_count[0]
+  if (i >= 262144 || ic_str_len(kind) == 0 || same(kind,"RepoSnapshot")) { return 1 }
+  let edge: i32 = same(kind,"GraphEdge")
+  let path: i32 = file_id(prop(doc,edge ? "fromPath" : "path"))
+  if (same(kind,"ModuleCluster") && graph_source[0] == 1) {
+    if (fact_module_count[0] < 10 && ic_str_len(raw[doc]) <= 16384) {
+      fact_modules[fact_module_count[0]] = raw[doc]; fact_module_count[0] += 1
+    }
+    return 0
+  }
+  if (same(kind,"File")) {
+    if (path < 0 || ic_str_len(facts_file[path]) || integer(raw[field(doc,"sizeBytes")]) != sizes[path] || (graph_source[0] == 1 && same(raw[field(doc,"dirty")],"false") == 0)) { return 1 }
+    fact_file_order[path] = facts_files[0]
+    facts_file[path] = raw[doc]; facts_files[0] += 1
+    return 0
+  }
+  if (edge) {
+    let dest: i32 = file_id(prop(doc,"toPath"))
+    // Workflow and risk nodes can lack a physical file endpoint.
+    if (path < 0 || dest < 0) { return 0 }
+    let w: str = raw[field(doc,"weight")]
+    let buf: u8[64] = {0}
+    if (ic_str_len(w) >= 64 || kind_of[field(doc,"weight")] != 48 || ic_str_len(prop(doc,"edgeKind")) == 0) { return 1 }
+    let len: i32 = ic_str_copy(w,buf,64)
+    fact_weight[i] = ic_parse_f64(buf,len)
+    let conf: str = prop(doc,"confidence")
+    fact_kind[i] = fact_rank(prop(doc,"edgeKind"))*3+(same(conf,"authoritative") ? 0 : same(conf,"derived") ? 1 : 2)
+    fact_to[i] = dest
+    fact_key[i] = fact_string(doc,"toSymbolId")
+    fact_order[facts_edges[0]] = i; facts_edges[0] += 1
+  } else if (same(kind,"Symbol")) {
+    if (path < 0) { return 1 }
+    fact_next_symbol[i] = fact_first_symbol[path]; fact_first_symbol[path] = i+1
+    fact_kind[i] = -1; fact_key[i] = fact_string(doc,"name")
+    fact_qualified[i] = fact_string(doc,"qualifiedName")
+    fact_line[i] = integer(raw[field(field(doc,"range"),"startLine")])
+    let type_name: str = prop(doc,"kind")
+    fact_public[i] = same(raw[field(doc,"exported")],"true") || same(type_name,"route") || same(type_name,"test") || same(type_name,"node")
+  } else if (same(kind,"UsageSite")) {
+    fact_kind[i] = -2; fact_key[i] = fact_string(doc,"targetSymbolId")
+    if (path >= 0 && ic_str_len(prop(doc,"id"))) {
+      usage_name[i] = fact_string(doc,"name")
+      usage_text[i] = fact_string(doc,"text")
+    } else if (ic_str_len(fact_key[i]) == 0) { return 0 }
+  } else if (same(kind,"ImportEdge")) {
+    fact_kind[i] = -3; fact_key[i] = fact_string(doc,"importedName")
+    fact_to[i] = file_id(prop(doc,"resolvedPath"))
+    if (fact_to[i] < 0) { return 0 }
+  } else { return 0 }
+  if (path < 0 || ic_str_len(prop(doc,"id")) == 0) { return 1 }
+  fact_direct[i] = same(prop(doc,"confidence"),"authoritative")
+  fact_from[i] = path; fact_id[i] = fact_string(doc,"id")
+  fact_body[i] = raw[doc]; facts_count[0] += 1
+  0
+}
+// Build adjacency once, in display order. Multiple semantic edges can
+// represent the same file dependency, so deduplicate those separately.
+@static let fact_in, fact_out, fact_seen: i32[65536] = {0}
+@static let fact_next_in, fact_next_out: i32[262144] = {0}
+@static let fact_pairs: i32[1] = {0}
+// Usage and import rows are disjoint from symbol rows. Use their free
+// link slots to index by target ID or destination file. Prepend in reverse
+// so limits, truncation and tie order agree with a scan of the source rows.
+@static let first_use: i32[4096] = {0}
+@static let first_import: i32[65536] = {0}
+facts_index() -> void = {
+  let j: i32 = facts_edges[0]
+  while (j) {
+    j -= 1
+    let i: i32 = fact_order[j]
+    let from: i32 = fact_from[i]
+    let dest: i32 = fact_to[i]
+    fact_next_out[i] = fact_out[from]; fact_out[from] = i+1
+    fact_next_in[i] = fact_in[dest]; fact_in[dest] = i+1
+  }
+  for from in 0..file_count[0] {
+    let cursor: i32 = fact_out[from]
+    while (cursor) {
+      let i: i32 = cursor-1
+      let dest: i32 = fact_to[i]
+      if (dest != from && fact_seen[dest] != from+1) {
+        fact_seen[dest] = from+1
+        // Sorting scratch is free after startup.
+        fact_tmp[fact_pairs[0]] = i; fact_pairs[0] += 1
+      }
+      cursor = fact_next_out[i]
+    }
+  }
+}
+@static let fact_parse_errors: i32[1] = {0}
+facts_load() -> i32 = {
+  if (open_history() || dirty() || scan_state()) { return 1 }
+  fact_parse_errors[0] = parse_errors[0]
+  ic_copy_at(facts_digest,0,state()); ic_copy_at(facts_head,0,head_oid())
+  let n: i32 = ic_read_beneath(repo(),".codex/codebase/facts.ndjson",facts_bytes,134217729)
+  graph_source[0] = 1
+  facts_decode(n)
+}
+facts_decode(n: i32) -> i32 = {
+  if (n <= 0 || n > 134217728 || facts_bytes[n-1] != 10) { return 1 }
+  let body: str = ic_str_view(facts_bytes,n)
+  let snapshot: str = ""
+  let stamp: str = ""
+  let pos: i32 = 0
+  while (pos < n) {
+    let end: i32 = pos+ic_byte_index(part(body,pos,n),10,0)
+    if (end <= pos || end-pos >= 65536 || ic_byte_index(part(body,pos,end),13,0) >= 0) { return 1 }
+    let doc: i32 = store_doc(part(body,pos,end))
+    if (doc == 0) { return 1 }
+    if (pos == 0) {
+      if (same(prop(doc,"type"),"RepoSnapshot") == 0 || same(prop(doc,"repoRoot"),rpc_checkout()) == 0 ) { return 1 }
+      if (graph_source[0] == 1) {
+        if (same(prop(doc,"headCommit"),head_oid()) == 0 || same(raw[field(doc,"dirtyFiles")],"[]") == 0) { return 1 }
+      } else if (same(prop(doc,"workspace"),state()) == 0 || same(raw[field(doc,"graphVersion")],"2") == 0 || same(prop(doc,"snapshotId"),part(state(),0,16)) == 0) { return 1 }
+      snapshot = fact_string(doc,"snapshotId"); stamp = fact_string(doc,"indexedAt")
+      if (ic_str_len(snapshot) != 18 || ic_iso_date(prop(doc,"indexedAt")) == 0) { return 1 }
+    } else if (same(fact_string(doc,"snapshotId"),snapshot) == 0 || same(fact_string(doc,"indexedAt"),stamp) == 0 || fact_add(doc)) { return 1 }
+    pos = end+1
+  }
+  if (facts_files[0] == 0) { return 1 }
+  if (graph_source[0] == 1) {
+    if (open_history() || same(head_oid(),ic_str_view(facts_head,40)) == 0 || dirty()) { return 1 }
+  } else if (facts_files[0] != file_count[0]) { return 1 }
+  ic_copy_at(facts_digest,0,state())
+  for k in 0..4096 { first_use[k] = 0 }
+  for k in 0..file_count[0] { first_import[k] = 0 }
+  let i: i32 = facts_count[0]
+  while (i) {
+    i -= 1
+    if (fact_kind[i] == -2) {
+      let h: i32 = sem_slot(fact_key[i])
+      fact_next_symbol[i] = first_use[h]; first_use[h] = i+1
+    } else if (fact_kind[i] == -3) {
+      let file: i32 = fact_to[i]
+      fact_next_symbol[i] = first_import[file]; first_import[file] = i+1
+    }
+    if (ic_str_len(facts_file[fact_from[i]]) == 0 || (fact_kind[i] >= 0 && ic_str_len(facts_file[fact_to[i]]) == 0)) { return 1 }
+  }
+  fact_snapshot[0] = snapshot; fact_stamp[0] = stamp
+  facts_sort(); facts_index()
+  0
+}
+// Publish identity from the selected index only when the complete source
+// inventory is still bound to that exact revision and clean worktree.
+fact_inventory(fresh: i32) -> i32 = {
+  fresh && graph_source[0] == 1 && facts_files[0] == file_count[0] && facts_current()
+}
+facts_current() -> i32 = {
+  facts_files[0] && rpc_scanned[0] && same(state(),ic_str_view(facts_digest,64)) && open_history() == 0 && same(head_oid(),ic_str_view(facts_head,40)) && dirty() == 0
+}
+fact_projection(doc: i32,key: str) -> void = {
+  let k: i32 = field(doc,key)
+  if (k) { put(","); quoted(key); put(":"); put(raw[k]) }
+}
+fact_evidence(i: i32) -> void = {
+  let doc: i32 = store_doc(fact_body[i])
+  put("{\"schemaVersion\":1")
+  fact_projection(doc,"id"); fact_projection(doc,"edgeKind")
+  fact_projection(doc,"fromId"); fact_projection(doc,"toId")
+  fact_projection(doc,"fromPath"); fact_projection(doc,"toPath")
+  fact_projection(doc,"fromSymbolId"); fact_projection(doc,"toSymbolId")
+  fact_projection(doc,"source"); fact_projection(doc,"confidence")
+  fact_projection(doc,"reason"); fact_projection(doc,"range")
+  fact_projection(doc,"viaBinding")
+  put(",\"degraded\":"); boolean(same(prop(doc,"confidence"),"heuristic"))
+  put(",\"stale\":false}")
+}
+fact_edges(mode: i32,origin: i32,target: str,limit: i32,evidence: i32) -> i32 = {
+  let count: i32 = 0
+  let saved: i32 = used[0]
+  if (evidence) { ic_copy_at(saved_strings,0,ic_str_view(decoded,saved)) }
+  let cursor: i32 = mode == 7 ? fact_out[origin] : fact_in[origin]
+  if (mode == 8) { cursor = impact_total[0] }
+  while (cursor) {
+    let i: i32 = cursor-1
+    if (mode == 8) {
+      i = impact_fact[impact_total[0]-cursor]; cursor -= 1
+    } else { cursor = mode == 7 ? fact_next_out[i] : fact_next_in[i] }
+    let from: i32 = fact_from[i]
+    let to: i32 = fact_to[i]
+    let k: i32 = fact_kind[i]/3
+    if (mode == 8) {
+      if (visited[from] < 0 || visited[to] < 0) { continue }
+    } else if (mode == 11) {
+      if (same(fact_key[i],target) == 0 || (evidence == 0 && (k == 0 || k == 9))) { continue }
+    } else {
+      if (k == 0 || k == 9 || (mode == 6 ? to : from) != origin) { continue }
+    }
+    if (count >= limit) { incomplete[0] = 1; break }
+    if (count) { put(",") }
+    if (evidence) { fact_evidence(i) } else { put(fact_body[i]) }
+    count += 1
+  }
+  if (evidence) { ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved }
+  count
+}
+fact_sites(symbol: i32,imports: i32,limit: i32) -> void = {
+  let count: i32 = 0
+  let key: str = imports ? fact_key[symbol] : fact_id[symbol]
+  let next: i32 = imports ? first_import[fact_from[symbol]] : first_use[sem_slot(key)]
+  while (next) {
+    let i: i32 = next-1
+    next = fact_next_symbol[i]
+    if (same(fact_key[i],key) == 0) { continue }
+    if (count >= limit) { incomplete[0] = 1; break }
+    if (count) { put(",") }
+    put(fact_body[i]); count += 1
+  }
+}
+fact_symbol_evidence(origin: i32,focus: str,limit: i32) -> i32 = {
+  let symbol: i32 = fact_symbol(origin,focus)
+  if (symbol < 0) { return 0 }
+  put("[")
+  neighborhood_count[0] = fact_edges(11,origin,fact_id[symbol],limit,1)
+  put("]")
+  1
+}
+fact_symbol(origin: i32,focus: str) -> i32 = {
+  let symbol: i32 = -1
+  if (origin < 0 || origin >= file_count[0]) { return -1 }
+  let next: i32 = fact_first_symbol[origin]
+  while (next) {
+    let i: i32 = next-1
+    next = fact_next_symbol[i]
+    let name: str = fact_key[i]
+    if (ic_str_len(name) < 3 || same(part(name,1,ic_str_len(name)-1),focus) == 0) {
+      name = fact_qualified[i]
+      if (ic_str_len(name) < 3 || same(part(name,1,ic_str_len(name)-1),focus) == 0) { continue }
+    }
+    if (symbol >= 0) { return -1 }
+    symbol = i
+  }
+  symbol
+}
+// Detailed native symbol projections are safe when the compiler graph can
+// identify the imported binding without an alias or namespace indirection.
+// Those two forms intentionally retain the compiler event projection: it is
+// the only representation that preserves the caller name chosen at each use.
+fact_direct_symbol(origin: i32,focus: str) -> i32 = {
+  let symbol: i32 = fact_symbol(origin,focus)
+  if (symbol < 0 || graph_source[0] == 1) { return symbol >= 0 }
+  if (ic_byte_index(focus,46,0) > 0) { return 1 }
+  let saved: i32 = used[0]
+  if (saved > 1048576) { return 0 }
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let direct: i32 = 1
+  let next: i32 = first_import[origin]
+  while (next) {
+    let i: i32 = next-1
+    next = fact_next_symbol[i]
+    let doc: i32 = store_doc(fact_body[i])
+    let imported: str = prop(doc,"importedName")
+    let local: str = prop(doc,"localName")
+    if (same(imported,"*") || same(imported,"default") || (same(imported,focus) && same(local,imported) == 0)) { direct = 0; break }
+  }
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+  direct
+}
+facts_emit(mode: i32,origin: i32,focus: str,limit: i32) -> i32 = {
+  let target: str = ""
+  if (mode == 11) {
+    let symbol: i32 = fact_symbol(origin,focus)
+    if (symbol < 0) { return 0 }
+    target = fact_id[symbol]
+    put(",\"symbol\":"); put(fact_body[symbol])
+    put(",\"references\":["); fact_sites(symbol,0,limit)
+    put("],\"importers\":["); fact_sites(symbol,1,limit)
+    put("],\"callers\":[")
+  } else {
+    if (ic_str_len(focus)) { return 0 }
+    put(",\"edges\":[")
+  }
+  fact_edges(mode,origin,target,limit,0)
+  put("],\"edgeEvidence\":[")
+  neighborhood_count[0] = fact_edges(mode,origin,target,limit,1)
+  put("],\"semanticAnalysis\":{\"source\":"); quoted(graph_source[0] == 1 ? "codexa-facts" : "instacalc-graph"); put(",\"truncated\":"); boolean(incomplete[0]); put("}")
+  1
+}
+fact_link(from: i32,to: i32) -> i32 = {
+  let cursor: i32 = fact_out[from]
+  while (cursor) {
+    let i: i32 = cursor-1
+    if (fact_to[i] == to) { put(fact_body[i]); return 1 }
+    cursor = fact_next_out[i]
+  }
+  0
+}
+// Keep impact reason and ID lists bound to the same bounded edge slice
+// that the client receives. The array holds indexes into the pinned graph.
+@static let impact_fact: i32[120] = {0}
+@static let impact_total, reason_count: i32[1] = {0}
+@static let reasons: str[64] = {""}
+impact_slice() -> void = {
+  impact_total[0] = 0
+  for j in 0..facts_edges[0] {
+    let i: i32 = fact_order[j]
+    if (visited[fact_from[i]] < 0 || visited[fact_to[i]] < 0) { continue }
+    impact_fact[impact_total[0]] = i; impact_total[0] += 1
+    if (impact_total[0] == 120) { break }
+  }
+}
+impact_reason(start: i32) -> void = {
+  if (overflow[0] || reason_count[0] == 64) { return }
+  let item: str = part(output(),start,written[0])
+  let i: i32 = reason_count[0]
+  while (i && compare_path(reasons[i-1],item) > 0) { i -= 1 }
+  if (i && same(reasons[i-1],item)) { return }
+  let j: i32 = reason_count[0]
+  while (j > i) { reasons[j] = reasons[j-1]; j -= 1 }
+  reasons[i] = item; reason_count[0] += 1
+}
+impact_reasons(id: i32,target: i32) -> i32 = {
+  let depth: i32 = target < 0 ? visited[id] : 1
+  if (target >= 0) {
+    impact_total[0] = 0
+    let edge: i32 = fact_out[id]
+    while (edge && impact_total[0] < 120) {
+      let e: i32 = edge-1
+      if (fact_to[e] == target) { impact_fact[impact_total[0]] = e; impact_total[0] += 1 }
+      edge = fact_next_out[e]
+    }
+  }
+  let start: i32 = written[0]
+  reason_count[0] = 0
+  let confidence: i32 = 2
+  for j in 0..impact_total[0] {
+    let e: i32 = impact_fact[j]
+    let dest: i32 = fact_to[e]
+    if (fact_from[e] != id || (target < 0 && visited[dest]+1 != depth)) { continue }
+    let kind: i32 = fact_kind[e]/3
+    let conf: i32 = fact_kind[e]%3
+    if (conf < confidence) { confidence = conf }
+    let doc: i32 = store_doc(fact_body[e])
+    let pos: i32 = written[0]
+    if (kind == 6 && conf == 0) {
+      put("imports "); put(paths[dest])
+      if (depth == 1) { impact_reason(pos) }
+      put(" via depth "); num(depth); impact_reason(pos)
+    } else if ((kind == 4 || kind == 5) && depth == 1 && ic_str_len(prop(doc,"reason"))) {
+      put(prop(doc,"reason")); put(" ("); put(prop(doc,"confidence")); put(")"); impact_reason(pos)
+    }
+    pos = written[0]
+    let verb: str = prop(doc,"edgeKind")
+    for i in 0..ic_str_len(verb) {
+      let c: i32 = byte_at(verb,i)
+      if (c >= 65 && c <= 90) { put(part("abcdefghijklmnopqrstuvwxyz",c-65,c-64)) }
+      else { put(part(verb,i,i+1)) }
+    }
+    put(" "); put(paths[dest]); put(" via graph depth "); num(depth); impact_reason(pos)
+    if (written[0]-start >= 32768 || reason_count[0] == 64) { break }
+  }
+  // Keep the sorted strings outside the result while emitting in order.
+  let size: i32 = written[0]-start
+  if (overflow[0] || size > 65536) { written[0] = start; quoted("dependency path to target"); return 1 }
+  let buf: u8[65536] = {0}
+  let pos: i32[1] = {0}
+  for i in 0..reason_count[0] {
+    let a: i32 = pos[0]
+    ic_buf_str(buf,pos,65536,reasons[i])
+    reasons[i] = part(ic_str_view(buf,pos[0]),a,pos[0])
+  }
+  written[0] = start
+  if (target >= 0) {
+    put(same(ic_str_view(tool_bytes,tool_length[0]),"change_plan") ? "\"impact from requested file: " : "\"impact from natural task target: ")
+    for i in 0..reason_count[0] {
+      if (i == 3) { put("; +"); num(reason_count[0]-3); put(" more"); break }
+      if (i) { put("; ") }
+      put_escaped(reasons[i])
+    }
+    put("\""); return confidence
+  }
+  for i in 0..reason_count[0] { if (i) { put(",") }; quoted(reasons[i]) }
+  if (reason_count[0] == 0) { quoted("dependency path to target"); return 1 }
+  confidence
+}
+impact_ids(id: i32) -> void = {
+  let count: i32 = 0
+  for j in 0..impact_total[0] {
+    let e: i32 = impact_fact[j]
+    if (fact_from[e] != id && fact_to[e] != id) { continue }
+    if (count) { put(",") } else { put(",\"evidenceIds\":[") }
+    put(fact_id[e]); count += 1
+    if (count == 12) { break }
+  }
+  if (count) { put("]") }
+}
+
+fact_map_modules(count: i32) -> void = {
+  if (facts_live[0] == 0) { packet_groups(count); return }
+  if (graph_source[0] != 1) { cluster_repo_map(count); return }
+  if (fact_module_count[0] == 0) { packet_groups(count); return }
+  put("[")
+  for i in 0..fact_module_count[0] {
+    if (i >= count) { break }
+    if (i) { put(",") }
+    put(fact_modules[i])
+  }
+  put("]")
+}
+fact_map_symbols(id: i32) -> void = {
+  let next: i32 = fact_first_symbol[id]
+  let picks: i32[3] = {0}
+  let count: i32 = 0
+  while (next) {
+    let i: i32 = next-1
+    next = fact_next_symbol[i]
+    if (fact_public[i] == 0 || ic_str_len(fact_body[i]) > 8192) { continue }
+    picks[count%3] = i; count += 1
+  }
+  for i in 0..3 {
+    if (i >= count || written[0] >= 240000) { break }
+    if (i) { put(",") }
+    put(fact_body[picks[(count-1-i)%3]])
+  }
+}
+// Exact name hits precede enclosing expressions for search. Find-context
+// preserves index order. Limit every projection to the requested files.
+fact_contains(token: str,q: str) -> i32 = {
+  // The fact strings are JSON tokens. Never match quotes or escape syntax.
+  let n: i32 = ic_str_len(token)
+  n > 2 && ic_str_indexof(token,"\\") < 0 && ic_str_indexof(part(token,1,n-1),q) >= 0
+}
+fact_search_sites(q: str,count: i32) -> i32 = {
+  if (ic_str_len(q) == 0 || pattern_count[0] || count == 0) { return 0 }
+  let selected: u8[65536] = {0}
+  for i in 0..count { selected[ranked[i]] = 1 }
+  let search: i32 = same(ic_str_view(tool_bytes,tool_length[0]),"search")
+  let limit: i32 = integer(opt("--limit","12"))
+  if (limit > 50) { limit = 50 }
+  let slots: i32[50] = {0}
+  let n: i32 = 0
+  let exact: i32 = 0
+  let bytes: i32 = 0
+  for i in 0..facts_count[0] {
+    if (fact_kind[i] != -2 || selected[fact_from[i]] == 0) { continue }
+    let name: str = usage_name[i]
+    let name_hit: i32 = ic_str_len(name) == ic_str_len(q)+2 && same(part(name,1,ic_str_len(name)-1),q)
+    if (name_hit == 0 && (n >= limit || (fact_contains(name,q) == 0 && fact_contains(usage_text[i],q) == 0))) { continue }
+    let pos: i32 = search && name_hit ? exact : n
+    if (pos >= limit) { break }
+    if (n < limit) { n += 1 }
+    let j: i32 = n-1
+    while (j > pos) { slots[j] = slots[j-1]; j -= 1 }
+    slots[pos] = i
+    if (search && name_hit) { exact += 1 }
+    if (exact == limit || (search == 0 && n == limit)) { break }
+  }
+  for i in 0..n { bytes += ic_str_len(fact_body[slots[i]]) }
+  if (bytes > 65536) { return 0 }
+  for i in 0..n { if (i) { put(",") }; put(fact_body[slots[i]]) }
+  n
+}

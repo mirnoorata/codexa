@@ -1,0 +1,398 @@
+// Repository-relative paths are views into append-only storage. Enumerate
+// directories breadth-first so no mutable directory buffers are aliased.
+@static let root_path, absolute_path: u8[4096] = {0}
+@static let root_size, path_pos, file_count, folder_count, skipped: i32[1] = {0}
+@static let folders, paths, scratch_names: str[65536] = {""}
+@static let listing: u8[4194304] = {0}
+@static let path_data: u8[16777216] = {0}
+@static let source: u8[4194305] = {0}
+
+part(s: str, a: i32, b: i32) -> str = { ic_str_substr(s,a,b-a) }
+byte_at(s: str, i: i32) -> i32 = { ic_str_byte(s,i) }
+same(a: str,b: str) -> i32 = { ic_str_eq(a,b) }
+begins(s: str, p: str) -> i32 = { same(part(s,0,ic_str_len(p)),p) }
+ends(s: str, p: str) -> i32 = {
+  let n: i32 = ic_str_len(s)
+  (n >= ic_str_len(p)) ? same(part(s,n-ic_str_len(p),n),p) : 0
+}
+// Keep filenames and snippets safe for both terminal and UTF-8 JSON.
+valid_text(s: str,filename: i32) -> i32 = {
+  let i: i32 = 0
+  while (i < ic_str_len(s)) {
+    let c: i32 = byte_at(s,i)
+    i += 1
+    if (c < 32 && (filename || (c != 9 && c != 13 && c != 10))) { return 0 }
+    if (c < 128) { continue }
+    if (c < 194 || c > 244) { return 0 }
+    let first: i32 = byte_at(s,i)
+    if ((c == 224 && first < 160) || (c == 237 && first >= 160) || (c == 240 && first < 144) || (c == 244 && first >= 144)) { return 0 }
+    let bytes: i32 = (c < 224) ? 1 : ((c < 240) ? 2 : 3)
+    for k in 0..bytes {
+      let next: i32 = byte_at(s,i)
+      if (next < 128 || next > 191) { return 0 }
+      i += 1
+    }
+  }
+  1
+}
+clean_text(s: str) -> i32 = { valid_text(s,0) }
+safe_name(name: str) -> i32 = { valid_text(name,1) }
+basename_at(s: str) -> i32 = {
+  let i: i32 = ic_str_len(s)
+  while (i > 0 && byte_at(s,i-1) != '/') { i -= 1 }
+  i
+}
+is_test(s: str) -> i32 = {
+  let name: str = part(s,basename_at(s),ic_str_len(s))
+  if (begins(s,"tests/") || begins(s,"test/") || begins(name,"test_") || ends(name,"_test.go") || ends(name,"_test.py")) { return 1 }
+  if (ic_str_indexof(s,"/tests/") >= 0 || ic_str_indexof(s,"__tests__/") >= 0 || ic_str_indexof(name,".test.") >= 0 || ic_str_indexof(name,".spec.") >= 0) { return 1 }
+  0
+}
+
+@kw_map_s source_ext(buf, s, e, 0) -> i32
+  | "ic" => 1
+  | "ts" => 1
+  | "tsx" => 1
+  | "mts" => 1
+  | "cts" => 1
+  | "js" => 1
+  | "jsx" => 1
+  | "mjs" => 1
+  | "cjs" => 1
+  | "py" => 1
+  | "rs" => 1
+  | "go" => 1
+  | "java" => 1
+  | "cs" => 1
+  | "cpp" => 1
+  | "cc" => 1
+  | "hpp" => 1
+  | "hh" => 1
+  | "hxx" => 1
+  | "cxx" => 1
+  | "c" => 1
+  | "h" => 1
+  | "rb" => 1
+  | "php" => 1
+  | "json" => 1
+  | "md" => 1
+  | "mdx" => 1
+  | "rst" => 1
+  | "txt" => 1
+  | "service" => 1
+
+skip_folder(s: str) -> i32 = {
+  if (same(s,"node_modules") || same(s,"dist") || same(s,"build") || same(s,"target") || same(s,"coverage") || same(s,"venv") || same(s,"__pycache__")) { return 1 }
+  0
+}
+
+full_path(s: str) -> i32 = {
+  let n: i32 = root_size[0]
+  let m: i32 = ic_str_len(s)
+  if (n + m + 1 >= 4096) { return -1 }
+  ic_copy_at(absolute_path,0,ic_str_view(root_path,n))
+  if (m == 0) { return n }
+  absolute_path[n] = u8(47)
+  ic_copy_at(absolute_path,n+1,s)
+  n+1+m
+}
+
+compare_path(a: str, b: str) -> i32 = { ic_compare_bytes(a,b) }
+// Directory order often survives across requests. A prior permutation
+// is only a hint. Check every adjacent pair against the current paths,
+// then fall back to a full merge if the order no longer holds.
+@static let sort_permutation, order_scratch: i32[65536] = {0}
+@static let order_size: i32[1] = {0}
+sort_paths(n: i32) -> void = {
+  let sorted: i32 = order_size[0] == n
+  if (sorted) {
+    for i in 1..n {
+      if (compare_path(paths[sort_permutation[i-1]],paths[sort_permutation[i]]) >= 0) { sorted = 0; break }
+    }
+  }
+  if (sorted == 0) {
+    order_size[0] = n
+    for i in 0..n { sort_permutation[i] = i }
+    let w: i32 = 1
+    while (w < n) {
+      let start: i32 = 0
+      while (start+w < n) {
+        let mid: i32 = start+w
+        let stop: i32 = mid+w
+        if (stop > n) { stop = n }
+        if (compare_path(paths[sort_permutation[mid-1]],paths[sort_permutation[mid]]) <= 0) { start = stop; continue }
+        let a: i32 = start
+        let b: i32 = mid
+        for k in start..stop {
+          if (b == stop || (a < mid && compare_path(paths[sort_permutation[a]],paths[sort_permutation[b]]) <= 0)) {
+            order_scratch[k] = sort_permutation[a]; a += 1
+          } else { order_scratch[k] = sort_permutation[b]; b += 1 }
+        }
+        for k in start..stop { sort_permutation[k] = order_scratch[k] }
+        start = stop
+      }
+      w *= 2
+    }
+  }
+  for i in 0..n { scratch_names[i] = paths[sort_permutation[i]] }
+  for i in 0..n { paths[i] = scratch_names[i] }
+}
+// Keep deterministic sorted paths for output. A separate open-addressed
+// table makes each import lookup compare only paths in its probe chain.
+@static let slots: i32[131072] = {0}
+@static let slot_mask: i32[1] = {0}
+path_bucket(s: str) -> i32 = {
+  let h: u32 = u32(5381)
+  for i in 0..ic_str_len(s) { h = h*u32(33) + u32(byte_at(s,i)) }
+  i32(h & u32(slot_mask[0]))
+}
+index_paths(n: i32) -> void = {
+  let capacity: i32 = 2
+  while (capacity < n*2) { capacity *= 2 }
+  slot_mask[0] = capacity-1
+  for i in 0..capacity { slots[i] = 0 }
+  for i in 0..n {
+    let j: i32 = path_bucket(paths[i])
+    while (slots[j]) { j = (j+1) & slot_mask[0] }
+    slots[j] = i+1
+  }
+}
+file_id(s: str) -> i32 = {
+  if (ic_str_len(s) == 0) { return -1 }
+  let j: i32 = path_bucket(s)
+  while (slots[j]) {
+    let id: i32 = slots[j]-1
+    if (same(paths[id],s)) { return id }
+    j = (j+1) & slot_mask[0]
+  }
+  -1
+}
+
+// Per-directory ignore rules with literal components, *, ? and directory suffixes.
+@static let rule_only_dir, rule_anchored, rule_negate, rule_glob: i32[4096] = {0}
+@static let rules, rule_dir: str[4096] = {""}
+@static let rule_text: u8[262145] = {0}
+@static let rule_pool: u8[1048576] = {0}
+@static let rule_count, rule_pos: i32[1] = {0}
+glob_matches(p: str,s: str) -> i32 = {
+  let a: i32 = 0
+  let b: i32 = 0
+  let star: i32 = -1
+  let mark: i32 = 0
+  while (b < ic_str_len(s)) {
+    if (a < ic_str_len(p) && byte_at(p,a) == '*') {
+      star = a
+      mark = b
+      a += 1
+    } else if (a < ic_str_len(p) && (byte_at(p,a) == '?' || byte_at(p,a) == byte_at(s,b))) {
+      a += 1
+      b += 1
+    } else if (star >= 0) {
+      mark += 1
+      b = mark
+      a = star+1
+    } else { return 0 }
+  }
+  while (a < ic_str_len(p) && byte_at(p,a) == '*') { a += 1 }
+  (a == ic_str_len(p)) ? 1 : 0
+}
+// A single star stays inside one path component. Only a whole ** segment
+// can consume zero or more directories. Backtrack by component, not byte.
+component_end(s: str,start: i32) -> i32 = {
+  let i: i32 = start
+  while (i < ic_str_len(s) && byte_at(s,i) != '/') { i += 1 }
+  i
+}
+path_matches(p: str,s: str) -> i32 = {
+  let a: i32 = 0
+  let b: i32 = 0
+  let star: i32 = -1
+  let mark: i32 = 0
+  while (b < ic_str_len(s)) {
+    let end: i32 = component_end(p,a)
+    let token: str = part(p,a,end)
+    if (same(token,"**")) {
+      if (end == ic_str_len(p)) { return 1 }
+      a = end+1
+      star = a
+      mark = b
+      continue
+    }
+    let next: i32 = component_end(s,b)
+    if (a < ic_str_len(p) && glob_matches(token,part(s,b,next))) {
+      a = end+1
+      b = next+1
+    } else if (star >= 0) {
+      mark = component_end(s,mark)+1
+      a = star
+      b = mark
+    } else { return 0 }
+  }
+  (a > ic_str_len(p)) ? 1 : 0
+}
+// Three newest-first lists can match a given path. Merge them in source
+// order to preserve gitignore negation and nested directory precedence.
+@static let rule_head: i32[513] = {0}
+@static let rule_next: i32[4096] = {0}
+read_rules(base: str) -> i32 = {
+  let len: i32 = full_path(base)
+  if (len < 1 || len+11 >= 4096) { return -1 }
+  for k in 0..11 { absolute_path[len+k] = u8(byte_at("/.gitignore",k)) }
+  let n: i32 = ic_read_local(ic_str_view(absolute_path,len+11),rule_text,262145)
+  if (n < 0 || n > 262144) { return -1 }
+  let s: str = ic_str_view(rule_text,n)
+  let a: i32 = 0
+  for b in 0..(n+1) {
+    if (b < n && byte_at(s,b) != '\n') { continue }
+    let e: i32 = b
+    while (e > a && byte_at(s,e-1) <= 32) { e -= 1 }
+    if (a < e && byte_at(s,a) != '#') {
+      if (rule_count[0] >= 4096) { return -1 }
+      let start: i32 = rule_pos[0]
+      if (start+e-a >= 1048576) { return -1 }
+      ic_buf_str(rule_pool,rule_pos,1048576,part(s,a,e))
+      let id: i32 = rule_count[0]
+      let raw_rule: str = part(ic_str_view(rule_pool,rule_pos[0]),start,rule_pos[0])
+      let negate: i32 = begins(raw_rule,"!")
+      let root: i32 = byte_at(raw_rule,negate) == '/'
+      let folder: i32 = ends(raw_rule,"/")
+      if (negate+root+folder >= ic_str_len(raw_rule)) { a = b+1; continue }
+      let pat: str = part(raw_rule,negate+root,ic_str_len(raw_rule)-folder)
+      rules[id] = pat
+      rule_negate[id] = negate
+      rule_only_dir[id] = folder
+      rule_anchored[id] = root || ic_byte_index(pat,47,0) >= 0
+      rule_glob[id] = ic_byte_index(pat,42,0) >= 0 || ic_byte_index(pat,63,0) >= 0
+      rule_dir[id] = base
+      let bucket: i32 = byte_at(pat,0)
+      if (bucket == 42 || bucket == 63 || (rule_anchored[id] && ic_str_len(base))) { bucket = 512 }
+      else if (rule_anchored[id]) { bucket += 256 }
+      rule_next[id] = rule_head[bucket]
+      rule_head[bucket] = id+1
+      rule_count[0] += 1
+    }
+    a = b+1
+  }
+  0
+}
+ignored(path: str, name: str, dir: i32) -> i32 = {
+  // The last matching rule wins. Parse patterns once per ignore file.
+  if (rule_count[0] == 0) { return 0 }
+  let leaf: i32 = rule_head[byte_at(name,0)]
+  let root: i32 = rule_head[256+byte_at(path,0)]
+  let other: i32 = rule_head[512]
+  while (leaf || root || other) {
+    let i: i32 = leaf > root ? leaf : root
+    if (other > i) { i = other }
+    if (i == leaf) { leaf = rule_next[i-1] }
+    else if (i == root) { root = rule_next[i-1] }
+    else { other = rule_next[i-1] }
+    i -= 1
+    if (rule_only_dir[i] && dir == 0) { continue }
+    let p: str = rules[i]
+    let base: str = rule_dir[i]
+    let cut: i32 = ic_str_len(base)
+    if (cut > 0 && (begins(path,base) == 0 || byte_at(path,cut) != '/')) { continue }
+    let target: str = name
+    if (rule_anchored[i]) { target = cut ? part(path,cut+1,ic_str_len(path)) : path }
+    let c: i32 = byte_at(p,0)
+    if (c != '*' && c != '?' && c != byte_at(target,0)) { continue }
+    if (rule_glob[i] == 0) {
+      if (same(p,target)) { return 1-rule_negate[i] }
+    } else if (rule_anchored[i] ? path_matches(p,target) : glob_matches(p,target)) { return 1-rule_negate[i] }
+  }
+  0
+}
+
+discover() -> i32 = { list_sources(1) }
+list_sources(ordered: i32) -> i32 = {
+  file_count[0] = 0
+  folder_count[0] = 1
+  folders[0] = ""
+  path_pos[0] = 0
+  rule_count[0] = 0
+  rule_pos[0] = 0
+  for j in 0..513 { rule_head[j] = 0 }
+  skipped[0] = 0
+  let at: i32 = 0
+  while (at < folder_count[0]) {
+    if (prompt_deadline[0] && ic_clock_ns() > prompt_deadline[0]) { return -1 }
+    let base: str = folders[at]
+    let plen: i32 = full_path(base)
+    if (plen < 1 || plen >= 3800) { return -1 }
+    let n: i32 = ic_list_entries(ic_str_view(absolute_path,plen),listing,4194304)
+    if (n < 0 || n > 4194047) { return -1 }
+    // A nested checkout has its own auto session. Do not ingest its
+    // tracked or untracked sources into the parent project.
+    if (auto_mode[0] == 1 && at > 0) {
+      let nested: i32 = 0
+      let entry: i32 = 1
+      while (entry+4 < n) {
+        if (listing[entry+4] == 0 && ic_starts_lit(listing,entry,n,".git")) { nested = 1; break }
+        while (entry < n && listing[entry]) { entry += 1 }
+        entry += 2
+      }
+      if (nested) { at += 1; continue }
+    }
+    let view: str = ic_str_view(listing,n)
+    let k: i32 = 0
+    while (k+11 < n) {
+      let offset_dot: i32 = ic_byte_index(part(view,k,n),46,0)
+      if (offset_dot < 0) { break }
+      k += offset_dot
+      if ((k == 1 || (k > 1 && listing[k-2] == 0)) && listing[k-1] != 'd' && k+10 < n && listing[k+10] == 0 && ic_starts_lit(listing,k,n,".gitignore")) {
+        if (read_rules(base) < 0) { return -1 }
+        break
+      }
+      k += 1
+    }
+    at += 1
+    let i: i32 = 0
+    while (i < n) {
+      let kind: i32 = i32(listing[i])
+      let a: i32 = i+1
+      let dot: i32 = a
+      let unsafe: i32 = 0
+      i = a
+      while (i < n && listing[i] != 0) {
+        if (listing[i] == '.') { dot = i+1 }
+        if (listing[i] < 32 || listing[i] >= 128) { unsafe = 1 }
+        i += 1
+      }
+      let e: i32 = i
+      i += 1
+      if (e <= a || kind == 'l') { continue }
+      let name: str = part(view,a,e)
+      if (unsafe && safe_name(name) == 0) { skipped[0] += 1; continue }
+      let dir: i32 = (kind == 'd') ? 1 : 0
+      if (listing[a] == '.' && same(name,".github") == 0 && same(name,".agents") == 0 && same(name,".codex-plugin") == 0 && same(name,".claude-plugin") == 0 && same(name,".mcp.json") == 0 && same(name,".release-please-manifest.json") == 0) { continue }
+      if (dir) {
+        if (skip_folder(name)) { continue }
+      } else {
+        if (dot == a) { continue }
+        if (source_ext(listing,dot,e) == 0 && (same(base,"scripts") == 0 || ends(name,".sh") == 0)) { continue }
+        if (ends(name,".min.js") || same(name,"package-lock.json")) { continue }
+      }
+      let start: i32 = path_pos[0]
+      if (start + ic_str_len(base) + e-a + 2 >= 16777216) { return -1 }
+      if (ic_str_len(base) > 0) {
+        ic_buf_str(path_data,path_pos,16777216,base)
+        ic_buf_str(path_data,path_pos,16777216,"/")
+      }
+      ic_buf_str(path_data,path_pos,16777216,name)
+      let path: str = part(ic_str_view(path_data,path_pos[0]),start,path_pos[0])
+      if (ignored(path,name,dir)) { path_pos[0] = start; continue }
+      if (dir) {
+        if (folder_count[0] == 65536) { return -1 }
+        folders[folder_count[0]] = path
+        folder_count[0] += 1
+      } else {
+        if (file_count[0] == 65536) { return -1 }
+        paths[file_count[0]] = path
+        file_count[0] += 1
+      }
+    }
+  }
+  if (ordered) { sort_paths(file_count[0]) }
+  file_count[0]
+}

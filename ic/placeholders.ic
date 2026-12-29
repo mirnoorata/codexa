@@ -1,0 +1,59 @@
+// Saved plans use one navigation signal per line. Ranked findings may
+// have several independent reasons on that line.
+@static let signal_count: i32[65536] = {0}
+@static let include_generated, include_docs, include_tests, finding_count: i32[1] = {0}
+generated_path(path: str) -> i32 = {
+  let buf: u8[4096] = {0}
+  let n: i32 = ic_str_len(path)
+  if (n >= 4096) { return 0 }
+  let start: i32 = 0
+  let dot: i32 = 0
+  for i in 0..n {
+    let c: i32 = byte_at(path,i)
+    if (c >= 65 && c <= 90) { c += 32 }
+    buf[i] = u8(c)
+    if (c == '.') { dot = i }
+    if (c == '/' || c == 92) {
+      let segment: str = part(ic_str_view(buf,i),start,i)
+      if (same(segment,"gen") || same(segment,"generated") || same(segment,"__generated__")) { return 1 }
+      start = i+1
+    }
+  }
+  let s: str = ic_str_view(buf,n)
+  if (ends(s,"_pb2.py") || ends(s,"_pb2_grpc.py")) { return 1 }
+  if (dot <= start) { return 0 }
+  let stem: str = part(s,start,dot)
+  let lang: str = source_language(s)
+  (same(lang,"javascript") || same(lang,"typescript")) && (ends(stem,".generated") || ends(stem,".gen"))
+}
+ph_match(text: str,i: i32,word: str) -> i32 = {
+  let n: i32 = ic_str_len(word)
+  if (i+n > ic_str_len(text)) { return 0 }
+  for j in 0..n {
+    let c: i32 = byte_at(text,i+j)
+    if (c >= 65 && c <= 90) { c += 32 }
+    if (c != byte_at(word,j)) { return 0 }
+  }
+  1
+}
+matches_word(text: str,i: i32,word: str) -> i32 = {
+  ident(byte_at(text,i-1)) == 0 && ident(byte_at(text,i+ic_str_len(word))) == 0 && ph_match(text,i,word)
+}
+signal_at(s: str,i: i32,comment: i32) -> str = {
+  let c: i32 = byte_at(s,i) | 32
+  if (c == 't' && (matches_word(s,i,"todo") || matches_word(s,i,"tbd"))) { return "todo" }
+  if (c == 'f' && matches_word(s,i,"fixme")) { return "fixme" }
+  if (c == 'n' && matches_word(s,i,"not implemented")) { return "not-implemented" }
+  if (comment == 0 && c == 'u' && matches_word(s,i,"unimplemented")) { return "not-implemented" }
+  ""
+}
+record_signal(id: i32,row: i32,signal: str,json: i32,limit: i32) -> void = {
+  signal_count[id] += 1
+  if (limit == 0) { return }
+  finding_count[0] += 1
+  if (finding_count[0] > limit || json == 0) { return }
+  if (finding_count[0] > 1) { put(",") }
+  put("{\"path\":"); quoted(paths[id])
+  put(",\"line\":"); num(row)
+  put(",\"signal\":"); quoted(signal); put("}")
+}

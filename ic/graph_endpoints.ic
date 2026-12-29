@@ -1,0 +1,115 @@
+// Endpoint strings are navigation evidence. A literal alone cannot prove a
+// route binding. Keep only the method and path, never nearby headers or code.
+endpoint_verb(word: str) -> str = {
+  if (same(word,"get") || same(word,"GET")) { return "GET" }
+  if (same(word,"post") || same(word,"POST")) { return "POST" }
+  if (same(word,"put") || same(word,"PUT")) { return "PUT" }
+  if (same(word,"patch") || same(word,"PATCH")) { return "PATCH" }
+  if (same(word,"delete") || same(word,"DELETE")) { return "DELETE" }
+  if (same(word,"head") || same(word,"HEAD")) { return "HEAD" }
+  if (same(word,"options") || same(word,"OPTIONS")) { return "OPTIONS" }
+  if (same(word,"websocket")) { return "WEBSOCKET" }
+  if (same(word,"api_route") || same(word,"route")) { return "ANY" }
+  ""
+}
+// Bound lookahead and stop at the matching close. Neighboring requests
+// must never lend a method to this one.
+endpoint_skip(s: str,i: i32) -> i32 = {
+  while (i < ic_str_len(s) && (space(byte_at(s,i)) || byte_at(s,i) == 10)) { i += 1 }
+  i
+}
+endpoint_options(s: str,fallback: str) -> str = {
+  let depth: i32 = 0
+  let quote: i32 = 0
+  let braces: i32 = 0
+  let i: i32 = 0
+  while (i < ic_str_len(s)) {
+    let c: i32 = byte_at(s,i)
+    i += 1
+    if (quote) {
+      if (c == 92) { i += 1 } else if (c == quote) { quote = 0 }
+      continue
+    }
+    if (c == 34 || c == 39 || c == 96) { quote = c; continue }
+    if (c == 40) { depth += 1 }
+    if (c == 41) { if (depth == 0) { break }; depth -= 1 }
+    if (c == 123) { braces += 1 }
+    if (c == 125) { braces -= 1 }
+    if (depth || braces > 1 || c != 109 || matches_word(s,i-1,"method") == 0) { continue }
+    let key: i32 = endpoint_skip(s,i+5)
+    if (byte_at(s,key) != 58) { continue }
+    let start: i32 = endpoint_skip(s,key+1)
+    let q: i32 = byte_at(s,start)
+    if (q != 34 && q != 39) { return "ANY" }
+    let stop: i32 = start+1
+    while (stop < ic_str_len(s) && ident(byte_at(s,stop))) { stop += 1 }
+    let v: str = endpoint_verb(part(s,start+1,stop))
+    return byte_at(s,stop) == q && ic_str_len(v) ? v : "ANY"
+  }
+  fallback
+}
+graph_endpoint(id: i32,text: str,start: i32,line: i32,offset: i32,py: i32) -> void = {
+  let q: i32 = byte_at(text,start)
+  if (q != 34 && q != 39 && q != 96) { return }
+  let n: i32 = ic_str_len(text)
+  let stop: i32 = start+2
+  while (stop < n && stop-start <= 181 && byte_at(text,stop) != q) {
+    let ch: i32 = byte_at(text,stop)
+    if (ident(ch) == 0 && ic_byte_index("./:$%{}()?=&+-",ch,0) < 0) { return }
+    stop += 1
+  }
+  if (stop == start+2 || stop >= n || byte_at(text,stop) != q || byte_at(text,start+2) == 47) { return }
+  let before: str = part(text,start > 220 ? start-220 : 0,start)
+  let open: i32 = ic_byte_index(before,40,1)
+  if (open < 0) { return }
+  let args: str = part(before,open+1,ic_str_len(before))
+  let prefix: str = strip(part(args,endpoint_skip(args,0),ic_str_len(args)))
+  let config: i32 = ends(prefix,"path:") || ends(prefix,"url:")
+  if (ic_str_len(prefix) && config == 0 && same(prefix,"\\n") == 0 && ends(prefix,"+") == 0) { return }
+  let end: i32 = ph_left(before,open)
+  while (end && byte_at(before,end-1) == 10) { end = ph_left(before,end-1) }
+  if (end && byte_at(before,end-1) == 62) {
+    let generic: i32 = ic_byte_index(part(before,0,end),60,1)
+    if (generic < 0) { return }
+    end = generic
+  }
+  let begin: i32 = ph_start(before,end)
+  let call: str = part(before,begin,end)
+  let api: i32 = same(call,"api")
+  let fetch: i32 = same(call,"fetch") || same(call,"apiFetch")
+  let method: str = ""
+  if (fetch || api || same(call,"request") || same(call,"axios")) {
+    let window: str = part(text,stop+1,n-stop > 801 ? stop+801 : n)
+    if (config && ic_byte_index(args,41,0) >= 0) { return }
+    method = endpoint_options(window,fetch ? "GET" : "ANY")
+    if (config) { method = endpoint_options(args,method) }
+  } else {
+    if (begin < 2 || byte_at(before,begin-1) != 46) { return }
+    let base: i32 = ph_start(before,begin-1)
+    let owner: str = part(before,base,begin-1)
+    if (same(owner,"app") || same(owner,"router")) {
+      if (py || base < 1 || byte_at(before,base-1) != 64) { return }
+    } else if (same(owner,"client") == 0 && same(owner,"http") == 0 && same(owner,"axios") == 0 && same(owner,"request") == 0 && same(owner,"api") == 0) { return }
+    method = endpoint_verb(call)
+    if (ic_str_len(method) == 0) { return }
+  }
+  let buf: u8[184] = {0}
+  let len: i32 = 0
+  for i in (start+1)..stop {
+    let c: i32 = byte_at(text,i)
+    if (c == 63) { break }
+    if (c == 47 && len && buf[len-1] == 47) { continue }
+    buf[len] = u8(c); len += 1
+  }
+  if (len > 1 && buf[len-1] == 47) { len -= 1 }
+  let path: str = ic_str_view(buf,len)
+  let name: str = graph_phrase(method," ",api && py == 0 && begins(path,"/api/") == 0 && same(path,"/api") == 0 ? "/api" : "",path)
+  let key: str = graph_id("usage",paths[id],name,"endpoint_reference","",offset)
+  if (graph_unique(key) == 0) { return }
+  put("{\"type\":\"UsageSite\",\"kind\":\"endpoint_reference\",\"source\":\"heuristic\",\"id\":"); quoted(key)
+  put(",\"path\":"); quoted(paths[id]); put(",\"name\":"); quoted(name)
+  put(",\"text\":"); quoted(name); put(",\"confidence\":"); quoted(is_test(paths[id]) ? "derived" : "heuristic")
+  put(",\"range\":{\"startLine\":"); num(line); put(",\"endLine\":"); num(line)
+  put(",\"startByte\":"); num(offset); put(",\"endByte\":"); num(offset+stop+1-start); put("}")
+  graph_end()
+}

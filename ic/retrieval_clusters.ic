@@ -1,0 +1,403 @@
+// Detailed retrieval cluster groups.  Imported module facts are already
+// snapshot-validated by facts.ic, so project them rather than approximating
+// their deterministic summaries.  The native graph path below builds the
+// same path-cluster shape without requiring those optional interchange facts.
+cluster_file_before(a: i32,b: i32,matched: i32) -> i32 = {
+  let sa: f64 = matched ? lane_score[a] : file_score[a]
+  let sb: f64 = matched ? lane_score[b] : file_score[b]
+  sa > sb || (sa == sb && compare_path(paths[a],paths[b]) < 0)
+}
+cluster_in(name: str,id: i32) -> i32 = {
+  id >= 0 && id < file_count[0] && same(group_name(paths[id]),name)
+}
+cluster_number(token: i32) -> f64 = {
+  let text: str = raw[token]
+  let buf: u8[64] = {0}
+  if (ic_str_len(text) >= 64) { return 0.0 }
+  let n: i32 = ic_str_copy(text,buf,64)
+  ic_parse_f64(buf,n)
+}
+cluster_edge_in(name: str,e: i32) -> i32 = {
+  if (e < 0 || e >= facts_count[0] || fact_kind[e] < 0) { return 0 }
+  cluster_in(name,fact_from[e]) || cluster_in(name,fact_to[e])
+}
+cluster_edge_risk(e: i32) -> i32 = {
+  if (fact_kind[e] < 0 || fact_kind[e]/3 != 10) { return 0 }
+  let doc: i32 = store_doc(fact_body[e])
+  doc != 0 && same(prop(doc,"edgeKind"),"RISK")
+}
+cluster_put_risk(e: i32) -> void = {
+  let doc: i32 = store_doc(fact_body[e])
+  let reason: str = prop(doc,"reason")
+  let colon: i32 = ic_byte_index(reason,58,0)
+  if (colon < 0) { reason = "risk" } else { reason = part(reason,0,colon) }
+  put("\""); put_escaped(reason); put(" at "); put_escaped(paths[fact_from[e]]); put("\"")
+}
+cluster_put_symbol(i: i32) -> void = {
+  let doc: i32 = store_doc(fact_body[i])
+  let name: str = prop(doc,"qualifiedName")
+  if (ic_str_len(name) == 0) { name = prop(doc,"name") }
+  quoted(name)
+}
+cluster_symbol_score(i: i32) -> f64 = {
+  let doc: i32 = store_doc(fact_body[i])
+  let kind: str = prop(doc,"kind")
+  let boost: i32 = same(raw[field(doc,"exported")],"true") ? 4 : 0
+  if (same(kind,"route") || same(kind,"class") || same(kind,"function") || same(kind,"method") || same(kind,"node")) { boost += 3 }
+  file_score[fact_from[i]]+f64(boost)
+}
+cluster_native_symbols(name: str,order: i32[],scores: f64[]) -> i32 = {
+  let n: i32 = 0
+  for i in 0..facts_count[0] {
+    if (fact_kind[i] != -1 || cluster_in(name,fact_from[i]) == 0) { continue }
+    let score: f64 = cluster_symbol_score(i)
+    let j: i32 = n
+    while (j && (scores[j-1] < score || (scores[j-1] == score && compare_path(paths[fact_from[order[j-1]]],paths[fact_from[i]]) > 0))) {
+      order[j] = order[j-1]; scores[j] = scores[j-1]; j -= 1
+    }
+    order[j] = i; scores[j] = score
+    if (n < 127) { n += 1 }
+  }
+  n
+}
+cluster_put_symbols(order: const i32[],n: i32,limit: i32,json: i32) -> void = {
+  for i in 0..n {
+    if (i == limit) { break }
+    if (i) { put(json ? "," : ", ") }
+    if (json) { cluster_put_symbol(order[i]) }
+    else {
+      let doc: i32 = store_doc(fact_body[order[i]])
+      let name: str = prop(doc,"qualifiedName")
+      if (ic_str_len(name) == 0) { name = prop(doc,"name") }
+      put_escaped(name)
+    }
+  }
+}
+cluster_native_risks(name: str,order: i32[]) -> i32 = {
+  let n: i32 = 0
+  for i in 0..facts_count[0] {
+    if (cluster_edge_in(name,i) == 0 || cluster_edge_risk(i) == 0) { continue }
+    let j: i32 = n
+    while (j && (fact_weight[order[j-1]] < fact_weight[i] || (fact_weight[order[j-1]] == fact_weight[i] && compare_path(paths[fact_from[order[j-1]]],paths[fact_from[i]]) > 0))) {
+      order[j] = order[j-1]; j -= 1
+    }
+    order[j] = i
+    if (n < 127) { n += 1 }
+  }
+  n
+}
+cluster_put_risks(order: const i32[],n: i32,limit: i32,json: i32) -> void = {
+  for i in 0..n {
+    if (i == limit) { break }
+    if (i) { put(json ? "," : ", ") }
+    if (json) { cluster_put_risk(order[i]); continue }
+    let doc: i32 = store_doc(fact_body[order[i]])
+    let reason: str = prop(doc,"reason")
+    let colon: i32 = ic_byte_index(reason,58,0)
+    if (colon >= 0) { reason = part(reason,0,colon) } else { reason = "risk" }
+    put_escaped(reason); put(" at "); put_escaped(paths[fact_from[order[i]]])
+  }
+}
+cluster_put_native_tests(name: str,limit: i32) -> void = {
+  let order: i32[128] = {0}
+  let n: i32 = 0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) == 0 || is_test(paths[id]) == 0) { continue }
+    let j: i32 = n
+    while (j && compare_path(paths[order[j-1]],paths[id]) > 0) { order[j] = order[j-1]; j -= 1 }
+    order[j] = id
+    if (n < 127) { n += 1 }
+  }
+  for i in 0..n { if (i == limit) { break }; if (i) { put(",") }; quoted(paths[order[i]]) }
+}
+cluster_put_summary(name: str,files: i32,top: const i32[],topn: i32,relations: i32,cross: i32,symbols: const i32[],symboln: i32,risks: const i32[],riskn: i32) -> void = {
+  put("\""); put_escaped(name); put(" contains "); num(files); put(" indexed file(s) across "); put_escaped(name)
+  put(". Read first: ")
+  if (topn == 0) { put("none") } else {
+    for i in 0..topn { if (i == 4) { break }; if (i) { put(", ") }; put_escaped(paths[top[i]]) }
+  }
+  put(". Top symbols: ")
+  if (symboln) { cluster_put_symbols(symbols,symboln,5,0) } else { put("none") }
+  put(". Workflows: none. Tests: ")
+  let tests: i32 = 0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) && is_test(paths[id])) { if (tests) { put(", ") }; put_escaped(paths[id]); tests += 1; if (tests == 3) { break } }
+  }
+  if (tests == 0) { put("none") }
+  put(". Relations: "); num(relations); put(" total, "); num(cross); put(" cross-module. Risks: ")
+  if (riskn) { cluster_put_risks(risks,riskn,3,0) } else { put("none") }
+  put(".\"")
+}
+cluster_string_array(token: i32,limit: i32) -> i32 = {
+  if (kind_of[token] != 91 || after[token]-token-1 > limit) { return 0 }
+  for i in (token+1)..after[token] {
+    if (kind_of[i] != 34 || ic_str_len(value[i]) > 1024) { return 0 }
+  }
+  1
+}
+cluster_module(doc: i32,name: str) -> i32 = {
+  if (doc == 0 || kind_of[doc] != 123 || same(prop(doc,"name"),name) == 0 || same(prop(doc,"clusterKind"),"path") == 0) { return 0 }
+  if (kind_of[field(doc,"name")] != 34 || kind_of[field(doc,"clusterKind")] != 34 || kind_of[field(doc,"summary")] != 34 || ic_str_len(prop(doc,"summary")) > 4096) { return 0 }
+  if (kind_of[field(doc,"rank")] != 48 || kind_of[field(doc,"relationCount")] != 48 || kind_of[field(doc,"crossModuleRelationCount")] != 48) { return 0 }
+  let rank: f64 = cluster_number(field(doc,"rank"))
+  if (rank < -1000000.0 || rank > 1000000.0 || ic_str_len(raw[field(doc,"rank")]) >= 64) { return 0 }
+  if (integer(raw[field(doc,"relationCount")]) < 0 || integer(raw[field(doc,"crossModuleRelationCount")]) < 0) { return 0 }
+  if (cluster_string_array(field(doc,"topFiles"),8) == 0 || cluster_string_array(field(doc,"topSymbols"),12) == 0) { return 0 }
+  if (cluster_string_array(field(doc,"workflows"),10) == 0 || cluster_string_array(field(doc,"tests"),12) == 0 || cluster_string_array(field(doc,"risks"),10) == 0) { return 0 }
+  1
+}
+cluster_put_array(token: i32) -> void = {
+  let emitted: i32 = 0
+  for i in (token+1)..after[token] {
+    if (emitted) { put(",") }
+    quoted(value[i]); emitted += 1
+  }
+}
+cluster_raw(name: str) -> i32 = {
+  if (graph_source[0] != 1) { return 0 }
+  for i in 0..fact_module_count[0] {
+    let doc: i32 = store_doc(fact_modules[i])
+    if (cluster_module(doc,name)) { return doc }
+  }
+  0
+}
+cluster_put_matched(name: str,count: i32) -> void = {
+  let order: i32[128] = {0}
+  let n: i32 = 0
+  for i in 0..count {
+    let id: i32 = lane_order[i]
+    if (cluster_in(name,id) == 0) { continue }
+    let j: i32 = n
+    while (j && cluster_file_before(id,order[j-1],1)) { order[j] = order[j-1]; j -= 1 }
+    order[j] = id; n += 1
+  }
+  for i in 0..n { if (i == 16) { break }; if (i) { put(",") }; quoted(paths[order[i]]) }
+}
+cluster_put_one(name: str,match_score: f64,count: i32) -> void = {
+  let top: i32[128] = {0}
+  let symbols: i32[128] = {0}
+  let risks: i32[128] = {0}
+  let symbol_scores: f64[128] = {0.0}
+  let files: i32 = 0
+  let rank: f64 = 0.0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) == 0) { continue }
+    rank += file_score[id]
+    let j: i32 = files
+    while (j && cluster_file_before(id,top[j-1],0)) { top[j] = top[j-1]; j -= 1 }
+    top[j] = id; files += 1
+  }
+  let doc: i32 = cluster_raw(name)
+  if (doc) {
+    let r: i32 = field(doc,"rank")
+    if (r) { rank = cluster_number(r) }
+  }
+  let relations: i32 = 0
+  let cross: i32 = 0
+  let symboln: i32 = 0
+  let riskn: i32 = 0
+  if (doc == 0) {
+    for i in 0..facts_count[0] {
+      if (cluster_edge_in(name,i) == 0) { continue }
+      relations += 1
+      if (same(group_name(paths[fact_from[i]]),group_name(paths[fact_to[i]])) == 0) { cross += 1 }
+    }
+    symboln = cluster_native_symbols(name,symbols,symbol_scores)
+    riskn = cluster_native_risks(name,risks)
+  }
+  put("{\"name\":"); quoted(name); put(",\"clusterKind\":\"path\",\"score\":"); rank_number(match_score+rank*0.01)
+  put(",\"rank\":"); rank_number(rank); put(",\"summary\":")
+  if (doc) { put(raw[field(doc,"summary")]) }
+  else { cluster_put_summary(name,files,top,files < 8 ? files : 8,relations,cross,symbols,symboln,risks,riskn) }
+  put(",\"matchedFiles\":["); cluster_put_matched(name,count); put("],\"topFiles\":[")
+  if (doc) { cluster_put_array(field(doc,"topFiles")) }
+  else { for i in 0..files { if (i == 8) { break }; if (i) { put(",") }; quoted(paths[top[i]]) } }
+  put("],\"topSymbols\":[")
+  if (doc) { cluster_put_array(field(doc,"topSymbols")) }
+  else { cluster_put_symbols(symbols,symboln,12,1) }
+  put("],\"workflows\":[")
+  if (doc) { cluster_put_array(field(doc,"workflows")) }
+  put("],\"tests\":[")
+  if (doc) { cluster_put_array(field(doc,"tests")) }
+  else { cluster_put_native_tests(name,12) }
+  put("],\"risks\":[")
+  if (doc) { cluster_put_array(field(doc,"risks")) }
+  else { cluster_put_risks(risks,riskn,10,1) }
+  put("],\"relationCount\":")
+  if (doc) { put(raw[field(doc,"relationCount")]) } else { num(relations) }
+  put(",\"crossModuleRelationCount\":")
+  if (doc) { put(raw[field(doc,"crossModuleRelationCount")]) } else { num(cross) }
+  put(",\"confidence\":\"heuristic\",\"reasons\":[")
+  lane_keywords(lane_module_mask(name),1)
+  put("]}")
+}
+
+// Repo-map modules are a complete orientation record, not retrieval-only
+// group hints. Build them from the request-local native graph so every file,
+// symbol and relation remains tied to the current workspace snapshot.
+cluster_put_repo_module(name: str) -> void = {
+  let top: i32[128] = {0}
+  let symbols: i32[128] = {0}
+  let risks: i32[128] = {0}
+  let symbol_scores: f64[128] = {0.0}
+  let files: i32 = 0
+  let topn: i32 = 0
+  let rank: f64 = 0.0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) == 0) { continue }
+    files += 1; rank += file_score[id]
+    let pos: i32 = topn
+    if (pos > 127) { pos = 127 }
+    while (pos && cluster_file_before(id,top[pos-1],0)) {
+      if (pos < 128) { top[pos] = top[pos-1] }
+      pos -= 1
+    }
+    if (pos < 128 && (topn < 128 || cluster_file_before(id,top[127],0))) { top[pos] = id }
+    if (topn < 128) { topn += 1 }
+  }
+  let relations: i32 = 0
+  let cross: i32 = 0
+  let authoritative: i32 = 0
+  let derived: i32 = 0
+  let heuristic: i32 = 0
+  for i in 0..facts_count[0] {
+    if (cluster_edge_in(name,i) == 0) { continue }
+    relations += 1
+    if (fact_kind[i]%3 == 0) { authoritative += 1 }
+    else if (fact_kind[i]%3 == 1) { derived += 1 }
+    else { heuristic += 1 }
+    if (same(group_name(paths[fact_from[i]]),group_name(paths[fact_to[i]])) == 0) { cross += 1 }
+  }
+  let symboln: i32 = cluster_native_symbols(name,symbols,symbol_scores)
+  let riskn: i32 = cluster_native_risks(name,risks)
+  let tests: i32 = 0
+  for id in 0..file_count[0] { if (cluster_in(name,id) && is_test(paths[id])) { tests += 1 } }
+
+  put("{\"id\":"); quoted(graph_id("module",name,"","","",-1))
+  put(",\"type\":\"ModuleCluster\",\"source\":\"instacalc\",\"confidence\":\"heuristic\",\"snapshotId\":")
+  quoted(part(state(),0,16)); put(",\"indexedAt\":")
+  let stamp: str = fact_stamp[0]
+  if (ic_str_len(stamp) > 1 && byte_at(stamp,0) == 34) { stamp = part(stamp,1,ic_str_len(stamp)-1) }
+  quoted(stamp); put(",\"name\":"); quoted(name)
+  put(",\"files\":[")
+  let emitted: i32 = 0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) == 0) { continue }
+    if (emitted == 50) { break }
+    if (emitted) { put(",") }; quoted(paths[id]); emitted += 1
+  }
+  put("],\"summary\":")
+  cluster_put_summary(name,files,top,topn < 8 ? topn : 8,relations,cross,symbols,symboln,risks,riskn)
+  put(",\"rank\":"); rank_number(rank); put(",\"clusterKind\":\"path\",\"sourceModules\":["); quoted(name)
+  put("],\"communityScore\":"); num(files+relations); put(",\"topFiles\":[")
+  for i in 0..topn { if (i == 8) { break }; if (i) { put(",") }; quoted(paths[top[i]]) }
+  put("],\"topSymbols\":["); cluster_put_symbols(symbols,symboln,12,1)
+  put("],\"workflows\":[],\"tests\":["); cluster_put_native_tests(name,12)
+  put("],\"risks\":["); cluster_put_risks(risks,riskn,10,1)
+  put("],\"relationCount\":"); num(relations); put(",\"crossModuleRelationCount\":"); num(cross)
+  put(",\"evidenceCounts\":{\"derived\":"); num(derived)
+  put(",\"authoritative\":"); num(authoritative); put(",\"heuristic\":"); num(heuristic+1); put("}")
+  put(",\"evidenceProfile\":{\"symbolSources\":{\"instacalc\":"); num(symboln)
+  put("},\"edgeSources\":{\"instacalc\":"); num(relations-heuristic); put(",\"heuristic\":"); num(heuristic)
+  put("},\"edgeConfidence\":{\"authoritative\":"); num(authoritative); put(",\"derived\":"); num(derived); put(",\"heuristic\":"); num(heuristic)
+  put("},\"workflowConfidence\":{},\"riskConfidence\":{\"heuristic\":"); num(riskn)
+  put("},\"staticAnalysisSymbolCount\":0,\"lspSymbolCount\":0,\"deterministicSymbolCount\":"); num(symboln); put("}")
+  put(",\"summarySource\":\"deterministic\",\"summaryPrompt\":\"Summarize path cluster \\\""); put_escaped(name)
+  put("\\\" for a coding agent using only cited files. Cover responsibilities, process flow, read-first order, tests, and risky boundaries. Files: ")
+  emitted = 0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) == 0 || emitted == 50) { continue }
+    if (emitted) { put(", ") }; put_escaped(paths[id]); emitted += 1
+  }
+  put(". Modules: "); put_escaped(name); put(". Symbols: ")
+  if (symboln) { cluster_put_symbols(symbols,symboln,12,0) } else { put("none") }
+  put(". Workflows: none. Tests: ")
+  emitted = 0
+  for id in 0..file_count[0] {
+    if (cluster_in(name,id) == 0 || is_test(paths[id]) == 0 || emitted == 12) { continue }
+    if (emitted) { put(", ") }; put_escaped(paths[id]); emitted += 1
+  }
+  if (emitted == 0) { put("none") }
+  put(". Risks: ")
+  if (riskn) { cluster_put_risks(risks,riskn,10,0) } else { put("none") }
+  put(".\"")
+  put(",\"truncation\":{\"files\":{\"total\":"); num(files); put(",\"returned\":"); num(files < 50 ? files : 50)
+  put("},\"symbols\":{\"total\":"); num(symboln); put(",\"returned\":"); num(symboln < 12 ? symboln : 12)
+  put("},\"workflows\":{\"total\":0,\"returned\":0},\"tests\":{\"total\":"); num(tests)
+  put(",\"returned\":"); num(tests < 12 ? tests : 12); put("},\"risks\":{\"total\":"); num(riskn)
+  put(",\"returned\":"); num(riskn < 10 ? riskn : 10); put("}}}")
+}
+
+cluster_repo_map(count: i32) -> void = {
+  let groups: i32[1000] = {0}
+  let order: i32[1000] = {0}
+  let ranks: f64[1000] = {0.0}
+  let n: i32 = 0
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    let name: str = group_name(paths[id])
+    let g: i32 = 0
+    while (g < n && same(group_name(paths[groups[g]]),name) == 0) { g += 1 }
+    if (g == n) { if (n == 1000) { incomplete[0] = 1; break }; groups[n] = id; n += 1 }
+  }
+  for i in 0..n {
+    for id in 0..file_count[0] { if (cluster_in(group_name(paths[groups[i]]),id)) { ranks[i] += file_score[id] } }
+    let pos: i32 = i
+    while (pos) {
+      let prior: i32 = order[pos-1]
+      if (ranks[prior] > ranks[i] || (ranks[prior] == ranks[i] && compare_path(group_name(paths[groups[prior]]),group_name(paths[groups[i]])) <= 0)) { break }
+      order[pos] = prior; pos -= 1
+    }
+    order[pos] = i
+  }
+  put("[")
+  for i in 0..n { if (i) { put(",") }; cluster_put_repo_module(group_name(paths[groups[order[i]]])) }
+  put("]")
+}
+
+@static let cluster_span: i32[2] = {0}
+lane_clusters(count: i32) -> void = {
+  if (lane_active[0] == 0 || count <= 0 || count > 64 || facts_live[0] == 0 || facts_files[0] != file_count[0]) { packet_groups(count); return }
+  let group_ids: i32[128] = {0}
+  let scores: f64[128] = {0.0}
+  let order: i32[128] = {0}
+  let groups: i32 = 0
+  for i in 0..count {
+    let id: i32 = lane_order[i]
+    let name: str = group_name(paths[id])
+    let j: i32 = 0
+    while (j < groups && same(group_name(paths[group_ids[j]]),name) == 0) { j += 1 }
+    if (j == groups) { group_ids[j] = id; groups += 1 }
+    scores[j] += lane_score[id]
+  }
+  let saved: i32 = used[0]
+  if (saved > 1048576) { packet_groups(count); return }
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  let ranks: f64[128] = {0.0}
+  for i in 0..groups {
+    let name: str = group_name(paths[group_ids[i]])
+    for id in 0..file_count[0] { if (cluster_in(name,id)) { ranks[i] += file_score[id] } }
+    let doc: i32 = cluster_raw(name)
+    if (doc) { let r: i32 = field(doc,"rank"); if (r) { ranks[i] = cluster_number(r) } }
+    let j: i32 = i
+    while (j) {
+      let prior: i32 = order[j-1]
+      let before: i32 = scores[i]+ranks[i]*0.01 > scores[prior]+ranks[prior]*0.01
+      if (before == 0 && scores[i]+ranks[i]*0.01 == scores[prior]+ranks[prior]*0.01) {
+        before = compare_path(group_name(paths[group_ids[i]]),group_name(paths[group_ids[prior]])) < 0
+      }
+      if (before == 0) { break }
+      order[j] = prior; j -= 1
+    }
+    order[j] = i
+  }
+  put("[")
+  for i in 0..groups {
+    if (i >= lane_groups[0]) { break }
+    if (i) { put(",") }
+    let g: i32 = order[i]
+    cluster_put_one(group_name(paths[group_ids[g]]),scores[g],count)
+  }
+  put("]")
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+}

@@ -1,0 +1,129 @@
+// Replay historical edits as views over the scanned files. New paths only
+// exist in this task. A patch never causes a read outside discovery.
+@static let task_overlay, patch_count, patch_size: i32[1] = {0}
+@static let patch_paths, patch_data: str[4096] = {""}
+@static let patch_slot: i32[65536] = {0}
+@static let patch_pool: u8[16777216] = {0}
+@static let patch_output: u8[4194305] = {0}
+
+task_path(path: str) -> i32 = {
+  if (safe_name(path) == 0 || ic_str_len(path) >= 3800 || ic_str_indexof(path,"\\") >= 0 || ic_str_indexof(path,":") >= 0) { return 0 }
+  let a: i32 = 0
+  for i in 0..(ic_str_len(path)+1) {
+    if (i == ic_str_len(path) || byte_at(path,i) == '/') {
+      let s: str = part(path,a,i)
+      if (i == a || same(s,".") || same(s,"..")) { return 0 }
+      a = i+1
+    }
+  }
+  1
+}
+replace_patch(n: i32,from: str,to: str) -> i32 = {
+  if (ic_str_len(from) == 0) { return -1 }
+  let text: str = ic_str_view(source,n)
+  let a: i32 = 0
+  let p: i32 = 0
+  while (a < n) {
+    let k: i32 = ic_str_indexof(part(text,a,n),from)
+    if (k < 0) { break }
+    if (p+k+ic_str_len(to) > 4194304) { return -1 }
+    ic_copy_at(patch_output,p,part(text,a,a+k))
+    ic_copy_at(patch_output,p+k,to)
+    p += k+ic_str_len(to)
+    a += k+ic_str_len(from)
+  }
+  if (a == 0 || p+n-a > 4194304) { return -1 }
+  ic_copy_at(patch_output,p,part(text,a,n))
+  ic_str_copy(ic_str_view(patch_output,p+n-a),source,4194305)
+}
+apply_patches(list: i32) -> i32 = {
+  if (list == 0) { return 0 }
+  if (kind_of[list] != 91) { return 17 }
+  let j: i32 = list+1
+  while (j < after[list]) {
+    let path: str = prop(j,"path")
+    let body: i32 = field(j,"content")
+    let extra: i32 = field(j,"append")
+    let edits: i32 = field(j,"replace")
+    if (task_path(path) == 0 || (body && kind_of[body] != 34) || (extra && kind_of[extra] != 34) || (edits && kind_of[edits] != 91)) { return 17 }
+    if (body == 0 && extra == 0 && after[edits] <= edits+1) { return 17 }
+    let slot: i32 = patch_count[0]
+    for i in 0..patch_count[0] {
+      if (same(patch_paths[i],path)) { slot = i; break }
+    }
+    let id: i32 = file_id(path)
+    let n: i32 = 0
+    if (body) { n = ic_str_copy(value[body],source,4194305) }
+    else if (slot < patch_count[0]) { n = ic_str_copy(patch_data[slot],source,4194305) }
+    else if (id >= 0) { n = read_source(id) }
+    else if (extra == 0) { return 17 }
+    if (n < 0) { return 17 }
+    let k: i32 = edits+1
+    while (k < after[edits]) {
+      if (kind_of[field(k,"to")] != 34) { return 17 }
+      n = replace_patch(n,prop(k,"from"),prop(k,"to"))
+      if (n < 0) { return 17 }
+      k = after[k]
+    }
+    if (extra) {
+      if (n+ic_str_len(value[extra]) > 4194304) { return 17 }
+      ic_copy_at(source,n,value[extra]); n += ic_str_len(value[extra])
+    }
+    if (patch_size[0]+n > 16777216 || ic_byte_index(ic_str_view(source,n),0,0) >= 0) { return 17 }
+    if (slot == patch_count[0]) {
+      if (id < 0) {
+        if (file_count[0] == 65536) { return 3 }
+        paths[file_count[0]] = path; file_count[0] += 1
+      }
+      patch_count[0] += 1
+      patch_paths[slot] = path
+    }
+    ic_copy_at(patch_pool,patch_size[0],ic_str_view(source,n))
+    patch_size[0] += n
+    patch_data[slot] = part(ic_str_view(patch_pool,patch_size[0]),patch_size[0]-n,patch_size[0])
+    j = after[j]
+  }
+  0
+}
+prepare_overlay(task: i32,n: i32) -> i32 = {
+  patch_count[0] = 0; patch_size[0] = 0
+  index_paths(n)
+  let rc: i32 = apply_patches(field(task,"setupPatch"))
+  if (rc) { return rc }
+  rc = apply_patches(field(task,"dirtyPatch"))
+  if (rc) { return rc }
+  sort_paths(file_count[0])
+  index_paths(file_count[0])
+  for i in 0..file_count[0] { patch_slot[i] = 0 }
+  for i in 0..patch_count[0] {
+    let id: i32 = file_id(patch_paths[i])
+    if (id < 0) { return 17 }
+    patch_slot[id] = i+1
+  }
+  0
+}
+@static let suggested_tests: i32[10] = {0}
+@static let suggested_count: i32[1] = {0}
+@static let expected_files, found_files, expected_tests, found_tests, forbidden_hits: i32[1] = {0}
+score_task_list(list: i32,mode: i32) -> i32 = {
+  if (list == 0) { return 0 }
+  if (kind_of[list] != 91) { return 17 }
+  for k in (list+1)..after[list] {
+    if (kind_of[k] != 34 || task_path(value[k]) == 0) { return 17 }
+    let duplicate: i32 = 0
+    for i in (list+1)..k { if (same(value[k],value[i])) { duplicate = 1 } }
+    if (duplicate) { continue }
+    let id: i32 = file_id(value[k])
+    let hit: i32 = 0
+    for i in 0..match_count[0] {
+      if (i >= 10) { break }
+      if (ranked[i] == id) { hit = 1 }
+    }
+    if (mode == 1) {
+      expected_tests[0] += 1
+      for i in 0..suggested_count[0] { if (suggested_tests[i] == id) { found_tests[0] += 1 } }
+    } else if (mode == 2) { forbidden_hits[0] += hit }
+    else { expected_files[0] += 1; found_files[0] += hit }
+  }
+  0
+}

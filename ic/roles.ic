@@ -1,0 +1,159 @@
+// Task mentions are separate from search matches. Resolve exact paths and
+// unambiguous basenames. Never turn a read-only mention into a plan seed.
+@static let role, mentioned: i32[65536] = {0}
+@static let role_reference, role_missing, role_only: i32[1] = {0}
+role_token(c: i32) -> i32 = { ident(c) || c == 46 || c == 47 || c == 45 || c == 64 }
+edit_verb(s: str) -> i32 = {
+  same(s,"edit") || same(s,"modify") || same(s,"change") || same(s,"rewrite") || same(s,"touch") || same(s,"update")
+}
+role_hint(a: str,b: str,c: str) -> i32 = {
+  if (same(c,"except") || same(c,"excluding") || (same(b,"but") && same(c,"not")) || (same(b,"except") && same(c,"for"))) { return 3 }
+  if (edit_verb(c) && (same(b,"never") || same(b,"don't") || (same(a,"do") && same(b,"not")))) { return 3 }
+  if (same(b,"without") && (same(c,"changing") || same(c,"editing") || same(c,"modifying") || same(c,"rewriting") || same(c,"touching") || same(c,"updating"))) { return 3 }
+  if ((edit_verb(c) && (same(b,"only") || same(b,"solely") || same(b,"just"))) || (edit_verb(b) && (same(c,"only") || same(c,"solely") || same(c,"just")))) { return 4 }
+  if (same(c,"use") || same(c,"using") || same(c,"like") || same(c,"reference") || same(c,"import") || same(c,"mirror") || same(c,"match") || same(c,"call") || same(c,"invoke")) { return 2 }
+  if ((same(b,"based") && same(c,"on")) || (same(b,"similar") && same(c,"to")) || (same(b,"pattern") && (same(c,"in") || same(c,"from"))) || (same(b,"compare") && (same(c,"with") || same(c,"to") || same(c,"against")))) { return 2 }
+  1
+}
+mark_role(id: i32,hint: i32) -> void = {
+  if (mentioned[id] == 0 || role[id] == 0 || (role[id] != 3 && (hint == 2 || hint == 3 || role[id] == 1))) { role[id] = hint }
+  mentioned[id] = 1
+}
+role_match(label: str,count: i32,hint: i32) -> i32 = {
+  if (ic_byte_index(label,46,0) >= 0) {
+    let direct: i32 = file_id(label)
+    if (direct >= 0) { return direct }
+  }
+  if (ic_byte_index(label,47,0) >= 0) { return -1 }
+  if (ic_byte_index(label,46,0) >= 0) {
+    let candidate: i32 = -1
+    for i in 0..file_count[0] {
+      let path: str = paths[i]
+      if (same(part(path,ic_byte_index(path,47,1)+1,ic_str_len(path)),label)) {
+        // A bare name cannot authorize a choice between multiple paths.
+        if (candidate >= 0 || candidate == -2) {
+          if (hint > 1) {
+            let restriction: i32 = hint == 3 ? 3 : 2
+            if (candidate >= 0) { mark_role(candidate,restriction) }
+            mark_role(i,restriction)
+          }
+          candidate = -2
+        } else { candidate = i }
+      }
+    }
+    return candidate
+  }
+  let candidate: i32 = -1
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    if ((definition[id] || task_decl[id]) && same(label,pattern_at(task_decl[id] ? 1 : 0))) {
+      if (candidate >= 0) { return -1 }
+      candidate = id
+    }
+  }
+  candidate
+}
+classify_roles(q: str,count: i32,focused: i32) -> void = {
+  role_reference[0] = 0; role_missing[0] = 0
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    mentioned[id] = 0
+    role[id] = focused || definition[id] || task_decl[id] || (brief_active[0] && brief_priority[id]) ? 1 : 0
+  }
+  let buf: u8[1024] = {0}
+  let n: i32 = ic_str_len(q)
+  role_only[0] = 0
+  if (n > 1024) { role_missing[0] = 1; role_only[0] = 1; n = 0 }
+  for i in 0..n {
+    let c: i32 = byte_at(q,i)
+    buf[i] = u8(c >= 65 && c <= 90 ? c+32 : c)
+  }
+  let text: str = ic_str_view(buf,n)
+  let a: str = ""
+  let b: str = ""
+  let c: str = ""
+  let pos: i32 = 0
+  // Carry a constraint only across a list separator. A new verb starts
+  // its own clause, even after a conjunction.
+  let prior: i32 = 0
+  let pending: i32 = 0
+  while (pos < n) {
+    let ch: i32 = byte_at(q,pos)
+    if (role_token(ch) == 0) {
+      if (ch == 44 || ch == 38) { pending = prior }
+      if (ch == 59 || ch == 33 || ch == 63) { prior = 0; pending = 0; a = ""; b = ""; c = "" }
+      pos += 1; continue
+    }
+    let start: i32 = pos
+    while (pos < n && (role_token(byte_at(q,pos)) || byte_at(q,pos) == 39)) { pos += 1 }
+    let end: i32 = pos
+    while (end > start && (byte_at(q,end-1) == 46 || byte_at(q,end-1) == 39)) { end -= 1 }
+    if (end <= start) { continue }
+    let token: str = part(text,start,end)
+    if (same(token,"the")) { continue }
+    if (prior && (same(token,"and") || same(token,"or") || same(token,"nor"))) { pending = prior; continue }
+    let hint: i32 = role_hint(a,b,c)
+    if (pending && hint == 1 && edit_verb(token) == 0 && (ic_byte_index(token,46,0) >= 0 || (count > 0 && same(part(q,start,end),pattern_at(0))))) { hint = pending }
+    prior = 0; pending = 0
+    let label: str = part(q,start,end)
+    if (begins(label,"./")) { label = part(label,2,ic_str_len(label)) }
+    if (hint == 4) { role_only[0] = 1 }
+    if (hint == 2) { role_reference[0] = 1 }
+    if (hint > 1 || ic_byte_index(label,46,0) >= 0) {
+      let id: i32 = role_match(label,count,hint)
+      if (id >= 0) { mark_role(id,hint) }
+      else if (hint == 2 || (hint > 1 && (id == -2 || ic_byte_index(label,46,0) >= 0))) { role_missing[0] = 1 }
+      if (hint > 1 && (id >= 0 || ic_byte_index(label,46,0) >= 0)) { prior = hint }
+    }
+    if (end < pos && byte_at(q,pos-1) == 46) { prior = 0; a = ""; b = ""; c = ""; continue }
+    a = b; b = c; c = token
+  }
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    if (generated_path(paths[id])) { role[id] = 3 }
+    if (role_only[0] && role[id] <= 1) { role[id] = 2; role_reference[0] = 1 }
+    if (role[id] == 4) { role[id] = 1 }
+  }
+}
+role_paths(count: i32,kind: i32) -> void = {
+  put("[")
+  let emitted: i32 = 0
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    if (role[id] == kind) { if (emitted) { put(",") }; quoted(paths[id]); emitted += 1 }
+  }
+  put("]")
+}
+rpc_targets(q: str,count: i32,focused: i32) -> void = {
+  classify_roles(q,count,focused)
+  put(",\"targetRoles\":{\"editableTargets\":"); role_paths(count,1)
+  put(",\"readDependencies\":"); role_paths(count,2)
+  put(",\"excludedTargets\":"); role_paths(count,3)
+  put(",\"hasReferenceCue\":"); boolean(role_reference[0])
+  put(",\"unresolvedReferenceCue\":"); boolean(role_missing[0]); put("}")
+}
+
+// Explicit scope and the current diff can include files outside the ranked
+// results. Reapply task constraints before saving or computing impact.
+plan_roles(task: str,suggest: i32) -> i32 = {
+  if (suggest == 0) { classify_roles(task,0,0) }
+  let selected: i32 = 0
+  for i in 0..file_count[0] {
+    if (role[i] == 4) { role[i] = 1 }
+    if (in_scope[i]) {
+      if (role_only[0] && role[i] != 1 && role[i] != 3) { role[i] = 2; role_reference[0] = 1 }
+      if (role[i] >= 2) { in_scope[i] = 0 }
+      selected += in_scope[i]
+    }
+  }
+  selected
+}
+plan_role_paths(kind: i32,limit: i32) -> void = {
+  put("[")
+  let count: i32 = 0
+  for i in 0..file_count[0] {
+    if (count >= limit) { break }
+    if (role[i] == kind) { if (count) { put(",") }; quoted(paths[i]); count += 1 }
+  }
+  put("]")
+}

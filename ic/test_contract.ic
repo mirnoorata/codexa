@@ -1,0 +1,1226 @@
+// End-to-end regression cases driven by the unmodified InstaCalc SDK.
+// Each command runs the actual executable against a private checkout.
+@use "ic/build_tools.ic"
+@use "ic/calendar.ic"
+byte_at(s: str,i: i32) -> i32 = { ic_str_byte(s,i) }
+@static let response: u8[262144] = {0}
+@static let response_len: i32[1] = {0}
+@static let checkout, capture_file, input_file: str[1] = {""}
+write_text(path: str,s: str) -> i32 = {
+  let buf: u8[4096] = {0}
+  let data: u8[65536] = {0}
+  let n: i32 = ic_str_copy(s,data,65536)
+  ic_write_file(buf,ic_str_copy(path,buf,4096),data,n) != ic_str_len(s)
+}
+cli(command: str) -> void = {
+  add("env"); add("PATH="); add("ic/build/codexa-ic"); add(command); add(checkout[0])
+}
+invoke() -> i32 = {
+  let redirects: i32[3] = {0}
+  let files: u8[12288] = {0}
+  let pos: i32[1] = {0}
+  redirects[0] = 1; redirects[1] = 2; redirects[2] = 2
+  ic_buf_str(files,pos,12288,input_file[0]); pos[0] += 1
+  ic_buf_str(files,pos,12288,capture_file[0]); pos[0] += 1
+  ic_buf_str(files,pos,12288,join(scratch[0],"/stderr")); pos[0] += 1
+  if (invalid[0]) { return 1 }
+  let rc: i32 = ic_proc_run(args,length[0],count[0],redirects,files,pos[0])
+  count[0] = 0; length[0] = 0
+  let buf: u8[4096] = {0}
+  response_len[0] = ic_read_file(buf,ic_str_copy(capture_file[0],buf,4096),response,262144)
+  if (response_len[0] < 0 || response_len[0] == 262144) { return 1 }
+  rc
+}
+contains(text: str) -> i32 = {
+  ic_str_indexof(ic_str_view(response,response_len[0]),text) >= 0
+}
+explain() -> i32 = {
+  cli("explain"); add("--symbol"); add("load"); add("--json")
+  invoke()
+}
+// Metadata, two documents, and a future scalar field. A typed range
+// overrides the packed range. The second document uses unpacked offsets.
+wire_contract() -> i32 = {
+  let data: u8[71] = {10,0,18,39,18,16,10,3,0,1,2,66,4,16,16,24,20,18,1,75,24,1,10,6,97,112,105,46,116,115,26,9,10,1,75,50,4,108,111,97,100,48,2,18,24,10,7,109,97,105,110,46,116,115,18,13,8,0,8,36,8,0,8,40,18,1,75,24,8,40,42}
+  let report: str = join(scratch[0],"/index.scip")
+  let path: u8[4096] = {0}
+  let len: i32 = ic_str_copy(report,path,4096)
+  for i in 0..2 {
+    let n: i32 = 71-i
+    if (ic_write_file(path,len,data,n) != n) { return 147 }
+    cli("static-analysis"); add("--scip-report"); add(report); add("--json")
+    let rc: i32 = invoke()
+    if ((i == 0 && rc) || (i && rc == 0)) { return 148 }
+    if (explain() || contains("\"referenceCount\":1") == 0 || contains("\"positionEncoding\":2") == 0 || contains("\"range\":[0,16,20]") == 0 || contains("\"range\":[0,36,0,40]") == 0) { return 149 }
+  }
+  0
+}
+scip(extra: str) -> i32 = {
+  let report: str = join(scratch[0],"/scip.json")
+  let prefix: str = "{\"documents\":[{\"relativePath\":\"api.ts\",\"occurrences\":[{\"symbol\":\"api/load().\",\"range\":[0,16,20],\"symbolRoles\":1}"
+  let suffix: str = "]},{\"relativePath\":\"main.ts\",\"occurrences\":[{\"symbol\":\"api/load().\",\"range\":[0,36,0,40],\"symbolRoles\":8}]}]}"
+  if (write_text(report,join(join(prefix,extra),suffix))) { return 1 }
+  cli("static-analysis"); add("--scip-report"); add(report); add("--json")
+  invoke()
+}
+memory(action: str) -> void = {
+  cli("session-memory"); add("--session-id"); add("fixture"); add("--json"); add("--action"); add(action)
+}
+fact_contract() -> i32 = {
+  fixture_git("rev-parse"); add("--show-toplevel")
+  if (invoke() || response_len[0] < 2) { return 150 }
+  let root: str = join("",ic_str_view(response,response_len[0]-1))
+  fixture_git("rev-parse"); add("HEAD")
+  if (invoke() || response_len[0] != 41) { return 151 }
+  let dir: str = join(checkout[0],"/.codex/codebase")
+  add("mkdir"); add("-p"); add(dir)
+  if (run()) { return 152 }
+  let filename: str = join(dir,"/facts.ndjson")
+  let stamp: str = ",\"snapshotId\":\"1234567890abcdef\",\"indexedAt\":\"2026-01-01T00:00:00Z\"}\n"
+  let data: str = join(join("{\"type\":\"RepoSnapshot\",\"repoRoot\":\"",root),"\",\"dirtyFiles\":[],\"headCommit\":\"")
+  data = join(join(data,ic_str_view(response,40)),join("\"",stamp))
+  data = join(data,join("{\"type\":\"File\",\"path\":\"api.ts\",\"dirty\":false,\"sizeBytes\":33",stamp))
+  data = join(data,join("{\"type\":\"File\",\"path\":\"api.test.ts\",\"dirty\":false,\"sizeBytes\":34",stamp))
+  data = join(data,join("{\"type\":\"GraphEdge\",\"fromPath\":\"api.test.ts\",\"toPath\":\"api.ts\",\"edgeKind\":\"CALLS\",\"id\":\"0123456789abcdef\",\"weight\":2.5,\"confidence\":\"derived\"",stamp))
+  data = join(data,join("{\"type\":\"ModuleCluster\",\"name\":\"fixture-module\"",stamp))
+  data = join(data,join("{\"type\":\"UsageSite\",\"name\":\"load\",\"path\":\"api.ts\",\"id\":\"fixture-site\",\"text\":\"fixture-excerpt\"",stamp))
+  let search: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"load\",\"responseFormat\":\"detailed\"}}}\n"
+  let map_call: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_map\",\"arguments\":{\"responseFormat\":\"detailed\"}}}\n"
+  let call: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"callers\",\"arguments\":{\"file\":\"api.ts\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(filename,data) || write_text(input_file[0],join(call,join(search,map_call)))) { return 153 }
+  for i in 0..3 {
+    cli("serve"); add("--tools"); add("full")
+    if (i) { add("--use-facts") }
+    if (i == 2 && write_text(filename,join(data,"{}\n"))) { return 154 }
+    let rc: i32 = invoke()
+    if ((i < 2 && rc) || (i == 2 && rc == 0) || contains("0123456789abcdef") != (i == 1)) { return 155 }
+    if (contains("fixture-site") != (i == 1) || contains("fixture-module") != (i == 1)) { return 179 }
+    if (i < 2 && contains("\"commandBudgetMs\":10000") == 0) { return 156 }
+  }
+  0
+}
+fixture_git(cmd: str) -> void = {
+  add("git"); add("-C"); add(checkout[0])
+  add("-c"); add("core.hooksPath=/dev/null"); add("-c"); add("commit.gpgSign=false")
+  add("-c"); add("user.name=Fixture"); add("-c"); add("user.email=test@example.invalid")
+  add(cmd)
+}
+review_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/changes")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 53 }
+  fixture_git("init"); add("-q")
+  if (run() || write_text(join(checkout[0],"/api.ts"),"export function load() {return 1}")) { return 54 }
+  if (write_text(join(checkout[0],"/api.test.ts"),"import {load} from './api'; load()")) { return 55 }
+  fixture_git("add"); add("api.ts"); add("api.test.ts")
+  if (run()) { return 56 }
+  fixture_git("commit"); add("-qm"); add("test: baseline")
+  if (run() || write_text(join(checkout[0],"/api.ts"),"export function load() {return 2}")) { return 57 }
+  fixture_git("commit"); add("-qam"); add("test: edit")
+  if (run()) { return 58 }
+  let inspect: str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"impact\",\"arguments\":{\"file\":\"api.ts\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],inspect)) { return 138 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"dirty\":false") == 0 || contains("\"rank\":3.75,\"riskScore\":2") == 0) { return 139 }
+  if (write_text(join(checkout[0],"/api.ts"),"export function load() {return 3}")) { return 140 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"dirty\":true") == 0 || contains("\"rank\":6.75,\"riskScore\":2") == 0) { return 141 }
+  fixture_git("restore"); add("api.ts")
+  if (run()) { return 142 }
+  let prefix: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"change_review\",\"arguments\":{\"base\":\"HEAD~1\",\"responseFormat\":\"detailed\""
+  let detail: str = ",\"ranTests\":[\"./api.test.ts\"],\"ranCommandReports\":[{\"command\":\"first\",\"exitCode\":1},{\"command\":\"second\",\"exitCode\":0}]}}}\n"
+  if (write_text(input_file[0],join(join(prefix,detail),join(prefix,"}}}\n")))) { return 59 }
+  cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh")
+  if (invoke() || contains("\"coveredTests\":[\"api.test.ts\"]") == 0 || contains("\"failedCommands\":[{\"command\":\"first\",\"exitCode\":1}]") == 0) { return 60 }
+  if (contains("\"missingTests\":[\"api.test.ts\"],\"ranCommands\":[],\"failedCommands\":[]") == 0 || contains("\"trustTier\":\"reported\"") == 0) { return 61 }
+  // This repository deliberately tracks no ignore rule for the journal.
+  let save: str = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"change_plan\",\"arguments\":{\"taskId\":\"gitplan\",\"saveSnapshot\":true,\"files\":[\"api.ts\"],\"diff\":false}}}\n"
+  let post: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"post_edit_review\",\"arguments\":{\"taskId\":\"gitplan\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],save) || post_call(1)) { return 96 }
+  if (write_text(join(checkout[0],"/api.ts"),"export function load() {return 3}") || write_text(input_file[0],post)) { return 97 }
+  for i in 0..2 {
+    if (post_call(1) || contains("\"totalDistinctAttempts\":1") == 0 || contains("\"contentHashes\":{\"api.ts\":") == 0) { return 98 }
+  }
+  fixture_git("restore"); add("api.ts")
+  if (run() || write_text(join(checkout[0],"/.git/info/exclude"),".codex/\n")) { return 99 }
+  let status: i32 = fact_contract()
+  if (status) { return status }
+  // The proof, search and review must describe the same live checkout.
+  // A session is local to this process, and the prior view precedes the write.
+  let lookup: str = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"load\",\"responseFormat\":\"detailed\"}}}\n"
+  let card: str = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"proof_card\",\"arguments\":{\"taskId\":\"gitplan\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],join(join(lookup,card),post))) { return 175 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory"); add("--auto-refresh")
+  if (invoke() || contains("\"freshness\":{\"stale\":false,\"reason\":\"fresh\",\"indexedAt\":") == 0 || contains("\"dirtyFileCount\":0,\"parserErrorCount\":0") == 0) { return 176 }
+  if (contains("\"symbolId\":") == 0 || contains("\"recommendedNextTool\":\"find_context\"") == 0 || contains("\"priorSessionMemory\":{\"sessionId\":\"stdio-") == 0) { return 177 }
+  if (contains(" --task-id 'gitplan' --ran-command") == 0 || contains("codexa policy-init '") == 0) { return 181 }
+  if (contains("\"summaryHash\":") == 0 || contains("\"failureSignalCount\":") == 0 || contains("\"invariantCount\":") == 0 || write_text(input_file[0],"")) { return 178 }
+  let folder: str = join(checkout[0],"/.codex/cache/codexa-tasks")
+  add("mkdir"); add("-p"); add(folder)
+  if (run()) { return 100 }
+  fixture_git("rev-parse"); add("HEAD~1")
+  if (invoke() || response_len[0] != 41) { return 101 }
+  let before: str = "{\"schemaVersion\":1,\"taskId\":\"legacy\",\"createdAt\":\"fixture\",\"changeType\":\"api\",\"plannedFiles\":[\"api.ts\"],\"plannedTests\":[],\"plannedEditTargets\":[],\"requiredWorkflowChecks\":[],\"requiredDependencyChecks\":[],\"snapshotFreshness\":{},\"input\":{},\"focusFiles\":[],\"recipes\":[],\"gaps\":[],\"warnings\":[],\"dirtyBaseline\":{\"headCommit\":\""
+  let tail: str = "\",\"dirtyFiles\":[],\"dirtyFileHashes\":{},\"changedEntries\":[],\"indexedAt\":\"fixture\"}}"
+  let data: str = join(join(before,ic_str_view(response,40)),tail)
+  if (write_text(join(folder,"/legacy.json"),data) || write_text(join(folder,"/alias.json"),data)) { return 102 }
+  cli("review"); add("--base"); add("HEAD~1"); add("--json"); add("--task-id"); add("legacy")
+  if (invoke() || contains("\"outsidePlan\":0") == 0) { return 103 }
+  cli("review"); add("--base"); add("HEAD~1"); add("--json"); add("--task-id"); add("alias")
+  if (invoke() == 0) { return 104 }
+  0
+}
+fallback_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/fallback")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 143 }
+  for j in 0..24 {
+    let digits: u8[32] = {0}
+    let pos: i32[1] = {0}
+    ic_buf_i64(digits,pos,32,j)
+    let file: str = join(join(checkout[0],"/module"),ic_str_view(digits,pos[0]))
+    if (write_text(join(file,".ts"),"// word split")) { return 144 }
+  }
+  cli("search"); add("--query"); add("wordSplit"); add("--json")
+  if (invoke() || contains("// word split") == 0) { return 145 }
+  if (write_text(join(checkout[0],"/zzz.ts"),"const wordSplit=1")) { return 146 }
+  cli("search"); add("--query"); add("wordSplit"); add("--json")
+  if (invoke() || contains("// word split") || contains("const wordSplit=1") == 0) { return 147 }
+  0
+}
+observation_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/observations")
+  add("mkdir"); add(checkout[0])
+  if (run() || write_text(join(checkout[0],"/api.ts"),"export function load(){return 1}")) { return 216 }
+  if (write_text(join(checkout[0],"/main.ts"),"import { load } from './api'; load();")) { return 217 }
+  cli("session-start"); add("--auto-refresh")
+  if (invoke()) { return 218 }
+  let change_plan: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"change_plan\",\"arguments\":{\"files\":[\"api.ts\"],\"taskId\":\"demo\",\"saveSnapshot\":true,\"responseFormat\":\"detailed\"}}}\n"
+  let session_context: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"session_context\",\"arguments\":{\"task\":\"load\",\"responseFormat\":\"detailed\"}}}\n"
+  let task_brief: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"task_brief\",\"arguments\":{\"task\":\"load\",\"responseFormat\":\"detailed\"}}}\n"
+  let post_edit_review: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"post_edit_review\",\"arguments\":{\"taskId\":\"demo\",\"responseFormat\":\"detailed\"}}}\n"
+  let proof_card: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"proof_card\",\"arguments\":{\"files\":[\"api.ts\"],\"responseFormat\":\"detailed\"}}}\n"
+  let session_memory: str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"session_memory\",\"arguments\":{\"action\":\"read\",\"responseFormat\":\"detailed\"}}}\n"
+  let symbol_context: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"load\",\"responseFormat\":\"detailed\"}}}\n"
+  let repo_map: str = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_map\",\"arguments\":{\"responseFormat\":\"detailed\"}}}\n"
+  let plan: str = join(join(change_plan,session_context),task_brief)
+  let review: str = join(post_edit_review,join(proof_card,proof_card))
+  if (write_text(input_file[0],join(join(plan,review),session_memory))) { return 219 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory"); add("--allow-snapshots"); add("--allow-view-topics")
+  if (invoke() || contains("\"isError\":true") || contains("\"total\":11") == 0 || contains("\"revision\":5") == 0 || contains("\"revision\":6")) { return 220 }
+  if (contains("Codexa session memory (read)") == 0 || contains("- verification: proof_card") == 0) { return 225 }
+  if (contains("\"source\":\"mcp-tool\"") == 0 || contains("\"topics\":[\"load\"]") == 0 || contains("\"kind\":\"next_read\"") == 0 || contains("\"kind\":\"verification\"") == 0) { return 221 }
+  if (contains("\"persistenceScope\":\"attempt-summary\"") == 0 || contains("\"outcomeId\":") == 0 || contains("\"changedFileCount\":") == 0) { return 222 }
+  if (write_text(input_file[0],join(symbol_context,repo_map))) { return 223 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"type\":\"UsageSite\"") == 0 || contains("\"type\":\"ImportEdge\"") == 0 || contains("\"type\":\"ModuleCluster\"") == 0) { return 224 }
+  0
+}
+// Exercise the real graph producer, the live reader and the pinned reader.
+// A same-name method in another class and a shadowing callback are decoys.
+members_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/members")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 180 }
+  let api: str = "export class A { send() { this.log() } log() {} static open() {} }\nexport class B { send() {} }\nexport interface Port { send(): void; idle(): void; }\nexport function make(): Port { return new A() }\n"
+  let use: str = "import { A as First, B, make, type Port } from './api';\nfunction go(port: Port) {\n const a = new First(); const b = new B();\n const run: () => void = () => a.send();\n b.send(); port?.send(); run();\n [1].map(a => a.send());\n}\nconst live = make(); live.send();\nfunction wrong(a: unknown) { a.send() }\nFirst.open(); First.send();\nfunction invalid(a: First) { a.open() }\nfunction first(){ const local = () => 1; return local() }\nfunction second(){ const local = () => 2; return local() }\n"
+  if (write_text(join(checkout[0],"/bridge.ts"),"export { make } from './api';")) { return 197 }
+  if (write_text(join(checkout[0],"/api.test.ts"),"import { vi } from 'vitest'; import './bridge'; vi.mock('./callbacks'); function shadow(vi: any){ vi.mock('./use') }")) { return 197 }
+  if (write_text(join(checkout[0],"/base.ts"),"interface Left {} interface Right {} interface Both extends Left, Right {} interface Bound {} function test<T extends Bound>(x: T) {}")) { return 197 }
+  let callbacks: str = "function dispatch(cb: () => void) { cb() }\nfunction setup() { const notify = () => 1; dispatch(notify) }\nfunction format() { return 1 }\nconst opts = { ...(ok ? { label: format() } : {}) }\nfunction both(cb: () => void) { cb() }\nfunction left() {} function right() {} both(left); both(right);\n"
+  let fields: str = "interface Options { f: () => void }\nfunction fire({f}: Options){ f() }\nfunction notifyUser(opts: Options){ const {f: send} = opts; send() }\nfunction start(){const report = () => 1; const opts: Options = {f: report}; fire(opts); const ready = () => 2; notifyUser({f: ready}) }\nfunction hidden() {} function test(){ const opts = {f: hidden, ...more}; fire(opts); fire({f: hidden, f: null}) }\n"
+  if (write_text(join(checkout[0],"/callbacks.ts"),join(callbacks,fields))) { return 181 }
+  if (write_text(join(checkout[0],"/api.ts"),api) || write_text(join(checkout[0],"/use.ts"),use)) { return 181 }
+  if (write_text(join(checkout[0],"/package.json"),"{\"scripts\":{\"check:all\":\"echo private-command\",\"test:api\":\"echo private-command\"}}") || write_text(join(checkout[0],"/tsconfig.json"),"{}")) { return 182 }
+  let routes: str = "fetch('/read?token=private-query'); fetch(\n  '/write/', { headers: make(), method: 'POST' })\nconst unused = '/unrelated'; api<Result>('/list'); client.delete('/items')\n"
+  if (write_text(join(checkout[0],"/routes.ts"),routes)) { return 202 }
+  if (write_text(join(checkout[0],"/readme.md"),"## [Module](api.ts#entry)\n") || write_text(join(checkout[0],"/tool.py"),"VALUE = 1\nclass Tool:\n    def run(self):\n        return VALUE\n")) { return 183 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 184 }
+  add("cat"); add(join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson"))
+  if (invoke() || contains("npm script check:all") == 0 || contains("private-command") || contains("typescript project root") == 0 || contains("readme.md#module") == 0 || contains("Tool.run") == 0 || contains("\"name\":\"VALUE\"") == 0) { return 185 }
+  if (contains("GET /read") == 0 || contains("POST /write") == 0 || contains("GET /write") || contains("POST /read") || contains("private-query") || contains("/unrelated") || contains("ANY /api/list") == 0 || contains("DELETE /items") == 0) { return 203 }
+  if (contains("test-command: npm script test:api") == 0 || contains("placeholder.no-op-body:") == 0) { return 201 }
+  if (contains("test name and import path to api.ts") == 0 || contains("mocks callbacks.ts") == 0 || contains("mocks use.ts")) { return 198 }
+  if (contains("extends Right") == 0 || contains("extends Bound") || contains("reference npm script check:all") == 0 || contains("reference Module") == 0) { return 199 }
+  if (contains("call report") == 0 || contains("call ready") == 0 || contains("call hidden")) { return 196 }
+  if (contains("call notify") == 0 || contains("call format") == 0 || contains("call left") || contains("call right")) { return 191 }
+  if (contains("call A.open") == 0 || contains("call local") == 0) { return 186 }
+  if (contains("call A.log") == 0 || contains("call B.send") == 0 || contains("call Port.send") == 0 || contains("Port.idle") || contains("call run") == 0 || contains("imports * from ./api.ts") == 0) { return 186 }
+  cli("explain"); add("--symbol"); add("A.send"); add("--json")
+  if (invoke() || contains("\"qualifiedName\":\"A.send\"") == 0 || contains("\"line\":1") == 0 || contains("\"startLine\":4") == 0 || contains("\"startLine\":6") || contains("\"startLine\":9") || contains("\"startLine\":10")) { return 187 }
+  let req: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"Port.send\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],req)) { return 188 }
+  for pinned in 0..2 {
+    cli("serve"); add("--tools=full")
+    if (pinned) { add("--use-graph") }
+    if (invoke() || contains("call Port.send") == 0 || contains("call B.send") || contains("call A.send") || contains("\"startLine\":5") == 0 || contains("\"startLine\":8") == 0) { return 190 }
+  }
+  0
+}
+// A guarded branch, a callback and its later invocation have distinct
+// ranges. Neither an ambiguous union nor a reassignment selects an owner.
+dispatch_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/dispatch")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 204 }
+  if (write_text(join(checkout[0],"/api.ts"),"export class Base<T> { save(){} static open(){} }\nexport class Alpha extends Base<number> { readonly kind = 'a'; send(){} }\nexport class Beta extends Base<number> { readonly kind = 'b'; send(){} }\nexport class Child extends Alpha { send() { super.send() } }\nexport type Choice = Alpha | Beta | undefined\nexport function choose(k:'a'): Alpha\nexport function choose(k:'b'): Beta\nexport function choose(k:string): Alpha | Beta { return k==='a'?new Alpha():new Beta() }\nexport function build(){ return new Alpha() }\nexport class Maker {\n make(k:string, v:number): Alpha;\n make(k:string, v:boolean): Beta;\n make(k:string, v:number|boolean): Alpha|Beta { return typeof v==='number'?new Alpha():new Beta() }\n}\n")) { return 205 }
+  if (write_text(join(checkout[0],"/barrel.ts"),"export {Alpha as First, Beta, Child, Maker, type Choice, choose, build} from './api.js'\n")) { return 205 }
+  if (write_text(join(checkout[0],"/use.ts"),"import {First, Beta, Child, Maker, type Choice, choose, build} from './barrel.js'\nconst a = new First()\nconst key = 'send' as const\na[key]()\nconst alias = a\nalias.send()\nconst later = a.send.bind(a)\nlater()\nconst actual: First = new Child()\nactual.send()\nfunction run(x: First | Beta) {\n if (x instanceof Beta) { x.send() }\n else { x.send() }\n x.send()\n x.save()\n}\nfunction route(x: Choice) {\n if (x?.kind === 'a') { x.send() }\n x?.send()\n}\nconst one = choose('a')\none.send()\nchoose('b').send()\nbuild().send()\nFirst.open()\nconst maker = new Maker()\nconst two = maker.make('k', 1)\ntwo.send()\nmaker.make('k', true).send()\nlet mutable = new First()\nmutable = new Beta()\nmutable.send()\nfunction shadow(a: unknown) { a.send() }\nfunction child(a: First | Beta) { if (a instanceof Child) { a.send() } }\nimport type {First as OnlyType} from './barrel.js'\nfunction noValue() { return new OnlyType() }\nnoValue().send()\nclass Invalid extends OnlyType {}\nnew Invalid().send()\n")) { return 205 }
+  if (write_text(join(checkout[0],"/ambiguous.ts"),"class Trap { wrong(){} }\nclass Other { wrong(){} }\ntype Cycle = Loop | Trap\ntype Loop = Cycle\nfunction cycle(x:Cycle){ x.wrong() }\nfunction ambiguous(x:Trap|Other){ x.wrong() }\nconst tricky = new Trap() && new Other()\ntricky.wrong()\nfunction mixed(k:string): Trap;\nfunction mixed(k:string): Other;\nfunction mixed(k:string): Trap|Other {return new Trap()}\nmixed('a').wrong()\nfunction invalid(k:string) { const x = new Trap(); x[k]() }\nclass Field extends Trap { wrong = () => 1 }\nnew Field().wrong()\n")) { return 205 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 206 }
+  add("cat"); add(join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson"))
+  if (invoke() || contains("call Base.save") == 0 || contains("call Base.open") == 0 || contains("call Child.send") == 0 || contains("call Maker.make") == 0 || contains("call Trap.wrong") || contains("call Other.wrong")) { return 207 }
+  cli("explain"); add("--symbol"); add("Beta.send"); add("--json")
+  if (invoke() || contains("\"startLine\":12,") == 0 || contains("\"startLine\":23,") == 0 || contains("\"startLine\":29,") == 0 || contains("\"startLine\":13,") || contains("\"startLine\":14,") || contains("\"startLine\":18,") || contains("\"startLine\":19,") || contains("\"startLine\":28,") || contains("\"startLine\":32,") == 0) { return 208 }
+  let req: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"Alpha.send\",\"limit\":50,\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],req)) { return 209 }
+  for pinned in 0..2 {
+    cli("serve"); add("--tools=full")
+    if (pinned) { add("--use-graph") }
+    if (invoke() || contains("call Alpha.send") == 0 || contains("reference Alpha.send") == 0) { return 210 }
+    if (contains("\"startLine\":4,") == 0 || contains("\"startLine\":6,") == 0 || contains("\"startLine\":7,") == 0 || contains("\"startLine\":8,") == 0 || contains("\"startLine\":13,") == 0) { return 211 }
+    if (contains("\"startLine\":18,") == 0 || contains("\"startLine\":22,") == 0 || contains("\"startLine\":24,") == 0 || contains("\"startLine\":28,") == 0) { return 212 }
+    if (contains("\"startLine\":10,") || contains("\"startLine\":12,") || contains("\"startLine\":14,") || contains("\"startLine\":19,") || contains("\"startLine\":23,") || contains("\"startLine\":29,") || contains("\"startLine\":32,") || contains("\"startLine\":33,") || contains("\"startLine\":34,") || contains("\"startLine\":37,") || contains("\"startLine\":39,")) { return 213 }
+  }
+  0
+}
+// Branch direction, overload argument kind and early exits must agree.
+// An unbraced enclosing if can bypass a return and cannot narrow the union.
+guard_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/guards")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 214 }
+  let api: str = "export class Local { readonly kind = 'on-disk'; run(){} }\nexport class Remote { readonly kind = 'remote'; run(){} }\nexport function pick(k:true): Local;\nexport function pick(k:false): Remote;\nexport function pick(k:'true'): Remote;\nexport function pick(k:boolean|string): Local|Remote { return k===true ? new Local() : new Remote() }\n"
+  let consumer: str = "import {Local,Remote,pick} from './api.js'\nfunction task(x:Local|Remote){\n if (x.kind !== 'on-disk') { x.run() }\n else { x.run() }\n if (!(x instanceof Remote)) { x.run() }\n if (x.kind !== 'on-disk') return;\n x.run()\n}\npick(true).run()\npick('true').run()\npick(false).run()\nfunction bypass(x:Local|Remote,enabled:boolean){\n if (enabled) if (x instanceof Local) return;\n x.run()\n}\nfunction optional(x:Local|Remote|undefined){\n if (x?.kind !== 'on-disk') { return; }\n x.run()\n}\n"
+  if (write_text(join(checkout[0],"/api.ts"),api) || write_text(join(checkout[0],"/use.ts"),consumer)) { return 215 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 216 }
+  for local in 0..2 {
+    cli("explain"); add("--symbol"); add(local ? "Local.run" : "Remote.run"); add("--json")
+    if (invoke() || contains("\"startLine\":14,")) { return 217 }
+    if (contains("\"startLine\":4,") != local || contains("\"startLine\":5,") != local || contains("\"startLine\":7,") != local || contains("\"startLine\":9,") != local || contains("\"startLine\":18,") != local) { return 218 }
+    if (contains("\"startLine\":3,") == local || contains("\"startLine\":10,") == local || contains("\"startLine\":11,") == local) { return 219 }
+  }
+  0
+}
+// Validate both ends of saved callbacks, as well as changes to a binding
+// versus changes to the object it points to.
+inference_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/inference")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 220 }
+  let api: str = "export class Left { readonly kind=\"left\"; send(){return 1} }\nexport class Right { readonly kind=\"right\"; send(){return 2} }\nexport function echo<T>(value:T):T { return value }\nexport function second<X,Y>(x:X,y:Y):Y { return y; }\nexport const pass = <T>(x:T) => x\nexport function preserve<T extends Left>(value:T):T {return value}\nexport class Relay { echo<T>(value:T):T { return value } }\nexport async function later<T>(value:T):Promise<T> {return value}\nexport class Box<T> { constructor(private readonly item:T){} read():T {return this.item} }\n"
+  let consumer: str = "import {Left,Right,echo,second,pass,preserve,Relay,later,Box} from './base.js'\nconst left = new Left()\necho(left).send()\necho(new Right()).send()\nconst value = echo<Left>(left)\nvalue.send()\nconst nested = echo(echo(new Right()))\nnested.send()\nsecond(left,new Right()).send()\npass(left).send()\npreserve(left).send()\nconst relay = new Relay()\nrelay.echo(left).send()\nconst wrapped = relay.echo(new Right())\nwrapped.send()\nasync function after(){const l = await later(left); l.send()}\nfunction constrained<T extends Left>(v:T){ v.send() }\nlet mutable:Left|Right = new Left()\nconst copy = mutable\nconst saved = mutable.send.bind(mutable)\nmutable = new Right()\nmutable.send()\ncopy.send()\nsaved()\nlet mode:Left|Right\nmode = new Right()\nmode.send()\nconst key = \"send\"\nmode[key]()\nmode?.[key]?.()\nleft.send.call(left)\nleft.send.apply(left,[])\nconst {send: delegated} = left\ndelegated()\nconst box = new Box(left)\nbox.read().send()\nconst unboxed = box.read()\nunboxed.send()\nfunction generic(box:Box<Right>){box.read().send()}\nfunction delayed(flag:boolean){\n let tmp:Left|undefined;\n if (flag) { tmp = new Left(); }\n if (!tmp) return;\n tmp.send()\n}\nlet original:Left|Right = new Right()\nconst through = echo(original)\noriginal = new Left()\nthrough.send()\nconst {send} = new Right()\nsend()\nconst shared = new Right()\nconst alias = echo(shared)\nshared.send = ()=>3\nalias.send()\necho(shared).send()\nlet unsure:Left|Right = new Left()\nif(Math.random()) unsure = new Right()\nunsure.send()\nconst gone = new Left()\ndelete gone.send\ngone.send()\nfunction ambiguous(x: Left|Right){echo(x).send()}\nlater(left).send()\nlet conditional:Left|Right = new Left()\nconditional &&= new Right()\nconditional.send()\nconst replace = new Right()\nreplace['send'] = ()=>0\nreplace.send()\nconst other = new Left()\nconst sameObject = other\nsameObject.send = ()=>3\nother.send()\nfunction run(cb:()=>number){cb()}\nfunction work(){return 1}\nrun(work)\nfunction change(cb:()=>number){cb = ()=>0;cb()}\nchange(work)\nclass T { send(){} }\nfunction unknown<T>(x:T){x.send()}\nfunction ambiguousResult<T>(x:T,y:T):T{return Math.random()?x:y}\nambiguousResult(left,new Right()).send()\nconst read = new Box(left).read()\nread.send()\nclass Empty {}\nlet conflict = new Right()\nconflict = new Empty()\nconflict.send()\nlet originalBox:Left|Right = new Left()\nconst boxCopy = new Box(originalBox)\noriginalBox = new Right()\nboxCopy.read().send()\n"
+  if (write_text(join(checkout[0],"/base.ts"),api) || write_text(join(checkout[0],"/use.ts"),consumer)) { return 221 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 222 }
+  add("cat"); add(join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson"))
+  if (invoke() || contains("\"viaBinding\":{\"name\":\"cb\",\"range\":{\"startLine\":75,") == 0 || contains("\"viaBinding\":{\"name\":\"cb\",\"range\":{\"startLine\":78,")) { return 223 }
+  if (contains("call T.send")) { return 230 }
+  for left in 0..2 {
+    cli("explain"); add("--symbol"); add(left ? "Left.send" : "Right.send"); add("--limit"); add("50"); add("--json")
+    if (invoke()) { return 224 }
+    if (contains("\"startLine\":85,") != left || contains("\"startLine\":89,") || contains("\"startLine\":93,") != left) { return 231 }
+    if (contains("\"startLine\":3,") != left || contains("\"startLine\":6,") != left || contains("\"startLine\":10,") != left || contains("\"startLine\":11,") != left || contains("\"startLine\":13,") != left) { return 225 }
+    if (contains("\"startLine\":16,") != left || contains("\"startLine\":17,") != left || contains("\"startLine\":20,") != left || contains("\"startLine\":23,") != left || contains("\"startLine\":24,") != left) { return 225 }
+    if (contains("\"startLine\":31,") != left || contains("\"startLine\":32,") != left || contains("\"startLine\":33,") != left || contains("\"startLine\":34,") != left || contains("\"startLine\":36,") != left) { return 225 }
+    if (contains("\"startLine\":38,") != left || contains("\"startLine\":44,") != left) { return 225 }
+    if (contains("\"startLine\":4,") == left || contains("\"startLine\":8,") == left || contains("\"startLine\":9,") == left || contains("\"startLine\":15,") == left || contains("\"startLine\":22,") == left) { return 226 }
+    if (contains("\"startLine\":27,") == left || contains("\"startLine\":29,") == left || contains("\"startLine\":30,") == left || contains("\"startLine\":39,") == left || contains("\"startLine\":49,") == left) { return 226 }
+    if (contains("\"startLine\":50,") == left || contains("\"startLine\":51,") == left) { return 226 }
+    if (contains("\"startLine\":55,") || contains("\"startLine\":56,") || contains("\"startLine\":59,") || contains("\"startLine\":62,") || contains("\"startLine\":63,")) { return 227 }
+    if (contains("\"startLine\":64,") || contains("\"startLine\":67,") || contains("\"startLine\":70,") || contains("\"startLine\":74,")) { return 227 }
+  }
+  let req: str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"Left.send\",\"limit\":50,\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],req)) { return 228 }
+  for pinned in 0..2 {
+    cli("serve"); add("--tools=full")
+    if (pinned) { add("--use-graph") }
+    if (invoke() || contains("\"viaBinding\":{\"name\":\"saved\",\"range\":{\"startLine\":20,") == 0 || contains("\"viaBinding\":{\"name\":\"delegated\",\"range\":{\"startLine\":33,") == 0) { return 229 }
+  }
+  0
+}
+graph_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/native-graph")
+  add("mkdir"); add(checkout[0])
+  let api: str = join(checkout[0],"/api.ts")
+  let consumer: str = join(checkout[0],"/use.ts")
+  if (run() || write_text(api,"export function load(){return 1}")) { return 157 }
+  if (write_text(consumer,"import * as api from './api'; const key='load' as const; const fn: (typeof api)['load']=api[key]; fn(); function blocked(key:string){api[key]()}")) { return 158 }
+  cli("explain"); add("--symbol"); add("load"); add("--json")
+  if (invoke() || contains("\"edgeKind\":\"CALLS\"") == 0 || contains("\"fromPath\":\"use.ts\"") == 0) { return 159 }
+  cli("index"); add("--graph"); add("--json")
+  if (invoke() || contains("@graph.ndjson") == 0) { return 160 }
+  let call: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"callers\",\"arguments\":{\"file\":\"api.ts\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],call)) { return 161 }
+  cli("serve"); add("--tools=full"); add("--use-graph")
+  if (invoke() || contains("instacalc:graph") == 0 || contains("CALLS") == 0) { return 162 }
+  if (write_text(api,"export function load(){return 2}")) { return 163 }
+  cli("serve"); add("--use-graph")
+  if (invoke() == 0 || write_text(api,"export function load(){return 1}")) { return 164 }
+  if (write_text(join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson"),"{}\n")) { return 165 }
+  cli("serve"); add("--use-graph")
+  if (invoke() == 0 || write_text(input_file[0],"")) { return 166 }
+  let barrel: str = join(checkout[0],"/index.ts")
+  if (write_text(api,"export interface Item { id: number }") || write_text(barrel,"export * from './api';")) { return 168 }
+  if (write_text(consumer,"import type {Item} from './index'; function render(item: Item){ return item.id }")) { return 169 }
+  cli("index"); add("--graph")
+  if (invoke() || write_text(input_file[0],call)) { return 170 }
+  cli("serve"); add("--tools=full"); add("--use-graph")
+  if (invoke() || contains("type_reference Item") == 0 || contains("call Item")) { return 171 }
+  if (write_text(join(checkout[0],"/api.test.ts"),"import './api';")) { return 172 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 173 }
+  cli("serve"); add("--tools=full"); add("--use-graph")
+  if (invoke() || contains("TEST_COVERS_WORKFLOW") == 0 || contains("TESTS") == 0 || write_text(input_file[0],"")) { return 174 }
+  0
+}
+impact_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/impact")
+  add("mkdir"); add(checkout[0])
+  if (run() || write_text(join(checkout[0],"/api.ts"),"export const x=1")) { return 70 }
+  for j in 0..12 {
+    let num: u8[32] = {0}
+    let pos: i32[1] = {0}
+    ic_buf_i64(num,pos,32,j)
+    let path: str = join(join(checkout[0],"/file"),ic_str_view(num,pos[0]))
+    if (write_text(join(path,j < 4 ? ".test.ts" : ".ts"),"import {x} from './api'")) { return 71 }
+  }
+  let req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"impact\",\"arguments\":{\"file\":\"api.ts\",\"responseFormat\":\"detailed\",\"changeType\":\"style\""
+  if (write_text(input_file[0],join(req,"}}}\n"))) { return 72 }
+  cli("serve"); add("--tools=full")
+  if (invoke() || contains("13 affected files. Read 8 first.") == 0 || contains("\"collapsed\":[{\"file\":") == 0 || contains("\"readFirstFiles\":[\"api.ts\",\"file") == 0) { return 73 }
+  if (write_text(input_file[0],join(req,",\"limit\":1}}}\n"))) { return 74 }
+  cli("serve"); add("--tools=full")
+  if (invoke() || contains("11 omitted by limit.") == 0 || contains(".test.ts\"]") == 0 || contains("\"collapsed\":[]") == 0) { return 75 }
+  0
+}
+cli_contract() -> i32 = {
+  cli("search"); add("--help")
+  if (invoke() || contains("--pattern VALUE...") == 0 || contains("--semantic-provider VALUE") == 0 || contains("--allow-memory")) { return 62 }
+  cli("search"); add("--auto-refresh"); add("--query=one"); add("--query"); add("two")
+  if (invoke() == 0) { return 63 }
+  cli("search"); add("--auto-refresh"); add("--query=")
+  if (invoke() == 0) { return 64 }
+  cli("brief"); add("--auto-refresh"); add("--task=check"); add("--no-snippets"); add("--snippets")
+  if (invoke() == 0) { return 65 }
+  cli("serve"); add("--auto-refresh"); add("--port=invalid")
+  if (invoke() == 0 || exists(join(checkout[0],"/.codex"))) { return 66 }
+  cli("github-release"); add("--dry-run"); add("--push"); add("--no-push")
+  if (invoke() == 0) { return 67 }
+  if (write_text(join(checkout[0],"/api.ts"),"// --help\n")) { return 68 }
+  cli("search"); add("--query=--help"); add("--exact"); add("--json")
+  if (invoke() || contains("\"occurrences\":1") == 0) { return 69 }
+  if (write_text(join(checkout[0],"/api.ic"),"example();\n/// repeated example\nexample();\n  example() -> i32 = { 12 }\n")) { return 76 }
+  cli("search"); add("--query=example"); add("--exact"); add("--json")
+  if (invoke() || contains("\"line\":4,\"byteColumn\":3,\"occurrences\":4,\"declaration\":true") == 0) { return 77 }
+  0
+}
+module_contract(cfg: str,consumer: str,left: str) -> i32 = {
+  let generated: str = join(checkout[0],"/generated")
+  add("mkdir"); add(generated)
+  if (run() || write_text(join(generated,"/types.native.ts"),"export function produce() {}")) { return 80 }
+  if (write_text(left,"{\"compilerOptions\":{\"rootDirs\":[\".\",\"generated\"],\"moduleSuffixes\":[\".native\",\"\"]}}") || write_text(cfg,"{\"extends\":\"./left\"}")) { return 81 }
+  if (write_text(consumer,"import {produce} from './types.js'; produce()")) { return 82 }
+  cli("explain"); add("--symbol"); add("produce"); add("--json")
+  if (invoke() || contains("\"edgeKind\":\"CALLS\"") == 0) { return 83 }
+  cli("impact"); add("--file"); add("generated/types.native.ts"); add("--json")
+  if (invoke() || contains("\"path\":\"main.ts\"") == 0) { return 84 }
+  if (write_text(cfg,"{\"extends\":\"./left\",\"compilerOptions\":{\"moduleSuffixes\":[\"\"]}}")) { return 85 }
+  cli("impact"); add("--file"); add("generated/types.native.ts"); add("--json")
+  if (invoke() || contains("\"path\":\"main.ts\"") || write_text(cfg,"{}")) { return 86 }
+  let pkg: str = join(checkout[0],"/package.json")
+  let rules: str = "{\"name\":\"@fixture/local\",\"type\":\"module\",\"imports\":{\"#api\":{\"import\":\"./api.js\",\"require\":\"./other.js\"}},\"exports\":{\"./blocked\":null,\"./*\":\"./*.js\"}}"
+  if (write_text(pkg,rules) || write_text(consumer,"import {load} from '#api'; load()")) { return 100 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") == 0) { return 101 }
+  if (write_text(consumer,"const api = require('@fixture/local/api'); api.load()")) { return 102 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") == 0) { return 103 }
+  let blocked: str = join(checkout[0],"/blocked.ts")
+  if (write_text(blocked,"export function hidden() {}") || write_text(consumer,"import {hidden} from '@fixture/local/blocked'; hidden()")) { return 104 }
+  cli("impact"); add("--file"); add("blocked.ts"); add("--json")
+  if (invoke() || contains("\"path\":\"main.ts\"")) { return 105 }
+  if (write_text(pkg,"{\"imports\":{\"#api\":\"./generated/../api.js\"}}") || write_text(consumer,"import {load} from '#api'; load()")) { return 106 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") || write_text(pkg,"{}")) { return 107 }
+  0
+}
+post_call(write: i32) -> i32 = {
+  cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh")
+  if (write) { add("--allow-snapshots") }
+  invoke()
+}
+retrieval_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/retrieval")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 192 }
+  fixture_git("init"); add("-q")
+  if (run()) { return 193 }
+  let source: str = join(checkout[0],"/source.ts")
+  let other: str = join(checkout[0],"/other.ts")
+  let main: str = join(checkout[0],"/app.ts")
+  if (write_text(source,"export function lookup() {return 21}\n")) { return 194 }
+  if (write_text(other,"import {lookup} from \"./source\"; export function reader() { return String(lookup()) }\n")) { return 195 }
+  if (write_text(main,"import {reader} from \"./other\"; reader();\n")) { return 196 }
+  fixture_git("add"); add("source.ts"); add("other.ts"); add("app.ts")
+  if (run()) { return 197 }
+  fixture_git("commit"); add("-qm"); add("test: retrieval")
+  if (run()) { return 198 }
+  let search: str = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"lookup\",\"responseFormat\":\"detailed\"}},\"id\":9}\n"
+  let brief: str = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"task_brief\",\"arguments\":{\"task\":\"lookup\",\"responseFormat\":\"detailed\"}},\"id\":10}\n"
+  let workflow_request: str = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"workflow_path\",\"arguments\":{\"file\":\"source.ts\",\"responseFormat\":\"detailed\"}},\"id\":11}\n"
+  if (write_text(input_file[0],join(join(search,brief),workflow_request))) { return 199 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"bm25\":") == 0 || contains("\"lanes\":[\"symbol\",\"bm25\",\"graph\"]") == 0 || contains("\"isError\":true")) { return 200 }
+  if (contains("\"files\":[\"app.ts\",\"other.ts\",\"source.ts\"]") == 0 || contains("\"rawExactFileCount\":2") == 0 || contains("\"matchCount\":3") == 0) { return 201 }
+  if (contains("\"clusterKind\":\"path\"") == 0 || contains("graph importer of other.ts") == 0 || contains("\"reasons\":[\"matched lookup\"]") == 0) { return 202 }
+  if (contains("\"compacted\":true") == 0 || contains("\"detailRequired\":false") == 0) { return 206 }
+  if (contains("\"rankReasons\":{\"centrality\":") == 0 || contains("\"usageCount\":") == 0) { return 207 }
+  if (contains("exact file/path source") == 0 || contains("\"lanes\":[\"exact\",") == 0) { return 205 }
+  if (contains("\"targetSymbolId\":") == 0 || contains("\"text\":\"String(lookup())\"") == 0) { return 208 }
+  // A same-size edit invalidates the graph and its confidence.
+  if (write_text(other,"import {loskup} from \"./source\"; export function reader() { return String(loskup()) }\n")) { return 203 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"bm25\":") || contains("\"rawExactFileCount\":1") == 0 || contains("\"isError\":true")) { return 204 }
+  if (contains("\"clusterGroups\":[{\"name\":\"root\",\"type\":\"ModuleCluster\",\"clusterKind\":\"path\",\"confidence\":\"heuristic\",\"score\":0,\"files\":[\"source.ts\"]") == 0) { return 209 }
+  write_text(input_file[0],"")
+}
+delivery_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/delivery")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 183 }
+  let api: str = join(checkout[0],"/lib.ts")
+  let reader: str = join(checkout[0],"/reader.ts")
+  let brief: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"task_brief\",\"arguments\":{\"task\":\"lookup\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(api,"export function lookup() {return 0}") || write_text(reader,"import {lookup} from './lib'; log.info(lookup());") || write_text(input_file[0],join(brief,brief))) { return 188 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("symbol exact lookup") == 0 || contains("usage token log.info") == 0 || contains("calls lib.ts via graph depth 1") == 0) { return 189 }
+  if (write_text(reader,"import {lookup} from './lib'; log./*hidden*/info(lookup());")) { return 190 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("usage token log./*hidden*/info")) { return 191 }
+  let line: u8[512] = {0}
+  let pos: i32[1] = {0}
+  ic_buf_str(line,pos,512,"export function getToken() {return \"")
+  for i in 0..40 { ic_buf_str(line,pos,512,"0123456789") }
+  ic_buf_str(line,pos,512,"\";}\n")
+  let text: str = ic_str_view(line,pos[0])
+  let digits: u8[32] = {0}
+  for i in 0..50 {
+    pos[0] = 0; ic_buf_i64(digits,pos,32,i)
+    let path: str = join(join(checkout[0],"/file"),join(ic_str_view(digits,pos[0]),".ts"))
+    if (write_text(path,text)) { return 184 }
+  }
+  let search: str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"getToken\",\"limit\":50,\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],search)) { return 185 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"type\":\"resource_link\"") == 0 || contains("\"resultTruncated\":true") == 0 || contains("\"maxResultBytes\":65536") == 0) { return 186 }
+  if (contains("\"effectiveFormat\":\"detailed\"") == 0 || contains("\"file49.ts\"") == 0 || write_text(input_file[0],"")) { return 187 }
+  0
+}
+attempt_contract(revise: str) -> i32 = {
+  let post: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"post_edit_review\",\"arguments\":{\"taskId\":\"same\",\"responseFormat\":\"detailed\"}}}\n"
+  let history: str = join(checkout[0],"/.codex/cache/codexa-ic/@loop-same")
+  if (write_text(input_file[0],post) || post_call(1) || contains("\"attemptsSincePlan\":1") == 0) { return 87 }
+  if (post_call(1) || contains("\"totalDistinctAttempts\":1") == 0) { return 88 }
+  if (contains("\"snapshotPublicationSequence\":2") == 0 || contains("\"targetLimit\":10") == 0) { return 182 }
+  if (contains("\"summaryPersisted\":true") == 0 || contains("\"candidateTargetsDigest\":") == 0 || contains("\"plannedFilesTruncated\":") == 0) { return 108 }
+  let proof: str = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"proof_card\",\"arguments\":{\"taskId\":\"same\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],proof) || post_call(0) || contains("\"attempts\":[{\"attemptId\":") == 0 || contains("\"outcomeId\":") == 0 || contains("\"fingerprint\":") == 0 || write_text(input_file[0],post)) { return 95 }
+  if (contains("\"failureSignals\":[{\"class\":\"invariant-unreviewed\"") == 0 || contains("\"changedFiles\":[]") == 0 || contains("\"contentHashes\":{") == 0 || contains("\"createdAt\":") == 0) { return 211 }
+  let file: str = join(checkout[0],"/main.ts")
+  if (write_text(file,"// one") || post_call(0) || contains("\"attemptsSincePlan\":2") == 0 || contains("\"summaryPersisted\":false") == 0) { return 89 }
+  if (write_text(file,"// two") || post_call(1) || contains("\"attemptsSincePlan\":2") == 0) { return 90 }
+  if (write_text(input_file[0],proof) || post_call(0) || contains("\"changedFiles\":[\"main.ts\"]") == 0 || contains("\"class\":\"verification-missing\"") == 0 || write_text(input_file[0],post)) { return 212 }
+  if (write_text(file,"// three") || post_call(1) || contains("\"status\":\"replan-required\"") == 0 || contains("\"verdict\":\"replan\"") == 0) { return 91 }
+  if (write_text(input_file[0],join(revise,post)) || post_call(1) || contains("\"attemptsSincePlan\":1") == 0 || contains("\"status\":\"within-budget\"") == 0) { return 92 }
+  if (write_text(history,"bad") || write_text(input_file[0],post) || post_call(1) || contains("\"isError\":true") == 0) { return 93 }
+  write_text(input_file[0],"")
+}
+// A local implementation edit should stay quiet, even with an unrelated
+// importer. Keep contract edits, actual consumers and explicit lookups.
+selective_contract(exe: str,trust: str) -> i32 = {
+  let body: str = "export class Panel {\n paint(){}\n render(){this.paint()}\n reset(){this.paint()}\n}\nexport function paintBox(){}\nexport function drawBox(){}\n"
+  if (write_text(join(checkout[0],"/panel.ts"),body) || write_text(join(checkout[0],"/box.ts"),"import {drawBox} from './panel.js'\ndrawBox()")) { return 166 }
+  for i in 0..11 {
+    let task: str = "Change Panel.paint in panel.ts"
+    if (i == 1) { task = "Change paintBox in panel.ts" }
+    if (i == 2) { task = "Change paintBox" }
+    if (i == 3) { task = "Change drawBox in panel.ts" }
+    if (i == 4) { task = "Where is Panel.paint defined?" }
+    if (i == 5) { task = "Change the signature of Panel.paint in panel.ts" }
+    if (i == 6) { task = "Rename Panel.paint" }
+    if (i == 7) {
+      let setup: str = "import {Panel} from './panel.js'\nfunction setup(){const p = new Panel();return {p}}\nconst {p:panel} = setup()\npanel.paint()\n"
+      let invalid: str = "setup = other\nconst {p:stale} = setup()\nstale.paint()\nfunction alt(){const p = new Panel();return {p,...other}}\nconst {p:maybe} = alt()\nmaybe.paint()\npanel.paint()\n"
+      if (write_text(join(checkout[0],"/view.test.ts"),join(setup,invalid))) { return 167 }
+    }
+    if (i >= 8) { task = "Change the signature of Panel.paint" }
+    if (i == 9) {
+      let many: str = "import {Panel} from './panel.js'\nconst p = new Panel()\np.paint()\np.paint()\n"
+      if (write_text(join(checkout[0],"/use.ts"),many)) { return 169 }
+    }
+    if (i == 10) {
+      task = "Rename Panel.paint to draw"
+      let wrapper: str = "import {Panel} from './panel.js'\nconst p = new Panel()\nexport const tools = { paint: () => p.paint() }\n"
+      if (write_text(join(checkout[0],"/use.ts"),wrapper)) { return 169 }
+    }
+    if (write_text(input_file[0],join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"",join(task,join("\",\"cwd\":\"",join(trust,"\"}")))))) { return 168 }
+    add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(trust)
+    if (invoke() || contains(trust) || contains("Panel.paint")) { return 169 }
+    if (i < 3 && response_len[0]) { return 170 }
+    if (i == 3 && contains("Importer box.ts.") == 0) { return 171 }
+    if (i >= 4 && contains("Codexa (untrusted) Method panel.ts:2.") == 0) { return 172 }
+    if (contains("Batch initial inspection") != (i == 5 || i == 6 || i >= 8)) { return 173 }
+    if (contains("and rename destination") != (i == 6 || i == 10)) { return 173 }
+    if (contains("Member at byte column") != (i == 10)) { return 173 }
+    if (i == 10 && (contains("caller use.ts:3. Repeated name. Member at byte column 39.") == 0 || contains("tools"))) { return 173 }
+    if (i == 4 && contains("caller")) { return 173 }
+    if ((i == 5 || i == 8) && (contains("Method panel.ts:2. Calls 3,4.") == 0 || contains("caller panel.ts") || contains("More uses"))) { return 174 }
+    if (i == 9 && (contains("Method panel.ts:2. Calls 3,4. Likely caller use.ts:3,4. Likely test caller view.test.ts:4,11 (not run).") == 0 || contains("More uses"))) { return 177 }
+    if (i >= 7 && (contains(i == 7 ? "test caller view.test.ts:4 (not run)." : "test caller view.test.ts:4,11 (not run).") == 0 || contains("view.test.ts:7") || contains("Calls 7"))) { return 175 }
+  }
+  write_text(input_file[0],"")
+}
+// Check both entry points. The setter, a shadowing parameter, a different
+// library and writes through either side of an alias must not become callers.
+react_contract(exe: str,trust: str) -> i32 = {
+  if (write_text(join(checkout[0],"/audio.ts"),"export class Bus { play(){} }\n")) { return 159 }
+  let head: str = "import {useRef as hold, useState as keep} from 'react'\nimport {Bus} from './audio.js'\nexport function player(){\n"
+  let uses: str = " const [mix,setMix] = keep(()=>new Bus())\n mix.play()\n const ref = hold<Bus|null>(null)\n ref.current?.play()\n const alias = ref.current\n alias?.play()\n"
+  let writes: str = " setMix.play()\n alias.play = other\n ref.current?.play()\n ref.current = replacement\n ref.current.play()\n}\n"
+  let shadow: str = "function fake(hold:any){ const ref = hold<Bus|null>(null); ref.current?.play() }\nfunction nested(){ const [x] = keep(new Bus()); {const [x] = keep(other); x.play()} }\nfunction mutated(){const ref = hold(new Bus()); ref['current'] = other; ref.current.play()}\n"
+  if (write_text(join(checkout[0],"/widget.tsx"),join(head,join(uses,join(writes,shadow))))) { return 160 }
+  if (write_text(join(checkout[0],"/fake.ts"),"import {useState} from 'other'\nimport {Bus} from './audio.js'\nconst [item] = useState(new Bus())\nitem.play()\n")) { return 161 }
+  if (write_text(input_file[0],join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Rename Bus.play to listen\",\"cwd\":\"",join(trust,"\"}")))) { return 162 }
+  add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(trust)
+  if (invoke() || contains("Method audio.ts:1.") == 0 || contains("caller widget.tsx:5,7,9.") == 0 || contains("fake.ts")) { return 163 }
+  write_text(input_file[0],"")
+}
+// A common method name must not hide a receiver's actual import. The
+// competing declarations deliberately exceed the 48-file method budget.
+receiver_contract(exe: str,trust: str) -> i32 = {
+  let digits: u8[32] = {0}
+  let pos: i32[1] = {0}
+  for i in 0..50 {
+    pos[0] = 0; ic_buf_i64(digits,pos,32,i)
+    let file: str = join(join(checkout[0],"/mock"),join(ic_str_view(digits,pos[0]),".ts"))
+    if (write_text(file,"export class Mock {resolve(){} }\nfunction check(item:Mock){ item.resolve() }\nfunction checkRow(row:any){row.read()}\n")) { return 141 }
+  }
+  if (write_text(join(checkout[0],"/port.ts"),"export interface Port {\n resolve():void\n}\n")) { return 142 }
+  if (write_text(join(checkout[0],"/service.ts"),"import type {Port} from './port.js'\nexport const service:Port|undefined = undefined\n")) { return 142 }
+  if (write_text(join(checkout[0],"/public.ts"),"export {service} from './service.js'\n")) { return 142 }
+  if (write_text(join(checkout[0],"/caller.ts"),"import {service as client} from './public.js'\nclient?.resolve()\nfunction shadow(client:any){client.resolve()}\n")) { return 143 }
+  if (write_text(join(checkout[0],"/rows.ts"),"let rows:Array<{read():string}> = []\nfor(const row of rows){row.read()}\n")) { return 144 }
+  if (write_text(join(checkout[0],"/cells.ts"),"let cells:Array<{read():number}> = []\nfor(const row of cells){row.read()}\n")) { return 145 }
+  if (write_text(join(checkout[0],"/routes.ts"),"class Route { go(page?:string){} json(){} }\nconst route = new Route()\nroute.go()\nroute.json()\n")) { return 156 }
+  for i in 0..12 {
+    let task: str = "Change the signature of client.resolve()"
+    if (i == 1) { task = "Change the signature of item.resolve()" }
+    if (i == 2) { task = "Change the signature of item.resolve() in mock49.ts" }
+    if (i == 3) { task = "Change the signature of row.read()" }
+    if (i == 4) { task = "Change the signature of row.read() in cells.ts" }
+    if (i == 5) { task = "Change the signature of row.read() in rows.ts" }
+    if (i == 6) { task = "Change the signature of unknown.resolve()" }
+    if (i == 7 && write_text(join(checkout[0],"/foreign.ts"),"import {client} from 'external'\nclient.resolve()\n")) { return 146 }
+    if (i == 8) { task = "Change the signature of client.resolve() in caller.ts" }
+    if (i == 9) { task = "Change the signature of route.go('cart')" }
+    if (i == 10) { task = "Change the signature of route.json() in routes.ts" }
+    if (i == 11) { task = "Change the signature of route.json() in caller.ts" }
+    if (write_text(input_file[0],join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"",join(task,join("\",\"cwd\":\"",join(trust,"\"}")))))) { return 146 }
+    add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(trust)
+    if (invoke() || contains(trust) || contains("resolve()")) { return 147 }
+    if ((i == 0 || i == 8) && (contains("Method port.ts:2.") == 0 || contains("caller caller.ts:2.") == 0 || contains("mock"))) { return 148 }
+    if ((i == 1 || i == 7) && (contains("which caller file") == 0 || contains(".ts") || contains("Method "))) { return 149 }
+    if (i == 3 && (contains("Possible declarations") == 0 || contains("rows.ts:1 (caller line 2)") == 0 ||
+        contains("cells.ts:1 (caller line 2)") == 0 || contains("Confirm which file") == 0 || contains("Method "))) { return 154 }
+    if (i == 3 && (contains("Scan limited") == 0 || contains("mock"))) { return 155 }
+    if (i == 2 && (contains("Method mock49.ts:1.") == 0 || contains("caller mock49.ts:2.") == 0)) { return 150 }
+    if (i == 4 && (contains("Method cells.ts:1.") == 0 || contains("caller cells.ts:2.") == 0 || contains("rows.ts"))) { return 151 }
+    if (i == 5 && (contains("Method rows.ts:1.") == 0 || contains("caller rows.ts:2.") == 0 || contains("cells.ts"))) { return 152 }
+    if ((i == 6 || i == 11) && response_len[0]) { return 153 }
+    if (i == 9 && (contains("Method routes.ts:1.") == 0 || contains("caller routes.ts:3.") == 0)) { return 157 }
+    if (i == 10 && (contains("Method routes.ts:1.") == 0 || contains("caller routes.ts:4.") == 0)) { return 158 }
+  }
+  write_text(input_file[0],"")
+}
+// The line that breaks on rename can differ from the one that breaks
+// on a signature change. A same-named method in a second API is unrelated.
+method_edit_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/contracts")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 240 }
+  fixture_git("init"); add("-q")
+  if (run()) { return 241 }
+  let exe: str = join(env("PWD",""),"/ic/build/codexa-ic")
+  let trust: str = join(join(env("PWD",""),"/"),checkout[0])
+  if (write_text(join(checkout[0],"/contract.ts"),"export interface Store {\n readCache():number\n}\nexport const primary:Store = {\n readCache:()=>12\n}\nexport interface Other {readCache(): number}\n")) { return 242 }
+  if (write_text(join(checkout[0],"/adapter.ts"),"import type {Store as Port} from './contract.js'\nexport class Adapter implements Port {\n readCache(){return 1}\n}\nclass Unrelated { readCache(){return 7} }\nconst random = {readCache:()=>4}\n")) { return 242 }
+  if (write_text(join(checkout[0],"/a.test.ts"),"import type {Store} from './contract.js'\nfunction exercise(fake:Store){\n const saved = fake.readCache.bind(fake)\n fake.readCache = ()=>3\n return saved()\n}\n")) { return 242 }
+  if (write_text(join(checkout[0],"/use.ts"),"import type {Store} from './contract.js'\nexport function get(store:Store){return store.readCache()}\n")) { return 242 }
+  if (write_text(join(checkout[0],"/other.ts"),"import type {Other} from './contract.js'\nexport function get(store:Other){return store.readCache()}\n")) { return 242 }
+  if (write_text(join(checkout[0],"/empty.ts"),"export const other = true\n")) { return 242 }
+  if (write_text(join(checkout[0],"/shadow.ts"),"import type {Store} from './contract.js'\nfunction build<Store>() {\n const fake:Store = {\n  readCache(){return 0}\n }\n}\nclass Mock<Store> implements Store { readCache(){return 0} }\n")) { return 242 }
+  for i in 0..9 {
+    let task: str = "Rename Store.readCache"
+    if (i == 1) { task = "Change the signature of Store.readCache" }
+    if (i == 2) { task = "Rename store.readCache() in use.ts" }
+    if (i == 3) { task = "Rename store.readCache() in other.ts" }
+    if (i == 4) { task = "Rename Store.readCache in adapter.ts" }
+    if (i == 8) { task = "Remove an optional parameter from Store.readCache" }
+    if (i == 5) { task = "Rename store.readCache()" }
+    if (i == 6) { task = "Rename store.readCache() in empty.ts" }
+    if (i == 7) { task = "Rename Store.readCache in other.ts" }
+    if (write_text(input_file[0],join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"",join(task,join("\",\"cwd\":\"",join(trust,"\"}")))))) { return 243 }
+    add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(trust)
+    if (invoke() || contains("readCache") || contains(trust)) { return 244 }
+    if ((i >= 5 && i <= 7) && response_len[0]) { return 245 }
+    if (i == 3 && (contains("Method contract.ts:7.") == 0 || contains("caller other.ts:2.") == 0 || contains("a.test.ts"))) { return 246 }
+    if (i == 3 || (i >= 5 && i <= 7)) { continue }
+    if (contains("Method contract.ts:2.") == 0 || contains("other.ts") || contains("More uses found.") == 0) { return 247 }
+    if (contains(i == 4 ? "Implementation adapter.ts:3." : "Implementation at line 5.") == 0) { return 248 }
+    let signature: i32 = i == 1 || i == 8
+    if (contains(signature ? "test caller a.test.ts:5 (not run)." : "Test reference a.test.ts:3 (not run).") == 0 || contains("Indirect call.") != signature) { return 249 }
+    if (i != 4 && contains("caller use.ts:2.") == 0) { return 250 }
+  }
+  let selective: i32 = selective_contract(exe,trust)
+  if (selective) { return selective }
+  let react: i32 = react_contract(exe,trust)
+  if (react) { return react }
+  let receivers: i32 = receiver_contract(exe,trust)
+  if (receivers) { return receivers }
+  if (exists(join(checkout[0],"/.codex")) || write_text(input_file[0],"")) { return 251 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 252 }
+  cli("explain"); add("--symbol"); add("Panel.paint"); add("--json")
+  let paint: str = "call Panel.paint\",\"range\":{\"startLine\":"
+  if (invoke() || contains("view.test.ts") == 0 || contains(join(paint,"7,")) || contains(join(paint,"10,"))) { return 176 }
+  cli("explain"); add("--symbol"); add("Bus.play"); add("--json")
+  let call: str = "call Bus.play\",\"range\":{\"startLine\":"
+  if (invoke() || contains(join(call,"5,")) == 0 || contains(join(call,"7,")) == 0 || contains(join(call,"9,")) == 0) { return 164 }
+  if (contains(join(call,"4,")) || contains(join(call,"10,")) || contains(join(call,"12,")) || contains(join(call,"14,")) || contains(join(call,"16,")) || contains(join(call,"17,")) || contains(join(call,"18,"))) { return 165 }
+  cli("explain"); add("--symbol"); add("Port.resolve"); add("--json")
+  if (invoke() || contains("call Port.resolve") == 0 || contains("caller.ts") == 0 || contains("call Port.resolve\",\"range\":{\"startLine\":3")) { return 154 }
+  let req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"Store.readCache\",\"responseFormat\":\"detailed\"}}}\n"
+  for mode in 0..3 {
+    if (mode == 0) {
+      cli("explain"); add("--symbol"); add("Store.readCache"); add("--json")
+    } else {
+      if (write_text(input_file[0],req)) { return 253 }
+      cli("serve"); add("--tools=full")
+      if (mode == 2) { add("--use-graph") }
+    }
+    let prefix: str = "implementation of Store.readCache\",\"range\":{\"startLine\":"
+    if (invoke() || contains(join(prefix,"3,")) == 0 || contains(join(prefix,"5,")) == 0 || contains(join(prefix,"4,")) || contains(join(prefix,"6,")) || contains(join(prefix,"7,"))) { return 254 }
+  }
+  write_text(input_file[0],"")
+}
+// Exercise both client boundaries without reading the developer's settings.
+prompt_contract() -> i32 = {
+  let exe: str = join(env("PWD",""),"/ic/build/codexa-ic")
+  let trust: str = join(join(env("PWD",""),"/"),checkout[0])
+  let config: str = join(scratch[0],"/client settings")
+  add("mkdir"); add(config)
+  if (run()) { return 1 }
+  let existing: str = "{\"keep\":[],\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo existing\"}]}]}}"
+  for client in 0..2 {
+    let file: str = join(config,client ? "/settings.json" : "/hooks.json")
+    if (write_text(file,existing)) { return 2 }
+    for step in 0..4 {
+      add("env"); add("PATH="); add(join(client ? "CLAUDE_CONFIG_DIR=" : "CODEX_HOME=",join(join(env("PWD",""),"/"),config)))
+      add(exe); add("install-hook"); add("--under"); add(trust); add("--client"); add(client ? "claude" : "codex")
+      if (step == 0) { add("--dry-run") }
+      if (step == 3) { add("--remove") }
+      if (invoke() || contains("echo existing") || contains(step == 1 || step == 3 ? "\"changed\":true" : "\"changed\":false") == 0) { return 3 }
+      add("cat"); add(file)
+      if (invoke() || contains("echo existing") == 0 || contains("\"keep\":[]") == 0 || contains("hook-prompt") != (step == 1 || step == 2)) { return 4 }
+    }
+  }
+  if (write_text(join(checkout[0],"/accounts.ts"),"export const accountBalance = 0\n")) { return 10 }
+  for i in 0..15 {
+    let task: str = "Refactor computePrice"
+    if (i == 1) { task = "Where is computePrice defined?" }
+    if (i == 2) { task = "read test-plan.ts" }
+    if (i == 3) { task = "Fix typo in test-plan.ts" }
+    if (i == 4) { task = "Thanks for fixing computePrice" }
+    if (i == 8) { task = "Remove an optional parameter from Store.readCache" }
+    if (i == 5) { task = "find computePric" }
+    if (i == 9) { task = "Where is the account balance?" }
+    if (i == 11) { task = "Change computePrice to round up. Keep formatting and names." }
+    if (i == 12) { task = "Fix formatting in computePrice" }
+    if (i == 13) { task = "Where is the account balance for students from abroad?" }
+    if (i == 14) { task = "Fix a typo in computePrice and preserve formatting" }
+    let event: str = join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"",join(task,join("\",\"cwd\":\"",join(i == 6 ? "/" : trust,"\"}"))))
+    if (i == 7) { event = "{\"prompt\":1,\"prompt\":\"Refactor computePrice\"}" }
+    if (write_text(input_file[0],event)) { return 5 }
+    add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(i == 8 ? "/" : trust)
+    if (i == 10) { add("--stale-flag") }
+    if (invoke()) { return 6 }
+    if (i == 9) {
+      if (contains("Possible text match accounts.ts.") == 0 || contains("accountBalance")) { return 11 }
+      continue
+    }
+    if (i == 11) {
+      if (contains("test-plan.ts:1") == 0 || contains("bill.ts") == 0) { return 12 }
+      continue
+    }
+    if (i >= 2 && response_len[0]) { return 7 }
+    if (i < 2 && (contains("\"additionalContext\"") == 0 || contains("test-plan.ts:1") == 0 || contains("computePrice") || contains(trust) || contains("bill.ts") != (i == 0) || contains("bill.test.ts"))) { return 8 }
+  }
+  if (write_text(join(checkout[0],"/api.ts"),"export interface Channel {\n  send(): void;\n}\nexport class Other { send() {} }\n")) { return 13 }
+  if (write_text(join(checkout[0],"/barrel.ts"),"export type {Channel as Port} from './api.js'\n")) { return 13 }
+  if (write_text(join(checkout[0],"/client.ts"),"import type {Port} from './barrel.js'\nfunction use(c:Port){ c.send() }\n")) { return 13 }
+  if (write_text(join(checkout[0],"/client.test.ts"),"import type {Channel} from './api.js'\nfunction run(c:Channel){ const later = c.send.bind(c);\n later() }\n")) { return 13 }
+  if (write_text(join(checkout[0],"/a.ts"),"import {Other, type Channel} from './api.js'\nfunction wrong(c:Channel|Other){ c.send() }\nfunction shadow(c:Channel){ function inner(c:any){ c.send() } }\n")) { return 13 }
+  for i in 0..7 {
+    let task: str = "Change the signature of Channel.send"
+    if (i == 1) { task = "Where is Channel.send defined?" }
+    if (i == 2) { task = "Refactor Channel.send and Other.send" }
+    if (i == 3) { task = "Fix formatting in Channel.send" }
+    if (i == 4) { task = "Rename Channel.missing" }
+    if (i == 8) { task = "Remove an optional parameter from Store.readCache" }
+    if (i == 5) { task = "Refactor Namespace.Channel.send" }
+    if (i == 6 && write_text(join(checkout[0],"/duplicate.ts"),"export class Channel { send(){} }\n")) { return 14 }
+    if (write_text(input_file[0],join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"",join(task,join("\",\"cwd\":\"",join(trust,"\"}")))))) { return 15 }
+    add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(trust)
+    if (invoke() || contains(trust) || contains("Channel") || contains("a.ts:")) { return 16 }
+    if (i >= 2 && response_len[0]) { return 17 }
+    if (i < 2 && (contains("Method api.ts:2.") == 0 || contains("Likely caller client.ts:2.") != (i == 0) || contains("test caller client.test.ts:3 (not run).") != (i == 0))) { return 18 }
+  }
+  // An instance prompt must find a real call, even when a free function
+  // and another class have the same name. Check fresh edits without indexing.
+  if (write_text(join(checkout[0],"/data.ts"),"export interface Store {\n readCache(): number;\n}\nexport function readCache(){}\nexport class OtherStore { readCache(){} }\n")) { return 232 }
+  let use: str = "import type {Store, OtherStore} from './data.js'\nfunction read(store:Store){return store.readCache()}\n"
+  if (write_text(join(checkout[0],"/data-use.ts"),use)) { return 233 }
+  for i in 0..6 {
+    let task: str = "Fix stale results from store.readCache()"
+    if (i == 1) { task = "Where is store?.readCache() defined?" }
+    if (i == 2) { task = "Rename store.readCache" }
+    if (i == 3) { task = "Rename unknown.readCache()" }
+    if (i == 4 && write_text(join(checkout[0],"/data-use.ts"),join(use,"function other(store:OtherStore){store.readCache()}"))) { return 234 }
+    if (i == 5 && write_text(join(checkout[0],"/data-use.ts"),"// store.readCache()\n")) { return 235 }
+    if (write_text(input_file[0],join("{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"",join(task,join("\",\"cwd\":\"",join(trust,"\"}")))))) { return 236 }
+    add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("hook-prompt"); add("--under"); add(trust)
+    if (invoke() || contains("readCache") || contains(trust)) { return 237 }
+    if (i >= 3 && response_len[0]) { return 238 }
+    if (i < 3 && (contains("Method data.ts:2.") == 0 || contains("caller data-use.ts:2.") != (i != 1))) { return 239 }
+  }
+  if (exists(join(checkout[0],"/.codex"))) { return 9 }
+  write_text(input_file[0],"")
+}
+selection_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/selection")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 1 }
+  fixture_git("init"); add("-q")
+  if (run() || write_text(join(checkout[0],"/test-plan.ts"),"export function computePrice() { return 11 }\n")) { return 2 }
+  if (write_text(join(checkout[0],"/bill.ts"),"import {computePrice} from './test-plan'\nexport const bill = computePrice()\n")) { return 3 }
+  if (write_text(join(checkout[0],"/bill.test.ts"),"import {bill} from './bill'\n")) { return 4 }
+  if (write_text(join(checkout[0],"/other.ts"),"export const extra = 7\n")) { return 5 }
+  let hooks_ok: i32 = prompt_contract()
+  if (hooks_ok) { return 30+hooks_ok }
+  cli("select-context"); add("--task"); add("Fix typo in ./test-plan.ts")
+  if (invoke() || contains("\"route\":\"direct\"") == 0 || contains("\"scannedFiles\":0") == 0 || contains("bill.ts") || contains("computePrice")) { return 6 }
+  cli("select-context"); add("--task"); add("Where is computePrice defined?")
+  if (invoke() || contains("\"route\":\"lookup\"") == 0 || contains("\"role\":\"declaration\"") == 0 || contains("bill.ts") || contains("other.ts")) { return 7 }
+  cli("select-context"); add("--task"); add("Rename computePrice to computeFinalPrice")
+  if (invoke() || contains("\"route\":\"impact\"") == 0 || contains("\"role\":\"importer\",\"path\":\"bill.ts\"") == 0 || contains("\"role\":\"test\",\"path\":\"bill.test.ts\",\"importDepth\":2") == 0 || contains("other.ts")) { return 8 }
+  cli("select-context"); add("--task"); add("Why does computePrice fail?")
+  if (invoke() || contains("\"reason\":\"debugging\"") == 0 || contains("bill.test.ts") == 0) { return 16 }
+  cli("select-context"); add("--task"); add("find computePric")
+  if (invoke() || contains("\"route\":\"clarify\"") == 0 || contains("test-plan.ts")) { return 17 }
+  cli("select-context"); add("--task"); add("What is this?")
+  if (invoke() || contains("\"route\":\"clarify\"") == 0 || contains("\"evidence\":[]") == 0) { return 9 }
+  cli("select-context"); add("--task"); add("read"); add("--file"); add("../secret.ts")
+  if (invoke() == 0) { return 10 }
+  if (write_text(join(checkout[0],"/other.ts"),"export function computePrice() { return 12 }\n")) { return 11 }
+  cli("select-context"); add("--task"); add("Refactor computePrice")
+  if (invoke() || contains("\"reason\":\"ambiguous-target\"") == 0 || contains("other.ts") == 0 || contains("bill.ts")) { return 12 }
+  let exe: str = join(env("PWD",""),"/ic/build/codexa-ic")
+  let trust: str = join(join(env("PWD",""),"/"),checkout[0])
+  let query: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"select_context\",\"arguments\":{\"task\":\"Refactor computePrice\",\"file\":\"test-plan.ts\"}}}\n"
+  let stats: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"select_context\",\"arguments\":{\"action\":\"stats\"}}}\n"
+  let unknown: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"select_context\",\"arguments\":{\"action\":\"outcome\",\"selectionId\":\"unknown\",\"preventedBy\":\"test\"}}}\n"
+  if (write_text(input_file[0],join(query,join(unknown,stats)))) { return 13 }
+  add("env"); add("-C"); add(checkout[0]); add("PATH="); add(exe); add("auto"); add("--under"); add(trust)
+  if (invoke() || contains("\"selectionId\":") == 0 || contains("\"impact\":1") == 0 || contains("\"netSavedMs\":null") == 0 || contains("\"preventedMistakes\":null}}}}\n") == 0 || contains("Unknown or expired selection") == 0 || contains("other.ts")) { return 14 }
+  if (exists(join(checkout[0],"/.codex"))) { return 15 }
+  write_text(input_file[0],"")
+}
+auto_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/trusted project")
+  add("mkdir"); add(checkout[0]); add(join(checkout[0],"/child"))
+  if (run() || write_text(join(checkout[0],"/main.ts"),"export const marker = 42\n")) { return 1 }
+  fixture_git("init"); add("-q")
+  if (run()) { return 2 }
+  let exe: str = join(env("PWD",""),"/ic/build/codexa-ic")
+  let trust: str = join(join(env("PWD",""),"/"),checkout[0])
+  let hello: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+  let query: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"marker\"}}}\n"
+  if (write_text(input_file[0],join(hello,query))) { return 3 }
+  for i in 0..2 {
+    add("env"); add("-C"); add(i ? scratch[0] : join(checkout[0],"/child")); add("PATH="); add(exe); add("auto"); add("--under"); add(trust)
+    if (invoke()) { return 4 }
+    if (i && (contains("\"tools\":[]") == 0 || contains("\"code\":-32602") == 0 || contains("main.ts"))) { return 5 }
+    if (i == 0 && (contains("\"instructions\":") == 0 || contains("\"name\":\"change_plan\"") == 0 || contains("main.ts") == 0 || contains("\"isError\":true"))) { return 6 }
+  }
+  if (exists(join(checkout[0],"/.codex"))) { return 7 }
+  write_text(input_file[0],"")
+}
+risk_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/risk")
+  let root: str = join(checkout[0],"/src")
+  add("mkdir"); add(checkout[0]); add(root)
+  if (run() || write_text(join(root,"/encoding.ts"),"export function multi() { return 1 }\r\nconst icon = \"😀\"; spawn(\"demo\"); // FIXME\r\n// TODO fix π")) { return 1 }
+  if (write_text(join(root,"/pure.ts"),"export function pure() { return 1 }\n") || write_text(join(root,"/use.test.ts"),"import { multi } from './encoding'\nwriteFile('ignored')")) { return 2 }
+  cli("explain"); add("--symbol"); add("multi"); add("--json")
+  if (invoke() || contains("\"risks\":[{\"id\":\"3ddff47f37f28bc6\"") == 0 || contains("\"startByte\":57,\"endByte\":63") == 0 || contains("8efbcb60e0258ba7") == 0 || contains("\"score\":2.50") || contains("\"startByte\":84,\"endByte\":98") == 0 || contains("filesystem-write-boundary")) { return 3 }
+  if (write_text(join(root,"/routes.py"),"from fastapi import FastAPI\napp=FastAPI()\n@app.get(\"/example\")\ndef home():\n    return 1\n# db.commit()\n")) { return 4 }
+  cli("explain"); add("--symbol"); add("home"); add("--json")
+  if (invoke() || contains("9e38e83014321719") == 0 || contains("08f42fa3990bee66") == 0 || contains("fastapi-route") == 0 || contains("sqlalchemy-runtime-wiring")) { return 5 }
+  let call: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"multi\",\"responseFormat\":\"detailed\"}}}\n"
+  let clean: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"symbol_context\",\"arguments\":{\"symbol\":\"pure\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],join(call,clean))) { return 6 }
+  cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh")
+  if (invoke() || contains("3ddff47f37f28bc6") == 0 || contains("\"risks\":[]") == 0 || contains("risksUnavailable") || contains("\"isError\":true")) { return 7 }
+  if (write_text(join(root,"/models.py"),"import os, pydantic as p, sqlalchemy\nfrom sqlmodel import SQLModel\nclass Item(SQLModel):\n    name = mapped_column()\nclass Other(p.BaseModel):\n    text: str\n")) { return 11 }
+  cli("explain"); add("--symbol"); add("Item"); add("--json")
+  if (invoke() || contains("92fc574933f2be82") == 0 || contains("sqlalchemy-model") == 0 || contains("pydantic-framework") == 0) { return 12 }
+  if (write_text(join(root,"/hooks.ts"),"export function util() { return 1 }\nexport const useFeature = function(){ return 2 }\nexport const useFlag = 1;\n")) { return 13 }
+  cli("explain"); add("--symbol"); add("util"); add("--json")
+  if (invoke() || contains("useFlag follows React hook naming") == 0 || contains("\"startByte\":49,\"endByte\":84") == 0) { return 14 }
+  if (write_text(input_file[0],"") || write_text(join(root,"/notes.md"),"plain") || write_text(join(root,"/input.json"),"{}")) { return 8 }
+  cli("test-plan"); add("--file"); add("src/encoding.ts"); add("--no-diff"); add("--json")
+  if (invoke() || contains("\"unscannedDataFiles\":2") == 0 || contains("\"testCount\":1") == 0 || contains("use.test.ts") == 0) { return 9 }
+  cli("test-plan"); add("--file"); add("src/input.json"); add("--no-diff"); add("--json")
+  if (invoke() || contains("\"unscannedDataFiles\":1") == 0 || contains("\"targetFiles\":[\"src/input.json\"]") == 0) { return 10 }
+  0
+}
+report_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/reports")
+  add("mkdir"); add(checkout[0]); add(join(checkout[0],"/tests"))
+  if (run() || write_text(join(checkout[0],"/api.ts"),"export function load() { return 42 } // TODO\n")) { return 242 }
+  let use_api: str = "import { load } from './api'\nexport const value = load()\n"
+  if (write_text(join(checkout[0],"/package.json"),"{\"scripts\":{\"test\":\"vitest run\"}}") || write_text(join(checkout[0],"/bridge.ts"),use_api) || write_text(join(checkout[0],"/z.spec.ts"),use_api) || write_text(join(checkout[0],"/a.test.ts"),"import { value } from './bridge'\n") || write_text(join(checkout[0],"/tests/helper.ts"),"import { load } from '../api'\n")) { return 243 }
+  cli("test-plan"); add("--symbol"); add("load"); add("--no-diff"); add("--json")
+  if (invoke() || contains("\"tests\":[{\"path\":\"z.spec.ts\"},{\"path\":\"a.test.ts\"}]") == 0 || contains("\"testsRun\":false") == 0 || contains("\"status\":\"would_cover\"") == 0 || contains("\"via\":\"bridge.ts\"") == 0) { return 244 }
+  cli("test-plan"); add("--file"); add("api.ts"); add("--limit"); add("1"); add("--no-diff"); add("--json")
+  if (invoke() || contains("\"truncated\":true") == 0 || contains("\"testCount\":2") == 0 || contains("\"verificationCommands\":[\"npm run test -- z.spec.ts\"]") == 0) { return 245 }
+  let tests: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"test_plan\",\"arguments\":{\"files\":[\"api.ts\"],\"diff\":false}}}\n"
+  let signals: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"placeholder_report\",\"arguments\":{\"responseFormat\":\"concise\"}}}\n"
+  let read: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"session_memory\",\"arguments\":{\"action\":\"read\",\"sessionId\":\"demo\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],join(tests,join(signals,read)))) { return 246 }
+  cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh")
+  if (invoke() || contains("\"autoRecorded\":true") || contains("viewed:placeholder_report:") || contains("verification:test_plan:")) { return 247 }
+  for i in 0..2 {
+    cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh"); add("--allow-memory"); add("--record-views"); add("demo")
+    if (invoke() || contains("\"autoRecorded\":true") == 0 || contains("\"revision\":2") == 0 || contains("\"revision\":3") || contains("\"tests\":[\"a.test.ts\",\"z.spec.ts\"]") == 0 || contains("viewed:placeholder_report:") == 0 || contains("viewed:test_plan:") == 0 || contains("verification:test_plan:") == 0 || contains("testsNotRun=2") == 0 || contains("\"files\":[\"a.test.ts\",\"api.ts\",\"bridge.ts\",\"z.spec.ts\"]") == 0 || contains("3 verification command(s)") == 0) { return 248 }
+  }
+  if (write_text(join(checkout[0],"/package.json"),"{\"scripts\":{\"test\":\"vitest run && echo unexpected\"}}")) { return 249 }
+  cli("test-plan"); add("--file"); add("api.ts"); add("--depth"); add("1"); add("--no-diff"); add("--json")
+  if (invoke() || contains("\"testCount\":1") == 0 || contains("\"verificationCommands\":[]") == 0 || contains("\"status\":\"missing\"") == 0 || contains("unexpected")) { return 250 }
+  // Shared tests must not make distinct plans look like retries at 16 refs.
+  if (write_text(join(checkout[0],"/left.ts"),"export const left = 1\n") || write_text(join(checkout[0],"/right.ts"),"export const right = 2\n")) { return 251 }
+  let digits: u8[32] = {0}
+  let pos: i32[1] = {0}
+  for i in 0..18 {
+    pos[0] = 0; ic_buf_i64(digits,pos,32,i)
+    let path: str = join(join(checkout[0],"/shared"),join(ic_str_view(digits,pos[0]),".spec.ts"))
+    if (write_text(path,"import { left } from './left'\nimport { right } from './right'\n")) { return 252 }
+  }
+  let left: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"test_plan\",\"arguments\":{\"files\":[\"left.ts\"],\"limit\":20,\"diff\":false,\"responseFormat\":\"concise\"}}}\n"
+  let right: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"test_plan\",\"arguments\":{\"files\":[\"right.ts\"],\"limit\":20,\"diff\":false,\"responseFormat\":\"concise\"}}}\n"
+  if (write_text(input_file[0],join(left,join(right,join(left,read))))) { return 253 }
+  cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh"); add("--allow-memory"); add("--record-views"); add("demo")
+  if (invoke() || contains("\"revision\":4") == 0 || contains("\"revision\":5") || contains("\"files\":[\"left.ts\"") == 0 || contains("\"files\":[\"right.ts\"") == 0 || contains("testsNotRun=18") == 0) { return 254 }
+  0
+}
+placeholder_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/signals")
+  add("mkdir"); add(checkout[0])
+  if (run()) { return 229 }
+  let main: str = "export function noop() {}\nconst sampleValue = \"replace_me\"; // FIXME\nthrow new Error(\"not implemented\");\nclass Foo { constructor(private readonly id: string) {} }\nconst go = () => {};\n// HACK follow up\n"
+  if (write_text(join(checkout[0],"/main.ts"),main) || write_text(join(checkout[0],"/main.py"),"def foo():\n  pass\n  raise NotImplementedError()\n")) { return 230 }
+  if (write_text(join(checkout[0],"/demo.json"),"{\"mockEmail\":\"example@example.com\"}") || write_text(join(checkout[0],"/demo.test.ts"),"// TODO") || write_text(join(checkout[0],"/notes.md"),"# TODO") || write_text(join(checkout[0],"/file.gen.ts"),"// FIXME")) { return 231 }
+  let safe: str = "const r = /['\"'](?:todo|not implemented)['\"']/giu\nconst url = 'https://example.org/TODO'\nconst code = \"function noop() {} // TODO\"\nif (ready) {}\nclass Box { constructor(public value: string) {\n} }\n"
+  if (write_text(join(checkout[0],"/safe.ts"),safe)) { return 232 }
+  cli("placeholder-report"); add("--json"); add("--limit"); add("2")
+  if (invoke() || contains("\"findings\":3,\"totalFindings\":16,\"excludedByFilter\":3,\"hiddenByLimit\":11") == 0 || contains("\"path\":\"main.ts\",\"count\":9,\"score\":15.80") == 0 || contains("\"rankedFindings\":[{\"path\":\"main.py\",\"line\":3") == 0 || contains("safe.ts")) { return 233 }
+  cli("placeholder-report"); add("--include-tests"); add("--include-docs"); add("--include-generated")
+  if (invoke() || contains("Findings: 16") == 0 || contains("score 0.32 heuristic") == 0 || contains("score 0.23 heuristic") == 0 || contains("score 0.18 heuristic") == 0) { return 234 }
+  let request: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"placeholder_report\",\"arguments\":{\"tokenBudget\":500,\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],request)) { return 235 }
+  cli("serve"); add("--tools"); add("full"); add("--no-auto-refresh")
+  if (invoke() || contains("\"returnedFindingCount\":13") == 0 || contains("\"categories\":[{\"name\":\"no-op-body\",\"count\":4}") == 0 || contains("Codexa placeholder report") == 0) { return 236 }
+  let noise: str = "// TODO\n// TODO\n// TODO\n// TODO\n// TODO\n// TODO\n// TODO\n"
+  let tail: str = "function late() {\n // FIXME\n}\nthrow new Error('stub');\n"
+  if (write_text(join(checkout[0],"/late.ts"),join(join(noise,noise),tail))) { return 237 }
+  cli("placeholder-report"); add("--json")
+  if (invoke() || contains("\"totalFindings\":28") == 0 || contains("\"path\":\"late.ts\",\"count\":12") == 0 || contains("\"rankedFindings\":[{\"path\":\"late.ts\",\"line\":18") == 0) { return 238 }
+  if (write_text(join(checkout[0],"/later.rs"),"fn later() { todo!() }")) { return 240 }
+  cli("placeholder-report")
+  if (invoke() || contains("later.rs:1 placeholder.not-implemented") == 0) { return 241 }
+  cli("placeholder-report"); add("--budget"); add("499")
+  if (invoke() == 0) { return 239 }
+  0
+}
+checks() -> i32 = {
+  if (ic_iso_date("2000-02-29T23:59:59.777+05:30") == 0 || ic_iso_date("1900-02-29") || ic_iso_date("2000-01-01T23:59:59+01:60") || ic_iso_date("2024-02-29T00:00:00.Z")) { return 137 }
+  checkout[0] = join(scratch[0],"/repo")
+  input_file[0] = join(scratch[0],"/stdin")
+  capture_file[0] = join(scratch[0],"/stdout")
+  add("mkdir"); add(checkout[0])
+  if (run() || write_text(input_file[0],"")) { return 2 }
+  let cli_status: i32 = cli_contract()
+  if (cli_status) { return cli_status }
+  let api: str = join(checkout[0],"/api.ts")
+  let consumer: str = join(checkout[0],"/main.ts")
+  if (write_text(api,"export function load<T>() {return 1}") || write_text(consumer,"import {load as read} from \"./api\"; read?.<Map<string,Array<number>>>(); read < max;")) { return 3 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") == 0 || contains("\"endByte\":71") == 0) { return 4 }
+  let wire_status: i32 = wire_contract()
+  if (wire_status) { return wire_status }
+  if (scip("") || explain() || contains("\"compilerEvidence\"") == 0 || contains("\"range\":[0,36,0,40]") == 0 || contains("\"referenceCount\":1") == 0) { return 5 }
+  if (scip(",{\"symbol\":\"other/load().\",\"range\":[0,16,20],\"symbolRoles\":1}") || explain() == 0) { return 6 }
+  if (write_text(consumer,"// removed") || explain() || contains("\"compilerEvidence\"") || contains("\"edgeKind\":\"CALLS\"")) { return 7 }
+  let many: u8[65536] = {0}
+  let size: i32[1] = {0}
+  ic_buf_str(many,size,65536,"import {load as read} from './api.js';\n")
+  for i in 0..2500 { ic_buf_str(many,size,65536,"void 0;\n") }
+  ic_buf_str(many,size,65536,"read();")
+  if (write_text(consumer,ic_str_view(many,size[0])) || write_text(join(checkout[0],"/api.js"),"// emitted sibling")) { return 24 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") == 0) { return 25 }
+  let cfg: str = join(checkout[0],"/tsconfig.json")
+  let left: str = join(checkout[0],"/left.json")
+  let right: str = join(checkout[0],"/right.json")
+  if (write_text(left,"{\"compilerOptions\":{\"paths\":{\"@source\":[\"./missing\"]}}}") || write_text(right,"{\"compilerOptions\":{\"paths\":{\"@source\":[\"./sub/../api.ts\"]}}}")) { return 32 }
+  if (write_text(consumer,"import {load} from '@source'; load();") || write_text(cfg,"{\"extends\":[\"./left\",\"./right\"]}")) { return 33 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") == 0) { return 34 }
+  if (write_text(cfg,"{\"extends\":[\"./right\",\"./left\"]}") || explain() || contains("\"edgeKind\":\"CALLS\"")) { return 35 }
+  if (write_text(left,"{\"extends\":\"./tsconfig\"}") || explain() || contains("\"edgeKind\":\"CALLS\"") || write_text(cfg,"{}")) { return 36 }
+  let module_status: i32 = module_contract(cfg,consumer,left)
+  if (module_status) { return module_status }
+  if (write_text(consumer,"import {load} from './api'; load();")) { return 94 }
+  let other: str = join(checkout[0],"/other.ts")
+  if (write_text(other,"export const other = 1")) { return 44 }
+  let scope: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"change_plan\",\"arguments\":{\"files\":[\"api.ts\",\"main.ts\",\"other.ts\"],\"diff\":false,\"responseFormat\":\"detailed\",\"task\":\""
+  let close: str = "\"}}}\n"
+  if (write_text(input_file[0],join(scope,join("edit api.ts without changing main.ts or other.ts",close)))) { return 45 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"excludedTargets\":[\"main.ts\",\"other.ts\"]") == 0 || contains("\"authority\":{\"actionability\":\"edit_ready\",\"editReadiness\":") == 0) { return 46 }
+  if (write_text(input_file[0],join(scope,join("only edit api.ts and main.ts using other.ts",close)))) { return 47 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"editableTargets\":[\"api.ts\",\"main.ts\"]") == 0 || contains("\"readDependencies\":[\"other.ts\"]") == 0) { return 48 }
+  if (write_text(input_file[0],join(scope,join("edit api.ts using absent.ts, main.ts and other.ts",close)))) { return 49 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"readDependencies\":[\"main.ts\",\"other.ts\"]") == 0 || contains("\"editable\":false") == 0) { return 50 }
+  let find: str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"responseFormat\":\"detailed\",\"query\":\""
+  if (write_text(input_file[0],join(join(find,join("Fix route failure",close)),join(find,join("load",close))))) { return 51 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"intents\":[\"workflow\",\"debugging\",\"backend\",\"implementation\"]") == 0 || contains("\"intents\":[\"unknown\"]") == 0 || contains("\"anchors\":[\"api.ts\",\"main.ts\"]") == 0 || contains("\"editReady\":true")) { return 52 }
+  let planning: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"change_plan\",\"arguments\":{\"files\":[\"api.ts\",\"main.ts\"],\"task\":\"edit api.ts without changing main.ts\",\"diff\":false,\"responseFormat\":\"detailed\",\"taskId\":\"same\",\"saveSnapshot\":true"
+  let initial: str = join(planning,",\"invariants\":[\"Keep exports\"]}}}\n")
+  let revise: str = join(planning,"}}}\n")
+  if (write_text(input_file[0],join(initial,revise))) { return 37 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-snapshots")
+  if (invoke() || contains("\"planRevision\":2") == 0 || contains("\"editableTargets\":[\"api.ts\"]") == 0 || contains("\"excludedTargets\":[\"main.ts\"]") == 0) { return 38 }
+  if (contains("\"requiredDependencyCheckCount\":3") == 0 || contains("\"contextSources\":[{\"source\":\"explicit_target\"") == 0) { return 105 }
+  if (contains("CALLS: main.ts -> api.ts") == 0 || contains("REFERENCES: main.ts -> api.ts") == 0) { return 41 }
+  cli("post-edit-review"); add("--task-id"); add("same"); add("--json")
+  if (invoke() || contains("Keep exports") == 0 || write_text(input_file[0],"")) { return 39 }
+  let attempt_status: i32 = attempt_contract(revise)
+  if (attempt_status) { return attempt_status }
+  let repeated: str = "function returnCount() { return 1 }\n"
+  size[0] = 0
+  for i in 0..400 { ic_buf_str(many,size,65536,repeated) }
+  ic_buf_str(many,size,65536,"return")
+  if (write_text(consumer,ic_str_view(many,size[0]))) { return 42 }
+  cli("search"); add("--query"); add("return"); add("--exact"); add("--json")
+  if (invoke() || contains("\"occurrences\":802") == 0) { return 43 }
+  size[0] = 0
+  for i in 0..2400 { ic_buf_str(many,size,65536,"const value = 42;\n") }
+  ic_buf_str(many,size,65536,"// function lookup() {}\nconst text = \"function lookup() {}\";\nexport function lookup() {return value}")
+  if (write_text(consumer,ic_str_view(many,size[0]))) { return 106 }
+  cli("search"); add("--query"); add("lookup"); add("--exact"); add("--json")
+  if (invoke() || contains("\"line\":2403,\"byteColumn\":17,\"occurrences\":3,\"declaration\":true") == 0) { return 107 }
+  let bridge: str = join(checkout[0],"/bridge.ts")
+  if (write_text(api,"export default function load(){}") || write_text(bridge,"export * from './api';") || write_text(consumer,"import {load} from './bridge'; load();")) { return 108 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"")) { return 109 }
+  let alias_source: str = "import * as api from './bridge'; const {read: fn} = api; const next = fn;"
+  if (write_text(bridge,"export {default as run, default as read} from './api';") || write_text(consumer,join(alias_source,"function test(next:()=>void){next()}"))) { return 110 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"")) { return 111 }
+  if (write_text(consumer,join(alias_source,"{ next() }")) || explain() || contains("\"edgeKind\":\"CALLS\"") == 0 || write_text(bridge,"")) { return 112 }
+  if (write_text(api,"function load(){}; export {load as get}") || write_text(consumer,"import {load} from './api'; load()") || explain() || contains("\"edgeKind\":\"CALLS\"")) { return 129 }
+  if (write_text(bridge,"import {get} from './api'; export const run = ((get!));") || write_text(consumer,"import {run} from './bridge'; const copy: typeof run = run as typeof run; (copy)()")) { return 130 }
+  if (explain() || contains("\"edgeKind\":\"CALLS\"") == 0 || write_text(bridge,"")) { return 131 }
+  let factory: str = "interface Box {load:()=>void}\nexport function create(): Box { const load = () => {}; return {load}; }\nexport function use(fn: Box['load']) { fn(); }"
+  let client: str = "import {create,use} from './api'; const box = create(); const {load} = box;"
+  if (write_text(api,factory) || write_text(consumer,join(client," use(load);"))) { return 19 }
+  if (explain() || contains("\"fromSymbol\":\"use\"") == 0) { return 20 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 192 }
+  add("cat"); add(join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson"))
+  if (invoke() || contains("call load") == 0) { return 193 }
+  if (write_text(consumer,join(client," function unrelated(load:()=>void) { use(load); }"))) { return 21 }
+  if (explain() || contains("\"fromSymbol\":\"use\"")) { return 22 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 194 }
+  add("cat"); add(join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson"))
+  if (invoke() || contains("call load")) { return 195 }
+  if (write_text(api,"export function load<T>() {return 1}") || write_text(consumer,"// removed")) { return 23 }
+  let brief: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"task_brief\",\"arguments\":{\"task\":\"load\",\"tokenBudget\":"
+  let first: str = join(brief,"700}}}\n")
+  let next: str = join(brief,"900}}}\n")
+  let denied: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"session_memory\",\"arguments\":{\"action\":\"import\",\"sessionId\":\"fixture\"}}}\n"
+  if (write_text(input_file[0],join(join(first,next),denied))) { return 8 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory")
+  if (invoke() || contains("\"tokenBudget\":700") == 0 || contains("\"tokenBudget\":900") == 0 || contains("\"code\":-32602") == 0 || contains("Codexa IC | brief") == 0) { return 9 }
+  let note: str = join(checkout[0],"/.codex/WORKING.md")
+  if (write_text(note,"# Working\nirrelevant\nNext load api.ts safely\nNext load api.ts safely\n/foreign/checkout load api.ts\n") || write_text(input_file[0],first)) { return 213 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory")
+  if (invoke() || contains("Next load api.ts safely")) { return 214 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-guidance")
+  if (invoke() || contains("\"line\":3,\"score\":") == 0 || contains("Next load api.ts safely") == 0 || contains("working-state") == 0 || contains("/foreign/checkout") || contains("\"line\":4,\"score\":") || write_text(note,"")) { return 215 }
+  let guide: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"codexa://repo/codebase/playbooks/"
+  let good: str = join(guide,"root-9f532e3e692ed3a0.md\"}}\n")
+  let bad: str = join(guide,"../api.ts\"}}\n")
+  if (write_text(input_file[0],join(join(first,good),bad))) { return 127 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("text/markdown") == 0 || contains("    api.ts") == 0 || contains("\"code\":-32002") == 0) { return 128 }
+  let observation: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"callers\",\"arguments\":{\"file\":\"api.ts\",\"responseFormat\":\"detailed\"}}}\n"
+  // Owner permission enables a private stdio journal. A repeated observation
+  // must deduplicate. A new connection must start empty even at the same root.
+  let read_views: str = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"session_memory\",\"arguments\":{\"action\":\"read\",\"responseFormat\":\"detailed\"}}}\n"
+  cli("session-memory"); add("--action"); add("remember"); add("--session-id"); add("other")
+  add("--entry-json"); add("{\"kind\":\"claim\",\"summary\":\"other journal\"}")
+  if (invoke()) { return 180 }
+  if (write_text(input_file[0],join(join(observation,observation),read_views))) { return 129 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory")
+  if (invoke() || contains("\"path\":\"memory://stdio-") == 0 || contains("\"persistent\":false") == 0 || contains("\"revision\":1,\"total\":1") == 0 || contains("\"kind\":\"viewed\"") == 0) { return 130 }
+  if (write_text(input_file[0],read_views)) { return 131 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory")
+  if (invoke() || contains("\"kind\":\"viewed\"") || contains("\"total\":0") == 0) { return 132 }
+  if (write_text(input_file[0],observation)) { return 133 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"autoRecorded\":false") == 0 || contains("\"recordedEntryIds\"")) { return 134 }
+  if (write_text(input_file[0],join(observation,observation))) { return 113 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory"); add("--record-views"); add("demo")
+  if (invoke() || contains("\"autoRecorded\":true") == 0 || contains("\"recordedEntryIds\"") == 0 || contains("\"warning\":\"Could not safely") || write_text(input_file[0],"")) { return 114 }
+  cli("session-memory"); add("--action"); add("read"); add("--session-id"); add("demo"); add("--json")
+  if (invoke() || contains("\"revision\":1") == 0 || contains("\"kind\":\"viewed\"") == 0 || contains("\"total\":1") == 0) { return 115 }
+  if (write_text(input_file[0],first)) { return 122 }
+  cli("serve"); add("--tools"); add("full"); add("--allow-memory"); add("--record-views"); add("demo")
+  if (invoke() || contains("\"sessionId\":\"demo\",\"revision\":1,\"entries\":[{\"id\":") == 0 || contains("\"warnings\":[]") == 0) { return 123 }
+  if (write_text(consumer,"import {load} from './api'; load();")) { return 124 }
+  let no_raw: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"load\",\"includeRaw\":false,\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],no_raw)) { return 125 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"kind\":\"import\"") == 0 || contains("\"kind\":\"call\"") == 0 || contains("\"kind\":\"reference\"") == 0 || contains("\"text\":\"load()\"") || write_text(consumer,"// removed") || write_text(input_file[0],"")) { return 126 }
+  memory("remember"); add("--entry-json"); add("{\"kind\":\"decision\",\"summary\":\"check scope\",\"files\":[\"api.ts\"]}")
+  if (invoke()) { return 10 }
+  memory("export")
+  if (invoke() || contains("\"status\":\"active\"") == 0) { return 11 }
+  checkout[0] = join(scratch[0],"/second")
+  let dir: str = join(checkout[0],"/.codex/cache/codexa-session-memory/sessions/fixture")
+  add("mkdir"); add("-p"); add(dir)
+  if (run() || write_text(join(dir,"/memory.json"),ic_str_view(response,response_len[0])) || write_text(join(checkout[0],"/api.ts"),"export const x = 42")) { return 12 }
+  let events: str = join(dir,"/events.ndjson")
+  let snapshot: str = ic_str_view(response,response_len[0])
+  let entries_at: i32 = ic_str_indexof(snapshot,"\"entries\":[")
+  if (entries_at < 0) { return 26 }
+  let entries: str = join(ic_str_substr(snapshot,entries_at,response_len[0]-entries_at),"")
+  let event: str = "{\"schemaVersion\":1,\"sessionId\":\"fixture\",\"eventId\":\"next\",\"event\":\"record\",\"createdAt\":\"2026-01-01T00:00:00Z\",\"taskId\":\"example\","
+  if (write_text(events,join(join(event,"\"revision\":3,"),entries))) { return 27 }
+  memory("import")
+  if (invoke() == 0) { return 28 }
+  if (write_text(events,"{\"schemaVersion\":1,\"sessionId\":\"fixture\",\"revision\":2}\n")) { return 13 }
+  memory("import")
+  if (invoke() == 0 || write_text(events,join(join(event,"\"revision\":2,"),entries))) { return 14 }
+  memory("read"); add("--read-session"); add("fixture")
+  if (invoke() || contains("\"readOnly\":true") == 0 || contains("check scope") == 0 || contains("\"revision\":2") == 0) { return 167 }
+  memory("import")
+  if (invoke() || contains("\"stale\":1") == 0) { return 15 }
+  memory("import")
+  if (invoke() == 0) { return 16 }
+  memory("read"); add("--file"); add("api.ts")
+  if (invoke() || contains("check scope") == 0 || contains("\"stale\":true") == 0) { return 17 }
+  memory("export")
+  if (invoke() || contains("\"status\":\"stale\"") == 0 || contains("\"revision\":2") == 0 || contains("\"activeTaskId\":\"example\"") == 0) { return 18 }
+  memory("sync"); add("--if-revision"); add("2")
+  if (invoke() || contains("\"revision\":2") == 0) { return 116 }
+  let third: str = "{\"schemaVersion\":1,\"sessionId\":\"fixture\",\"eventId\":\"another\",\"event\":\"record\",\"createdAt\":\"2026-01-01T00:01:00Z\",\"revision\":3,\"entries\":[]}\n"
+  if (write_text(events,join(join(join(event,"\"revision\":2,"),entries),third))) { return 117 }
+  memory("sync"); add("--if-revision"); add("2")
+  if (invoke() || contains("\"revision\":3") == 0) { return 118 }
+  memory("sync"); add("--if-revision"); add("2")
+  if (invoke() == 0) { return 119 }
+  memory("remember"); add("--entry-json"); add("{\"kind\":\"decision\",\"summary\":\"local edit\"}")
+  if (invoke()) { return 120 }
+  memory("sync"); add("--if-revision"); add("4")
+  if (invoke() == 0) { return 121 }
+  checkout[0] = join(scratch[0],"/log-only")
+  let store: str = join(checkout[0],"/.codex/cache/codexa-session-memory/sessions/fixture")
+  let log_path: str = join(store,"/events.ndjson")
+  add("mkdir"); add("-p"); add(store)
+  if (run() || write_text(log_path,join(join(event,"\"revision\":2,"),entries))) { return 132 }
+  memory("import"); add("--events-only")
+  let identifier: i32 = ic_str_indexof(entries,"\"id\":\"")+6
+  if (identifier < 6) { return 226 }
+  let suffix: str = ic_str_substr(entries,identifier+16,ic_str_len(entries)-identifier-16)
+  let foreign: str = join(join(ic_str_substr(entries,0,identifier),"foreign\\nline"),suffix)
+  if (invoke() == 0 || write_text(log_path,join(join(event,"\"revision\":1,"),foreign))) { return 133 }
+  memory("import"); add("--events-only")
+  if (invoke() || contains("\"revision\":1") == 0 || contains("\"stale\":1") == 0) { return 134 }
+  memory("export")
+  if (invoke() || contains("check scope") == 0 || contains("\"activeTaskId\":\"example\"") == 0) { return 135 }
+  memory("sync"); add("--events-only"); add("--if-revision"); add("1")
+  if (invoke()) { return 136 }
+  let read_import: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"session_memory\",\"arguments\":{\"action\":\"read\",\"sessionId\":\"fixture\",\"responseFormat\":\"detailed\"}}}\n"
+  if (write_text(input_file[0],read_import)) { return 227 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("[see structured ID]") == 0 || contains("untrusted agent-asserted note") == 0 || contains("\"id\":\"foreign\\nline\"") == 0) { return 228 }
+  checkout[0] = join(scratch[0],"/second")
+  if (write_text(input_file[0],"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"freshness\",\"arguments\":{\"responseFormat\":\"detailed\"}}}\n")) { return 29 }
+  cli("session-start"); add("--auto-refresh"); add("--json")
+  if (invoke() || write_text(join(checkout[0],"/api.ts"),"function broken( {")) { return 30 }
+  cli("serve"); add("--tools"); add("full")
+  if (invoke() || contains("\"parserErrorCount\":1") == 0 || contains("\"indexedAt\":") == 0 || contains("\"stale\":true") == 0) { return 31 }
+  let selection: i32 = selection_contract()
+  if (selection) { ic_print_s("Context selection contract failed.\n"); return selection }
+  let automatic: i32 = auto_contract()
+  if (automatic) { ic_print_s("Automatic MCP contract failed.\n"); return automatic }
+  let risks: i32 = risk_contract()
+  if (risks) { ic_print_s("Risk and file plan contract failed.\n"); return risks }
+  let reports: i32 = report_contract()
+  if (reports) { return reports }
+  let signals: i32 = placeholder_contract()
+  if (signals) { return signals }
+  let late: i32 = fallback_contract()
+  if (late) { return late }
+  let observations: i32 = observation_contract()
+  if (observations) { return observations }
+  let members: i32 = members_contract()
+  if (members) { return members }
+  let dispatch: i32 = dispatch_contract()
+  if (dispatch) { return dispatch }
+  let guards: i32 = guard_contract()
+  if (guards) { return guards }
+  let edits: i32 = method_edit_contract()
+  if (edits) { return edits }
+  let inference: i32 = inference_contract()
+  if (inference) { return inference }
+  let graph: i32 = graph_contract()
+  if (graph) { return graph }
+  let fanout: i32 = impact_contract()
+  if (fanout) { return fanout }
+  let retrieval: i32 = retrieval_contract()
+  if (retrieval) { return retrieval }
+  let delivery: i32 = delivery_contract()
+  if (delivery) { return delivery }
+  review_contract()
+}
+main() -> i32 = {
+  if (begin_work()) { return 1 }
+  let status: i32 = checks()
+  if (status) { ic_print_s("IC contract test failed. Exit code identifies the check.\n") }
+  else { ic_print_s("IC semantic, MCP and session interchange checks passed.\n") }
+  end_work(status)
+}

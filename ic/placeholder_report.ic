@@ -1,0 +1,129 @@
+ph_decimal(cents: i32) -> void = {
+  num(cents/100); put(".")
+  if (cents%100 < 10) { put("0") }
+  num(cents%100)
+}
+ph_finding(i: i32,json: i32) -> void = {
+  let path: str = paths[ph_file[i]]
+  let k: i32 = ph_kind[i]
+  let category: str = ph_name(ph_category(k))
+  let context: str = ph_label(ph_context[i])
+  let confidence: str = ph_context[i] == 0 && k <= 3 ? "derived" : "heuristic"
+  if (json) {
+    put("{\"path\":"); quoted(path); put(",\"line\":"); num(ph_row[i])
+    put(",\"signal\":\"placeholder."); put(category); put("\",\"category\":"); quoted(category)
+    put(",\"score\":"); ph_decimal(ph_score[i]); put(",\"confidence\":"); quoted(confidence)
+    put(",\"source\":\"heuristic\",\"context\":"); quoted(context)
+    put(",\"reason\":\""); put(context); put(": "); put(ph_reason(k)); put("\"}")
+  } else {
+    put("- "); put(path); put(":"); num(ph_row[i]); put(" placeholder."); put(category)
+    put(" score "); ph_decimal(ph_score[i]); put(" "); put(confidence)
+    put("  "); put(context); put(": "); put(ph_reason(k)); put("\n")
+  }
+}
+ph_json(total: i32,excluded: i32,hidden: i32,limit: i32) -> void = {
+  put("],\"findings\":"); num(finding_count[0])
+  put(",\"totalFindings\":"); num(total)
+  put(",\"excludedByFilter\":"); num(excluded)
+  put(",\"hiddenByLimit\":"); num(hidden)
+  put(",\"filters\":{\"includeDocs\":"); boolean(include_docs[0])
+  put(",\"includeGenerated\":"); boolean(include_generated[0])
+  put(",\"includeTests\":"); boolean(include_tests[0]); put("}")
+  put(",\"skipped\":"); num(skipped[0])
+  put(",\"truncated\":"); boolean(hidden > 0 || finding_count[0] > limit)
+  put(",\"categories\":{")
+  let count: i32 = 0
+  for c in 0..6 {
+    if (ph_counts[c]) {
+      if (count) { put(",") }
+      quoted(ph_name(c)); put(":"); num(ph_counts[c]); count += 1
+    }
+  }
+  put("},\"topFiles\":[")
+  for j in 0..ph_group_n[0] {
+    if (j) { put(",") }
+    put("{\"path\":"); quoted(paths[ph_group_file[j]])
+    put(",\"count\":"); num(ph_group_count[j]); put(",\"score\":"); ph_decimal(ph_group_score[j])
+    put(",\"categories\":[")
+    count = 0
+    for c in 0..6 {
+      if (ph_group_mask[j] & (1 << c)) {
+        if (count) { put(",") }
+        quoted(ph_name(c)); count += 1
+      }
+    }
+    put("]}")
+  }
+  put("],\"rankedFindings\":[")
+  for j in 0..ph_shown[0] {
+    if (j) { put(",") }
+    ph_finding(12+j,1)
+  }
+  put("]}\n")
+}
+ph_preview(excluded: i32,hidden: i32,budget: i32) -> void = {
+  let stop: i32 = written[0]+budget*4-60
+  put("Codexa placeholder report\nFindings: "); num(ph_shown[0])
+  if (hidden) { put(" shown, "); num(hidden); put(" hidden by limit") }
+  if (excluded) { put(", "); num(excluded); put(" excluded by context filters") }
+  if (skipped[0]) { put(", "); num(skipped[0]); put(" skipped files") }
+  put("\nFilters: tests "); put(include_tests[0] ? "included" : "excluded")
+  put(", docs "); put(include_docs[0] ? "included" : "excluded")
+  put(", generated "); put(include_generated[0] ? "included" : "excluded")
+  put("\n\nCategories:\n")
+  for c in 0..6 {
+    if (ph_counts[c]) { put("- "); put(ph_name(c)); put(": "); num(ph_counts[c]); put("\n") }
+  }
+  if (ph_shown[0] == 0) { put("- none\n") }
+  put("\nTop files:\n")
+  for j in 0..ph_group_n[0] {
+    let mark: i32 = written[0]
+    put("- "); put(paths[ph_group_file[j]]); put(": "); num(ph_group_count[j]); put(" finding(s), score "); ph_decimal(ph_group_score[j]); put("\n")
+    if (written[0] > stop) { written[0] = mark; put("Preview truncated. Increase the token budget.\n"); return }
+  }
+  if (ph_shown[0] == 0) { put("- none\n") }
+  put("\nFindings:\n")
+  if (ph_shown[0] == 0) { put("- none\n") }
+  for j in 0..ph_shown[0] {
+    let mark: i32 = written[0]
+    ph_finding(12+j,0)
+    if (written[0] > stop) { written[0] = mark; put("Preview truncated. Increase the token budget.\n"); return }
+  }
+}
+placeholder_report(limit: i32,json: i32) -> i32 = {
+  let budget: i32 = integer(opt("--budget","2400"))
+  if (limit < 1 || limit > 1000 || budget < 500 || budget > 8000) { return 1 }
+  let n: i32 = discover()
+  if (n < 0) { return 3 }
+  let inventory: i32 = serving[0] && (response_format[0] == 2 || view_size[0])
+  if (inventory) { index_paths(n); compiler_paths(); ic_hash_begin(); hash_compiler_config() }
+  let excluded: i32 = 0
+  let total: i32 = 0
+  finding_count[0] = 0; ph_shown[0] = 0; ph_group_n[0] = 0
+  for c in 0..6 { ph_counts[c] = 0 }
+  written[0] = 0; overflow[0] = 0
+  if (json) { put("{\"engine\":\"instacalc\",\"command\":\"placeholder-report\",\"results\":[") }
+  for i in 0..n {
+    let size: i32 = read_source(i)
+    if (inventory) { sizes[i] = size }
+    if (size < 0) { skipped[0] += 1; continue }
+    if (inventory) { ic_hash_add(paths[i]); ic_hash_add(ic_str_view(source,size)) }
+    let ctx: i32 = placeholder_context(paths[i])
+    ph_ctx[0] = ctx
+    let filtered: i32 = (ctx == 1 && include_tests[0] == 0) || (ctx == 2 && include_docs[0] == 0) || (ctx == 3 && include_generated[0] == 0)
+    scan_signals(i,size,json,filtered ? -1 : limit)
+    total += ph_size[0]
+    if (filtered) { excluded += ph_size[0] }
+    else if (ph_size[0]) { ph_merge(i,limit) }
+  }
+  if (inventory) { ic_hash_end(state_hash); rpc_scanned[0] = skipped[0] == 0 }
+  let hidden: i32 = total-excluded-ph_shown[0]
+  if (json) { ph_json(total,excluded,hidden,limit) }
+  if (json == 0 || serving[0]) {
+    let mark: i32 = written[0]
+    ph_preview(excluded,hidden,budget)
+    if (serving[0]) { capture_text(mark) }
+  }
+  if (overflow[0]) { return 5 }
+  0
+}

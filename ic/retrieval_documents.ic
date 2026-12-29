@@ -1,0 +1,217 @@
+// Bounded parity path for identifier and file queries.
+// The caller validates a clean <=64-file graph, ranks every file, preserves
+// decoder state, and owns lane_* plus the sorted lane_reason accumulator.
+@static let lane_length: f64[128] = {0.0}
+@static let lane_tf: f64[1024] = {0.0}
+@static let lane_usages: i32[128] = {0}
+@static let lane_query_buf: u8[2048] = {0}
+@static let lane_input: u8[65536] = {0}
+@static let lane_normal: u8[131072] = {0}
+@static let lane_query_n, lane_bad: i32[1] = {0}
+
+lane_normalize(value: str) -> i32 = {
+  let n: i32 = ic_str_len(value)
+  if (n >= 65536) { lane_bad[0] = 1; return -1 }
+  n = ic_str_copy(value,lane_input,65536)
+  let m: i32 = normalize(lane_input,n,lane_normal,131072)
+  if (m < 0) { lane_bad[0] = 1 }
+  m
+}
+
+// buildDocuments tokenizes each value to a unique set before applying its
+// weight. Count all unique non-stop terms for BM25 length and the requested
+// term for tf; only matching values contribute a reason.
+@static let lane_values: str[128] = {""}
+lane_add(id: i32,value: str,weight: i32,prefix: str,label: str) -> void = {
+  if (ic_str_len(value) == 0 || weight <= 0 || lane_bad[0]) { return }
+  let n: i32 = lane_normalize(value)
+  if (n <= 0) { return }
+  let slots: i32[256] = {0}
+  let used: i32 = 0
+  let at: i32 = 0
+  let matched: i32 = 0
+  let text: str = ic_str_view(lane_normal,n)
+  while (at < n) {
+    while (at < n && lane_normal[at] == 32) { at += 1 }
+    let start: i32 = at
+    while (at < n && lane_normal[at] != 32) { at += 1 }
+    if (at-start < 2) { continue }
+    let token: str = part(text,start,at)
+    if (retrieval_term(token) == 0) { continue }
+    let slot: i32 = sem_slot(token)%256
+    while (slots[slot] && same(lane_values[slots[slot]-1],token) == 0) { slot = (slot+1)%256 }
+    if (slots[slot]) { continue }
+    if (used >= 128) { lane_bad[0] = 1; return }
+    lane_values[used] = token; used += 1; slots[slot] = used
+    lane_length[id] += f64(weight)
+    for i in 0..lane_terms[0] {
+      if (same(token,lane_term[i])) {
+        lane_tf[id*8+i] += f64(weight)
+        lane_mask[id] = lane_mask[id] | (1 << i); matched = 1
+      }
+    }
+  }
+  if (matched) { lane_reason(id,prefix,label) }
+}
+
+lane_match(value: str) -> f64 = {
+  let n: i32 = lane_normalize(value)
+  if (n <= 0) { return 0.0 }
+  score(lane_normal,n,lane_query_buf,lane_query_n[0],lane_vocab,lane_vocab_len[0])
+}
+
+lane_max4(a: f64,b: f64,c: f64,d: f64) -> f64 = {
+  let v: f64 = a
+  if (b > v) { v = b }
+  if (c > v) { v = c }
+  if (d > v) { v = d }
+  v
+}
+
+lane_symbol_add(id: i32,value: f64,prefix: str,label: str) -> void = {
+  if (value <= 0.0) { return }
+  lane_symbol[id] += value; lane_reason(id,prefix,label)
+}
+
+lane_stem(path: str) -> str = {
+  let base: i32 = basename_at(path)
+  let stem: str = part(path,base,ic_str_len(path))
+  let dot: i32 = -1
+  for i in 0..ic_str_len(stem) { if (byte_at(stem,i) == 46) { dot = i } }
+  dot < 0 ? stem : part(stem,0,dot)
+}
+
+lane_risk(id: i32,reason: str) -> void = {
+  let colon: i32 = ic_byte_index(reason,58,0)
+  if (colon > 0) {
+    let signal: str = part(reason,0,colon)
+    lane_add(id,signal,2,"risk ",signal)
+    lane_add(id,part(reason,colon+1,ic_str_len(reason)),1,"risk ",signal)
+  }
+}
+
+lane_documents_facts() -> void = {
+  for i in 0..facts_count[0] {
+    let id: i32 = fact_from[i]
+    if (id < 0 || id >= file_count[0] || id >= 128) { continue }
+    if (fact_kind[i] >= 0 && fact_kind[i]/3 != 10) { continue }
+    let doc: i32 = store_doc(fact_body[i])
+    if (doc == 0) { lane_bad[0] = 1; return }
+    if (fact_kind[i] == -1) {
+      let name: str = prop(doc,"name")
+      let qualified: str = prop(doc,"qualifiedName")
+      let kind: str = prop(doc,"kind")
+      let weight: i32 = fact_public[i] ? 3 : 2
+      lane_add(id,name,weight,"symbol ",name)
+      lane_add(id,qualified,weight,"symbol ",qualified)
+      lane_add(id,kind,2,"symbol kind ",kind)
+      let decorators: str = raw[field(doc,"decorators")]
+      if (same(decorators,"[]") == 0) { lane_add(id,decorators,2,"decorator ",name) }
+      let value: f64 = lane_max4(lane_match(name),lane_match(qualified),lane_match(paths[id]),0.0)
+      if (value > 0.0) { lane_symbol_add(id,value+(fact_public[i] ? 4.0 : 1.0),"symbol ",qualified) }
+    } else if (fact_kind[i] == -2) {
+      lane_usage_fact(id,doc)
+    } else if (fact_kind[i] == -3) {
+      let spec: str = prop(doc,"specifier")
+      let imported: str = prop(doc,"importedName")
+      let local: str = prop(doc,"localName")
+      let resolved: str = prop(doc,"resolvedPath")
+      lane_add(id,spec,2,"import ",spec)
+      lane_add(id,imported,1,"imported ",imported)
+      lane_add(id,local,1,"local import ",local)
+      lane_add(id,resolved,1,"imports ",resolved)
+      let value: f64 = lane_max4(lane_match(spec),lane_match(imported),lane_match(local),lane_match(resolved))
+      if (value > 0.0) { lane_symbol_add(id,value+1.0,"import ",spec) }
+    } else if (same(prop(doc,"edgeKind"),"RISK")) {
+      lane_risk(id,prop(doc,"reason"))
+    }
+  }
+}
+
+// IC graphs store ranges instead of source excerpts. Decode only against
+// retained bytes from this inventory. The fast path requires ASCII offsets.
+lane_usage(id: i32,name: str,kind: str,text: str,weight: i32) -> void = {
+  if (lane_usages[id] < 80) {
+    lane_add(id,name,weight,"usage ",name)
+    lane_add(id,text,1,"usage text ",name)
+    lane_add(id,kind,1,"usage kind ",kind)
+    lane_usages[id] += 1
+  }
+  let value: f64 = lane_max4(lane_match(name),lane_match(text),lane_match(paths[id]),0.0)
+  if (value > 1.0) { lane_symbol_add(id,value-1.0,"usage ",name) }
+}
+lane_usage_fact(id: i32,doc: i32) -> void = {
+  let name: str = prop(doc,"name")
+  let kind: str = prop(doc,"kind")
+  if (graph_source[0] == 1) {
+    lane_usage(id,name,kind,prop(doc,"text"),same(prop(doc,"confidence"),"authoritative") ? 2 : 1)
+    return
+  }
+  if (same(kind,"reference")) {
+    let buf: u8[512] = {0}
+    if (ic_str_len(name) > 480) { lane_bad[0] = 1; return }
+    ic_copy_at(buf,0,"identifier reference "); ic_copy_at(buf,21,name)
+    lane_usage(id,name,kind,ic_str_view(buf,21+ic_str_len(name)),1)
+    return
+  }
+  let range: i32 = field(doc,"range")
+  let a: i32 = integer(raw[field(range,"startByte")])
+  let b: i32 = integer(raw[field(range,"endByte")])
+  let end: i32 = retained_end[id]
+  let start: i32 = end-sizes[id]
+  if (start < 0 || a < 0 || b <= a || b > sizes[id]) { lane_bad[0] = 1; return }
+  let text: str = part(ic_str_view(retained,end),start+a,start+b)
+  lane_usage(id,name,kind,text,same(kind,"import") ? 2 : 1)
+}
+
+lane_documents(q: str) -> i32 = {
+  lane_bad[0] = 0
+  let qn: i32 = ic_str_copy(q,lane_input,65536)
+  lane_query_n[0] = normalize(lane_input,qn,lane_query_buf,2048)
+  if (lane_query_n[0] <= 0) { return 0 }
+  for id in 0..file_count[0] {
+    if (rank_dirty[id] || ic_str_len(facts_file[id]) == 0) { return 0 }
+    let end: i32 = retained_end[id]
+    if (sizes[id] < 0 || end < sizes[id]) { return 0 }
+    if (graph_source[0] != 1) {
+      for k in (end-sizes[id])..end { if (retained[k] >= 128) { return 0 } }
+    }
+    lane_length[id] = 0.0
+    for j in 0..lane_terms[0] { lane_tf[id*8+j] = 0.0 }
+    let stem: str = lane_stem(paths[id])
+    let exact: f64 = lane_max4(lane_match(paths[id]),lane_match(part(paths[id],basename_at(paths[id]),ic_str_len(paths[id]))),lane_match(stem),0.0)
+    if (exact >= 6.0) {
+      lane_exact[id] = exact+8.0
+      lane_reason(id,"exact file/path ",stem)
+    }
+    lane_usages[id] = 0
+    lane_add(id,paths[id],3,"","path")
+    lane_add(id,group_name(paths[id]),2,"","module")
+    lane_add(id,lane_stem(paths[id]),3,"","file stem")
+    lane_add(id,source_language(paths[id]),1,"","language")
+  }
+  lane_documents_facts()
+  if (lane_bad[0]) { return 0 }
+  for id in 0..file_count[0] {
+    if (graph_source[0] != 1) { focus_outer(-1,id,q) }
+  }
+  if (lane_bad[0]) { return 0 }
+  let docs: f64 = f64(file_count[0])
+  let total: f64 = 0.0
+  let frequency: f64[8] = {0.0}
+  for id in 0..file_count[0] {
+    if (lane_length[id] < 1.0) { lane_length[id] = 1.0 }
+    total += lane_length[id]
+    for i in 0..lane_terms[0] { if (lane_tf[id*8+i] > 0.0) { frequency[i] += 1.0 } }
+  }
+  let average: f64 = total/docs
+  for id in 0..file_count[0] {
+    if (lane_mask[id] == 0) { continue }
+    for i in 0..lane_terms[0] {
+      let tf: f64 = lane_tf[id*8+i]
+      if (tf > 0.0) { lane_bm25[id] += bm25(tf,frequency[i],docs,lane_length[id],average) }
+    }
+    lane_bm25[id] += log2((file_score[id] > 0.0 ? file_score[id] : 0.0)+1.0)*0.25
+  }
+  lane_bad[0] == 0
+}

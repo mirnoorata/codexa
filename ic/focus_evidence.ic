@@ -1,0 +1,137 @@
+// For a single named declaration, bind the selected readers to actual
+// first-hop edges. Keep the general retrieval path for ambiguous tasks.
+@static let focus_seed: i32[1] = {0}
+@static let focus_uses, focus_enclosing, focus_tier: i32[40] = {0}
+@static let focus_call, focus_reason: str[40] = {""}
+focus_outer(slot: i32,id: i32,q: str) -> void = {
+  let end: i32 = retained_end[id]
+  let size: i32 = sizes[id]
+  if (size < 1 || end < size) { return }
+  ic_copy_at(source,0,part(ic_str_view(retained,end),end-size,end))
+  let saved: i32 = incomplete[0]
+  let n: i32 = sem_tokens(size,ends(paths[id],".py"))
+  let partial: i32 = incomplete[0]
+  incomplete[0] = saved
+  if (partial) { return }
+  enclosing_calls(slot,id,q,n)
+}
+// A negative slot collects BM25 evidence. Packet sites reuse the tokens
+// already scanned for exact identifiers and retain only live source views.
+enclosing_calls(slot: i32,id: i32,q: str,n: i32) -> void = {
+  let end: i32 = retained_end[id]
+  let size: i32 = sizes[id]
+  // A call containing the requested identifier also matches the query
+  // as a token. A backwards scan finds the next match in constant time.
+  let next: i32 = n
+  let i: i32 = n
+  while (i > 4) {
+    i -= 1
+    if (same(sx[i],q)) { next = i; continue }
+    if (same(sx[i+1],"(") == 0 || sem_word(sx[i]) == 0 || pair_at[i+1] <= i+1) { continue }
+    if (pair_at[i+1] <= next && (slot >= 0 || lane_path[0] == 0 || same(sx[i-1],".") == 0)) { continue }
+    if (same(sx[i],"if") || same(sx[i],"for") || same(sx[i],"while") || same(sx[i],"switch") || same(sx[i-1],"function") || same(sx[i-1],"def")) { continue }
+    // Only join adjacent tokens. Never copy comments between a receiver
+    // and its method into the metadata when snippets are disabled.
+    let start: i32 = i
+    while (start >= 6 && same(sx[start-1],".") && sem_word(sx[start-2]) && sb[start-2] == sa[start-1] && sb[start-1] == sa[start]) { start -= 2 }
+    let name: str = part(ic_str_view(retained,end),end-size+sa[start],end-size+sb[i])
+    if (ic_str_len(name) > 128 || ic_byte_index(name,10,0) >= 0) { continue }
+    if (slot == -2) {
+      let close: i32 = pair_at[i+1]
+      if (close < n && sb[close]-sa[start] <= 320 && site_count[0] < 50) {
+        packet_site(id,start,close,"call")
+        site_parent[site_count[0]-1] = name
+      }
+    } else if (slot < 0) {
+      let close: i32 = pair_at[i+1]
+      if (close < n && sb[close]-sa[start] <= 512) {
+        lane_usage(id,name,"call",part(ic_str_view(retained,end),end-size+sa[start],end-size+sb[close]),1)
+      }
+    } else { focus_call[slot] = name; focus_enclosing[slot] += 1 }
+  }
+}
+focus_bind(count: i32,q: str,focused: i32) -> i32 = {
+  if (focused || semantic[0] || rerank_enabled[0] || task_overlay[0] || count < 1 || count > 40 || ic_str_len(q) == 0 || ic_str_len(q) > 128 || sem_word(q) == 0 || response_format[0] != 2 || retained_size[0] > 2097152) { return -1 }
+  for i in 0..ic_str_len(q) { if (ident(byte_at(q,i)) == 0) { return -1 } }
+  let seed: i32 = -1
+  let slots: u8[65536] = {0}
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    if (role[id] == 1) {
+      if (seed >= 0 || definition[id] == 0) { return -1 }
+      seed = id
+    }
+    slots[id] = u8(j+1)
+    focus_uses[j] = 0; focus_enclosing[j] = 0; focus_call[j] = ""
+  }
+  if (seed < 0 || graph_available() == 0) { return -1 }
+  let found: i32 = 0
+  for i in 0..facts_count[0] {
+    let id: i32 = fact_from[i]
+    let kind: i32 = fact_kind[i]
+    if (kind != -1 && kind != -2) { continue }
+    let name: str = kind == -1 ? fact_key[i] : usage_name[i]
+    if (ic_str_len(name) != ic_str_len(q)+2 || same(part(name,1,ic_str_len(name)-1),q) == 0) { continue }
+    if (kind == -1) {
+      if (id != seed || found) { return -1 }
+      found = 1
+    } else if (slots[id]) { focus_uses[i32(slots[id])-1] += 1 }
+  }
+  if (found == 0) { return -1 }
+  for j in 0..count {
+    let id: i32 = ranked[j]
+    if (id == seed) { continue }
+    let edge: i32 = fact_out[id]
+    while (edge && fact_to[edge-1] != seed) { edge = fact_next_out[edge-1] }
+    if (edge == 0 || focus_uses[j] == 0) { return -1 }
+    focus_outer(j,id,q)
+  }
+  facts_live[0] = 1
+  seed
+}
+focus_match(slot: i32,id: i32,q: str) -> void = {
+  let target: i32 = focus_seed[0]
+  // Natural target plus an exact symbol match, as in the context query.
+  let requested: i32 = ic_str_len(q) == 0
+  let boost: i32 = requested ? 100 : 100+11
+  let tier: i32 = 0
+  put(",\"reasons\":[")
+  if (id == target) {
+    if (requested) { quoted("requested file") }
+    else { put("\"natural task target\",\"symbol exact "); put_escaped(q); put("\"") }
+  } else {
+    let start: i32 = written[0]
+    let saved: i32 = used[0]
+    ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+    tier = impact_reasons(id,target)
+    ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
+    focus_reason[slot] = part(output(),start,written[0])
+    boost = tier == 0 ? 10 : tier == 1 ? 6 : 3
+  }
+  focus_tier[slot] = tier
+  if (focus_uses[slot]) { put(",\"usage exact "); put_escaped(q); put("\"") }
+  if (focus_enclosing[slot]) { put(",\"usage token "); put_escaped(focus_call[slot]); put("\"") }
+  put("],\"rank\":"); rank_number(file_score[id]+f64(boost+10*focus_uses[slot]+6*focus_enclosing[slot]))
+  put(",\"tier\":"); quoted(tier == 0 ? "authoritative" : "derived"); put("}")
+}
+
+// Project only the scope already selected by planning. A file request
+// carries no implicit symbol evidence or natural language query.
+focus_plan(count: i32) -> i32 = {
+  if (response_format[0] != 2 || count < 1 || count > 40 || scope_count[0] != 1 || has("--symbol") || has("--task") || has("--query")) { return -1 }
+  let seed: i32 = file_id(scope_files[0])
+  if (seed < 0 || in_scope[seed] == 0 || graph_available() == 0) { return -1 }
+  let found: i32 = 0
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    focus_uses[i] = 0; focus_enclosing[i] = 0
+    if (id == seed) { found = 1; continue }
+    if (in_scope[id]) { return -1 }
+    let edge: i32 = fact_out[id]
+    while (edge && fact_to[edge-1] != seed) { edge = fact_next_out[edge-1] }
+    if (edge == 0) { return -1 }
+  }
+  if (found == 0) { return -1 }
+  facts_live[0] = 1
+  seed
+}

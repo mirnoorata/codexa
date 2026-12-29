@@ -1,0 +1,168 @@
+// Strictly project the portable manifest before assigning its canonical ID.
+// Unknown keys and duplicate fields are rejected even in optional records.
+manifest_keys(obj: i32,names: str) -> i32 = {
+  if (kind_of[obj] != 123) { return 0 }
+  let i: i32 = obj+1
+  while (i < after[obj]) {
+    let a: i32 = 0
+    let known: i32 = 0
+    for k in 0..(ic_str_len(names)+1) {
+      if (k == ic_str_len(names) || byte_at(names,k) == 32) {
+        if (same(value[i],part(names,a,k))) { known = 1; break }
+        a = k+1
+      }
+    }
+    if (known == 0) { return 0 }
+    i = after[i+1]
+  }
+  1
+}
+manifest_string(id: i32,limit: i32) -> i32 = {
+  if (kind_of[id] != 34) { return 0 }
+  let s: str = value[id]
+  let a: i32 = 0
+  let b: i32 = ic_str_len(s)
+  while (a < b && byte_at(s,a) <= 32) { a += 1 }
+  while (b > a && byte_at(s,b-1) <= 32) { b -= 1 }
+  value[id] = part(s,a,b)
+  b > a && b-a <= limit && clean_text(value[id])
+}
+manifest_name(id: i32) -> i32 = {
+  if (manifest_string(id,160) == 0) { return 0 }
+  for j in 0..ic_str_len(value[id]) {
+    let c: i32 = byte_at(value[id],j)
+    if (ident(c) == 0 && c != '.' && c != '/' && c != '-' && c != ':') { return 0 }
+  }
+  1
+}
+manifest_number(id: i32) -> i32 = {
+  if (id == 0) { return 1 }
+  if (kind_of[id] != 48 || ic_str_len(raw[id]) > 16) { return 0 }
+  for j in 0..ic_str_len(raw[id]) {
+    let c: i32 = byte_at(raw[id],j)
+    if (c < 48 || c > 57) { return 0 }
+  }
+  ic_str_len(raw[id]) < 16 || compare_path(raw[id],"9007199254740991") <= 0
+}
+hex_digest(s: str) -> i32 = {
+  if (ic_str_len(s) != 64) { return 0 }
+  for j in 0..64 {
+    let c: i32 = byte_at(s,j)
+    if ((c < 48 || c > 57) && (c < 97 || c > 102)) { return 0 }
+  }
+  1
+}
+manifest_ok(doc: i32) -> i32 = {
+  if (manifest_keys(doc,"schemaVersion kind binding run checks attachments producer") == 0) { return 0 }
+  let binding: i32 = field(doc,"binding")
+  if (manifest_keys(binding,"taskId headCommit workspaceStateDigest") == 0 || manifest_name(field(binding,"taskId")) == 0) { return 0 }
+  let run: i32 = field(doc,"run")
+  if (manifest_keys(run,"id category outcome startedAt finishedAt durationMs") == 0 || manifest_name(field(run,"id")) == 0 || manifest_string(field(run,"category"),160) == 0 || manifest_number(field(run,"durationMs")) == 0) { return 0 }
+  for k in 0..2 {
+    let stamp: i32 = field(run,k ? "startedAt" : "finishedAt")
+    if (stamp && (manifest_string(stamp,80) == 0 || ic_iso_date(value[stamp]) == 0)) { return 0 }
+  }
+  let producer: i32 = field(doc,"producer")
+  if (producer) {
+    let version: i32 = field(producer,"version")
+    if (manifest_keys(producer,"name version") == 0 || manifest_string(field(producer,"name"),160) == 0 || (version && manifest_string(version,80) == 0)) { return 0 }
+  }
+  for k in 0..2 {
+    let arr: i32 = field(doc,k ? "attachments" : "checks")
+    if (k && arr == 0) { continue }
+    if (kind_of[arr] != 91) { return 0 }
+    let i: i32 = arr+1
+    let count: i32 = 0
+    while (i < after[arr]) {
+      count += 1
+      if (count > (k ? 40 : 100)) { return 0 }
+      if (k) {
+        let media: i32 = field(i,"mediaType")
+        if (manifest_keys(i,"name sha256 sizeBytes mediaType") == 0 || manifest_string(field(i,"name"),160) == 0 || manifest_number(field(i,"sizeBytes")) == 0) { return 0 }
+        if (media && manifest_string(media,120) == 0) { return 0 }
+        if (field(i,"sha256") && hex_digest(prop(i,"sha256")) == 0) { return 0 }
+      } else {
+        let summary: i32 = field(i,"summary")
+        if (manifest_keys(i,"kind target outcome summary") == 0 || manifest_name(field(i,"target")) == 0 || (summary && manifest_string(summary,500) == 0)) { return 0 }
+      }
+      i = after[i]
+    }
+  }
+  1
+}
+canonical(id: i32) -> void = {
+  if (kind_of[id] == 34) { quoted(value[id]); return }
+  if (kind_of[id] == 91) {
+    put("[")
+    let i: i32 = id+1
+    while (i < after[id]) {
+      if (i > id+1) { put(",") }
+      canonical(i)
+      i = after[i]
+    }
+    put("]"); return
+  }
+  if (kind_of[id] != 123) { put(raw[id]); return }
+  put("{")
+  let last: str = ""
+  while (1) {
+    let best: i32 = 0
+    let i: i32 = id+1
+    while (i < after[id]) {
+      if (compare_path(value[i],last) > 0 && (best == 0 || compare_path(value[i],value[best]) < 0)) { best = i }
+      i = after[i+1]
+    }
+    if (best == 0) { break }
+    if (ic_str_len(last)) { put(",") }
+    last = value[best]
+    quoted(last); put(":"); canonical(best+1)
+  }
+  put("}")
+}
+
+// Optional interchange with the original workspaceStateDigest. Preserve
+// the native binding too. Unsupported paths and oversized overlays disable
+// interchange without weakening validation of the local source inventory.
+@static let git_binding_buf: u8[1048576] = {0}
+@static let git_binding_hash: u8[65] = {0}
+git_binding(head: str) -> str = {
+  if (ic_str_len(head) != 40) { return "" }
+  let size: i32 = ic_status_paths(delta_buf,8388608)
+  if (size < 0) { return "" }
+  let rows: str = ic_str_view(delta_buf,size)
+  let p: i32[1] = {0}
+  ic_buf_str(git_binding_buf,p,1048576,"{\"dirtyFileHashes\":{")
+  let i: i32 = 0
+  let total: i32 = 0
+  let first: i32 = 1
+  while (i < size) {
+    let start: i32 = i+1
+    let deleted: i32 = delta_buf[i]
+    i = start
+    while (i < size && delta_buf[i]) { i += 1 }
+    let path: str = part(rows,start,i)
+    i += 1
+    if (begins(path,".codex/") && begins(path,".codex/static-analysis/") == 0 && same(path,".codex/static-analysis") == 0) { continue }
+    if (ic_str_len(path) > 4095 || p[0]+ic_str_len(path)+160 >= 1048576) { return "" }
+    if (first == 0) { ic_buf_str(git_binding_buf,p,1048576,",") }
+    first = 0
+    ic_buf_str(git_binding_buf,p,1048576,"\"")
+    ic_buf_str(git_binding_buf,p,1048576,path)
+    ic_buf_str(git_binding_buf,p,1048576,"\":\"")
+    if (deleted) { ic_buf_str(git_binding_buf,p,1048576,"missing") }
+    else {
+      let n: i32 = ic_read_beneath(repo(),path,source,4194305)
+      if (n < 0 || n > 4194304 || total+n > 268435456) { return "" }
+      total += n
+      let sha: u8[40] = {0}
+      ic_sha1_text(ic_str_view(source,n),sha)
+      ic_buf_str(git_binding_buf,p,1048576,ic_str_view(sha,40))
+    }
+    ic_buf_str(git_binding_buf,p,1048576,"\"")
+  }
+  ic_buf_str(git_binding_buf,p,1048576,"},\"headCommit\":\"")
+  ic_buf_str(git_binding_buf,p,1048576,head)
+  ic_buf_str(git_binding_buf,p,1048576,"\"}")
+  ic_sha_text(ic_str_view(git_binding_buf,p[0]),git_binding_hash)
+  ic_str_view(git_binding_hash,64)
+}

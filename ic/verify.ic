@@ -1,0 +1,61 @@
+// Execution needs both owner authorization and an explicit, absolute runner.
+// The only repository-derived arguments are selected source-relative tests.
+@static let verifying, executed, verify_dirty: i32[1] = {0}
+@static let runner_buf: u8[4096] = {0}
+@static let verify_before, verify_after: u8[65] = {0}
+verification_enabled() -> i32 = {
+  let root_len: i32 = ic_absolute(repo(),resolved)
+  if (root_len < 1) { return 0 }
+  let len: i32 = ic_getenv("CODEXA_IC_TEST_RUNNER",runner_buf,4096)
+  if (len < 2 || len >= 4096 || runner_buf[0] != '/') { return 0 }
+  let path: str = ic_str_view(runner_buf,len)
+  if (safe_name(path) == 0 || ic_process_arg(path,1)) { return 0 }
+  let root: str = ic_str_view(resolved,root_len)
+  let env: u8[64] = {0}
+  let size: i32 = ic_getenv("CODEXA_AUTOVERIFY",env,64)
+  if (size <= 0) { size = ic_getenv("CODEXA_AUTONOMY",env,64) }
+  if (size > 0 && size < 64) {
+    let v: str = ic_str_view(env,size)
+    return same(v,"1") || same(v,"true") || same(v,"full-access")
+  }
+  let n: i32 = ic_getenv("HOME",home_buf,4096)
+  if (n < 1 || n >= 4096 || home_buf[0] != '/') { return 0 }
+  let home: str = ic_str_view(home_buf,n)
+  let k: i32 = ic_area_read(home,3,digest(root),env,64)
+  if (k == -1) { k = ic_area_read(home,3,"global",env,64) }
+  k == 11 && same(ic_str_view(env,11),"full-access")
+}
+targeted_tests(count: i32) -> str = {
+  if (verifying[0] == 0) { return "off" }
+  if (count < 1 || count > 64 || changed[0] == 0 || unplanned[0]) { return "skipped" }
+  for i in 0..file_count[0] {
+    if ((visited[i] >= 0 || prior_test[i]) && is_test(paths[i])) {
+      let buf: u8[4096] = {0}
+      let p: i32[1] = {0}
+      ic_buf_str(buf,p,4096,"./")
+      ic_buf_str(buf,p,4096,paths[i])
+      if (ic_process_arg(ic_str_view(buf,p[0]),0)) { return "skipped" }
+    }
+  }
+  executed[0] = 1
+  let result_size: i32 = ic_process_run("",embed_output,4194304,30000,repo(),0)
+  if (inventory_unchanged(ic_str_view(verify_before,64)) == 0) {
+    verify_dirty[0] = 1; return "non_covering"
+  }
+  if (result_size < 0) { failed_reports[0] += 1; return "failed" }
+  passed_reports[0] += 1
+  "covered"
+}
+inventory_unchanged(expected: str) -> i32 = {
+  let n: i32 = discover()
+  if (n < 0 || skipped[0]) { return 0 }
+  ic_hash_begin()
+  index_paths(n); compiler_paths(); hash_compiler_config()
+  for i in 0..n {
+    let len: i32 = read_source(i)
+    if (len < 0) { return 0 }
+    ic_hash_add(paths[i]); ic_hash_add(ic_str_view(source,len))
+  }
+  ic_hash_end(verify_after)
+  same(expected,ic_str_view(verify_after,64))
+}

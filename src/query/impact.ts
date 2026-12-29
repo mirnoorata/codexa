@@ -339,6 +339,7 @@ export function formatTierEntries(entries: ImpactEntry[]): string[] {
 }
 
 export function addTransitiveImpact(index: CodexaIndex, affected: Map<string, ImpactEntry>, maxDepth: number, symbolScope?: { initialPath: string; symbolIds: Set<string> }): void {
+  const fileByPath = new Map(index.files.map((file) => [file.path, file]));
   const queue = [...affected.values()].map((entry) => ({ path: entry.file.path, depth: entry.depth }));
   const visited = new Set(queue.map((entry) => `${entry.path}:${entry.depth}`));
   const symbolsByPath = new Map<string, Set<string>>();
@@ -384,7 +385,7 @@ export function addTransitiveImpact(index: CodexaIndex, affected: Map<string, Im
       ...graphEdges.map((edge) => graphEdgeToImpactCandidate(edge, symbolsById, current.path, nextDepth)).filter((edge): edge is { path: string; reason: string; confidence: Confidence } => Boolean(edge))
     ];
     for (const edge of downstream) {
-      const file = findFile(index, edge.path);
+      const file = fileByPath.get(edge.path);
       if (!file) {
         continue;
       }

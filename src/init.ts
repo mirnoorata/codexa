@@ -1,3 +1,4 @@
+import { standalonePath } from "./instacalc.js";
 import path from "node:path";
 import { mkdir, writeFile } from "node:fs/promises";
 import { assertCiWorkflowWritable, writeCiWorkflow } from "./ci-workflow.js";
@@ -46,6 +47,7 @@ interface LaunchSpec {
 // weeks later with no visible cause. Pin the published package version
 // instead so the config stays launchable.
 function resolveLaunchSpec(cliPath: string): LaunchSpec {
+  if (cliPath === standalonePath) return { command: cliPath, args: [], pinnedNpx: false };
   // The yarn shape requires BOTH segments (xfs-<hex>/dlx-<id>): matching
   // a bare "dlx-" directory would mis-pin ordinary local installs that
   // happen to live under a dlx-named folder.
@@ -60,6 +62,9 @@ function resolveLaunchSpec(cliPath: string): LaunchSpec {
 // absolute path in a tracked file breaks other checkouts and leaks private
 // home paths, so tracked wiring keeps PATH-"node" + the serve version guard.
 function pinNodeLaunch(launch: LaunchSpec, repoRoot: string, targetRelPath: string): LaunchSpec {
+  if (launch.command === standalonePath && isGitTracked(repoRoot, targetRelPath)) {
+    return { ...launch, command: "codexa" };
+  }
   const execPath = launch.command === "node" ? pinnableNodeExecPath() : null;
   if (!execPath || isGitTracked(repoRoot, targetRelPath)) {
     return launch;
@@ -183,7 +188,7 @@ export async function initializeProject(repoInput: string | undefined, options: 
   if (claudeMcpPath && existingClaudeMcp) {
     await upsertClaudeMcpConfig(claudeMcpPath, existingClaudeMcp, {
       autoRefresh,
-      launch,
+      launch: launch.command === standalonePath ? { ...launch, command: "codexa" } : launch,
       repoArg: portableRepoArg(repoRoot, ".mcp.json"),
       repoRoot,
       serverName,
@@ -198,7 +203,7 @@ export async function initializeProject(repoInput: string | undefined, options: 
       autoRefresh,
       // Always portable, including before the file is first committed. Cursor
       // expands this variable without relying on its process working directory.
-      launch: { command: "npx", args: ["-y", `@mirnoorata/codexa@${CODEXA_VERSION}`], pinnedNpx: true },
+      launch: launch.command === standalonePath ? { ...launch, command: "codexa" } : { command: "npx", args: ["-y", `@mirnoorata/codexa@${CODEXA_VERSION}`], pinnedNpx: true },
       repoArg: "${workspaceFolder}",
       repoRoot,
       serverName,
@@ -447,7 +452,7 @@ async function upsertHooksConfig(hooksPath: string, options: { cliPath: string; 
   const cleanedPostToolUse = cleanHookList(cleanedHooks.PostToolUse, options);
   // Quote a pinned interpreter path only when it needs it; a bare command
   // name must stay unquoted so legacy entry matching keeps working.
-  const launchCommand = /[\s'"\\]/u.test(options.launch.command) ? shellQuote(options.launch.command) : options.launch.command;
+  const launchCommand = options.launch.command === standalonePath || /[\s'"\\]/u.test(options.launch.command) ? shellQuote(options.launch.command) : options.launch.command;
   const launchShell = [launchCommand, ...options.launch.args.map(shellQuote)].join(" ");
 
   cleanedSessionStart.push({

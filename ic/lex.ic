@@ -1,0 +1,67 @@
+// Skip lexical regions without copying the source or changing search bytes.
+// A non-match leaves the cursor in place.
+skip_literal(i: i32,n: i32,hash: i32) -> i32 = {
+  let c: i32 = i32(source[i])
+  let j: i32 = i+1
+  if (c == 34 || c == 39 || c == 96) {
+    let triple: i32 = hash && j+1 < n && source[j] == c && source[j+1] == c
+    if (triple) { j += 2 }
+    let stop: i32 = triple || c == 96 ? c : 10
+    while (j < n) {
+      if (n-j >= 16) {
+        j = ic_find_four(ic_str_view(source,n),j,n,c,92,stop,c)
+        if (j == n) { return n }
+      }
+      if (source[j] == 92) { j += 2; continue }
+      if (source[j] == c) {
+        if (triple == 0) { return j+1 }
+        if (j+2 < n && source[j+1] == c && source[j+2] == c) { return j+3 }
+      }
+      if (source[j] == 10 && c != 96 && triple == 0) { return j }
+      j += 1
+    }
+    return n
+  }
+  if (hash) {
+    if (c != '#') { return i }
+  } else {
+    if (c != '/' || j >= n) { return i }
+    if (source[j] == '*') {
+      j += 1
+      while (j+1 < n) {
+        if (source[j] == '*' && source[j+1] == '/') { return j+2 }
+        j += 1
+      }
+      return n
+    }
+    if (source[j] != '/') {
+      // A backtick inside a JS regular expression is data. Only attempt
+      // regex scanning in expression position, never after an operand.
+      let prev: i32 = i-1
+      while (prev >= 0 && (space(i32(source[prev])) || source[prev] == 10)) { prev -= 1 }
+      if (prev >= 0 && ic_byte_index("=(:,[!&|?;",i32(source[prev]),0) < 0) {
+        let arrow: i32 = prev >= 1 && source[prev] == '>' && source[prev-1] == '='
+        let ret: i32 = prev >= 5 && ic_starts_lit(source,prev-5,n,"return") && (prev == 5 || ident(i32(source[prev-6])) == 0)
+        if (arrow == 0 && ret == 0) { return i }
+      }
+      let group: i32 = 0
+      while (j < n && source[j] != 10) {
+        if (source[j] == 92) { j += 2; continue }
+        if (source[j] == '[') { group = 1 }
+        if (source[j] == ']') { group = 0 }
+        if (source[j] == '/' && group == 0) { return j+1 }
+        j += 1
+      }
+      return i
+    }
+  }
+  let line: i32 = ic_byte_index(part(ic_str_view(source,n),j,n),10,0)
+  j = line < 0 ? n : j+line
+  j
+}
+hash_comments(path: str) -> i32 = {
+  ends(path,".py") || ends(path,".rb") || ends(path,".sh")
+}
+is_prose(path: str) -> i32 = {
+  ends(path,".md") || ends(path,".mdx") || ends(path,".rst") || ends(path,".txt") || ends(path,".json") || ends(path,".service")
+}

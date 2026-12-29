@@ -1,0 +1,345 @@
+// Only the process owner chooses the root and enables snapshot writes.
+rpc_prefix(id: i32) -> void = {
+  wire("{\"jsonrpc\":\"2.0\",\"id\":")
+  if (id == 0) { wire("null") } else { wire(raw[id]) }
+}
+rpc_error(id: i32, code: i32, msg: str) -> void = {
+  rpc_prefix(id)
+  wire(",\"error\":{\"code\":")
+  wire_int(i64(code))
+  wire(",\"message\":\"")
+  wire(msg)
+  wire("\"}}\n")
+}
+tool(filter: str,noncore: i32,name: str, desc: str, key: str) -> void = {
+  if (core_only[0] && noncore == 0 && core_tool(name) == 0) { return }
+  if (noncore && (same(name,"capabilities") || same(name,"search") || same(name,"change_plan"))) { return }
+  if (ic_str_len(filter) && same(name,filter) == 0) { return }
+  if (written[0] > 1) { put(",") }
+  put("{\"name\":\""); put(name)
+  put("\",\"description\":\""); put(desc)
+  put("\",\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+  put("\"responseFormat\":{\"type\":\"string\",\"enum\":[\"auto\",\"concise\",\"detailed\"]},")
+  let plan: i32 = same(name,"change_plan")
+  let path: i32 = same(name,"dependency_path")
+  if (ic_str_len(advanced_cmd(name))) { advanced_fields(advanced_cmd(name),-1) }
+  if (same(name,"placeholder_report")) {
+    put("\"includeGenerated\":{\"type\":\"boolean\"},\"includeTests\":{\"type\":\"boolean\"},\"includeDocs\":{\"type\":\"boolean\"},")
+  }
+  if (same(name,"symbol_context")) {
+    lsp_fields(-1)
+    rpc_option(-1,"language","--language",0)
+    rpc_option(-1,"includeEvidence","--evidence",1)
+  }
+  if (same(name,"search")) {
+    put("\"semantic\":{\"type\":\"boolean\"},\"patterns\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":7},\"includeRaw\":{\"type\":\"boolean\"},\"exact\":{\"type\":\"boolean\"},")
+  }
+  if (same(name,"repo_map") || same(name,"placeholder_report")) { rpc_budget(name,-1) }
+  if (same(name,"impact")) { rpc_option(-1,"changeType","--change-type",0) }
+  if (same(key,"file")) { put("\"symbol\":{\"type\":\"string\"},") }
+  if (same(name,"capabilities")) {
+    put("\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"describe\",\"invoke\"]},\"operation\":{\"type\":\"string\",\"enum\":[\"session_context\",\"task_brief\",\"post_edit_review\",\"test_plan\",\"proof_card\",\"workflow_path\",\"freshness\",\"repo_map\",\"find_context\",\"context_pack\",\"focus_brief\",\"impact\",\"diff_impact\",\"change_review\",\"symbol_context\",\"callers\",\"callees\",\"dependency_path\",\"placeholder_report\",\"session_memory\"]},\"arguments\":{\"type\":\"object\"}")
+  } else if (path) {
+    put("\"fromSymbol\":{\"type\":\"string\"},\"toSymbol\":{\"type\":\"string\"},\"fromFile\":{\"type\":\"string\"},\"toFile\":{\"type\":\"string\"},\"maxDepth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10}")
+  } else {
+    if (ic_str_len(key)) {
+      put("\""); put(key); put("\":{\"type\":\"string\"},")
+    }
+    if (same(name,"impact") || same(name,"symbol_context")) { put("\"depth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},") }
+    put("\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":"); num(rpc_limit(name)); put("}")
+  }
+  put("}")
+  if (path) { put(",\"allOf\":[{\"oneOf\":[{\"required\":[\"fromFile\"]},{\"required\":[\"fromSymbol\"]}]},{\"oneOf\":[{\"required\":[\"toFile\"]},{\"required\":[\"toSymbol\"]}]}]") }
+  else if (same(name,"change_review")) { put(",\"required\":[\"base\"]") }
+  else if (same(key,"file")) { put(",\"oneOf\":[{\"required\":[\"file\"]},{\"required\":[\"symbol\"]}]") }
+  else if (ic_str_len(key)) { put(",\"required\":[\""); put(key); put("\"]") }
+  put(",\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":")
+  if (((plan || same(name,"post_edit_review") || same(name,"capabilities")) && allow_snapshots[0]) || (same(name,"session_memory") && allow_memory[0]) || (view_size[0] && view_tool(name))) { put("false,\"destructiveHint\":false") }
+  else { put("true") }
+  put("}}")
+}
+tool_list(filter: str,noncore: i32) -> void = {
+  written[0] = 0
+  overflow[0] = 0
+  put("[")
+  if (auto_mode[0] == 1 && noncore == 0) { selection_tool() }
+  // Keep the discovery order consistent across clients and profiles.
+  tool(filter,noncore,"session_context","Summarize source and current session pointers.","")
+  tool(filter,noncore,"search","Find exact or lexical matches in the current source tree.","query")
+  tool(filter,noncore,"task_brief","Rank sources and tests for a task.","")
+  tool(filter,noncore,"change_plan","Plan edits and suggest tests for source paths, a symbol or a task.","")
+  tool(filter,noncore,"post_edit_review","Compare source files with a saved native plan. Defaults to the latest plan.","")
+  tool(filter,noncore,"test_plan","Find tests through direct and transitive file imports.","")
+  tool(filter,noncore,"proof_card","Summarize affected files, tests and supplied evidence.","")
+  tool(filter,noncore,"capabilities","List, describe or invoke a non-core native operation.","")
+  tool(filter,noncore,"workflow_path","Trace import paths from tests and entry points.","")
+  tool(filter,noncore,"freshness","Check the native source digest and setup state.","")
+  tool(filter,noncore,"repo_map","Rank source files by importer count.","")
+  tool(filter,noncore,"find_context","Find source lines and likely declarations.","query")
+  tool(filter,noncore,"context_pack","Collect ranked source snippets and related tests.","")
+  tool(filter,noncore,"focus_brief","Choose files and tests for a coding task.","")
+  tool(filter,noncore,"impact","Walk reverse file imports up to the requested depth.","file")
+  tool(filter,noncore,"diff_impact","Inspect local Git changes and affected imports.","")
+  tool(filter,noncore,"change_review","Review base through checked-out HEAD in a clean repository.","")
+  tool(filter,noncore,"symbol_context","Locate a declaration and show imports of its file.","symbol")
+  tool(filter,noncore,"callers","Find files importing this file.","file")
+  tool(filter,noncore,"callees","Find local imports of this file.","file")
+  tool(filter,noncore,"dependency_path","Find a shortest local import path between two files.","")
+  tool(filter,noncore,"placeholder_report","Rank stubs, dummy data and placeholder comments by risk.","")
+  tool(filter,noncore,"session_memory","Read session notes. Writes require explicit server opt-in.","")
+  put("]")
+}
+@static let rpc_id_bytes: u8[65536] = {0}
+save_rpc_id(id: i32) -> str = {
+  ic_copy_at(rpc_id_bytes,0,raw[id])
+  ic_str_view(rpc_id_bytes,ic_str_len(raw[id]))
+}
+// The negotiated session cap and the argument schema are distinct.
+rpc_query_limit(doc: i32,name: str) -> i32 = {
+  let base: i32 = 12
+  if (same(name,"callers") || same(name,"callees") || same(name,"session_memory")) { base = 20 }
+  if (same(name,"task_brief") || same(name,"focus_brief") || same(name,"session_context") || same(name,"post_edit_review") || same(name,"change_plan")) { base = 10 }
+  if (same(name,"workflow_path")) { base = 8 }
+  if (same(name,"placeholder_report")) { base = 40 }
+  let n: i32 = rpc_number(field(doc,"limit"),base,rpc_limit(name))
+  n > 50 ? 50 : n
+}
+rpc_limit(name: str) -> i32 = {
+  if (same(name,"callers") || same(name,"callees")) { return 80 }
+  if (same(name,"session_context") || same(name,"post_edit_review") || same(name,"workflow_path") || same(name,"find_context") || same(name,"focus_brief")) { return 30 }
+  if (same(name,"task_brief") || same(name,"context_pack") || same(name,"change_plan") || same(name,"session_memory")) { return 40 }
+  50
+}
+rpc_number(token: i32,fallback: i32,max: i32) -> i32 = {
+  if (token == 0) { return fallback }
+  if (kind_of[token] != 48 || ic_str_len(raw[token]) > 5) { return -1 }
+  let v: i32 = 0
+  for k in 0..ic_str_len(raw[token]) {
+    let c: i32 = byte_at(raw[token],k)
+    if (c < 48 || c > 57) { return -1 }
+    v = v*10+c-48
+  }
+  (v > 0 && v <= max) ? v : -1
+}
+call_tool(id: i32,params: i32) -> void = {
+  rpc_begin()
+  let name: str = value[field(params,"name")]
+  if (auto_mode[0] == 1 && same(name,"select_context")) {
+    semantic[0] = 0; capture[0] = 0; response_format[0] = 0
+    scope_count[0] = 0; pattern_count[0] = 0; literal_only[0] = 0
+    selection_call(id,field(params,"arguments")); return
+  }
+  if (core_only[0] && core_tool(name) == 0) { rpc_error(id,-32602,"Tool outside active profile"); return }
+  let args: i32 = field(params,"arguments")
+  tool_length[0] = ic_str_copy(name,tool_bytes,64)
+  response_format[0] = 0; tool_json[0] = 1
+  if (format_option(args)) { rpc_error(id,-32602,"Invalid response format"); return }
+  if (same(name,"capabilities")) {
+    if (args && kind_of[args] != 123) { rpc_error(id,-32602,"Expected capability arguments"); return }
+    let a: i32 = args+1
+    while (args && a < after[args]) {
+      let key_name: str = value[a]
+      if (field(args,key_name) != a+1 || (same(key_name,"action") == 0 && same(key_name,"operation") == 0 && same(key_name,"arguments") == 0 && same(key_name,"responseFormat") == 0)) {
+        rpc_error(id,-32602,"Unsupported capability field"); return
+      }
+      a = after[a+1]
+    }
+    let op: i32 = field(args,"operation")
+    let act: i32 = field(args,"action")
+    let nested: i32 = field(args,"arguments")
+    let action: str = act ? value[act] : (op ? (nested ? "invoke" : "describe") : "list")
+    if ((op && ic_str_len(value[op]) == 0) || (nested && kind_of[nested] != 123)) {
+      rpc_error(id,-32602,"Expected an operation name and object arguments"); return
+    }
+    if (same(action,"list") && op == 0 && nested == 0) {
+      tool_list("",1)
+      send_tool_result(id,0)
+      return
+    }
+    if (op == 0 || (same(action,"invoke") == 0 && (same(action,"describe") == 0 || nested))) {
+      rpc_error(id,-32602,"Choose list, describe with operation, or invoke with operation and arguments"); return
+    }
+    name = value[op]
+    tool_list(name,1)
+    if (written[0] <= 2) { rpc_error(id,-32602,"Unknown non-core operation"); return }
+    if (same(action,"describe")) { send_tool_result(id,0); return }
+    args = nested
+    tool_length[0] = ic_str_copy(name,tool_bytes,64)
+    if (format_option(args)) { rpc_error(id,-32602,"Invalid response format"); return }
+  }
+  nargs[0] = 0; rpc_pos[0] = 0; semantic[0] = 0; capture[0] = 0
+  scope_count[0] = 0; pattern_count[0] = 0; literal_only[0] = 0
+  inv_count[0] = 0; inv_blocked[0] = 0; plan_has_time[0] = 0; plan_has_head[0] = 0
+  changed[0] = 0; unplanned[0] = 0; reports[0] = 0; failed_reports[0] = 0; passed_reports[0] = 0
+  word_count[0] = 0; exit_status[0] = 0
+  if (refresh_calls[0] && refresh_inventory()) { rpc_error(id,-32603,"Inventory refresh failed"); return }
+  let extra: str = advanced_cmd(name)
+  if (ic_str_len(extra)) {
+    if (args && kind_of[args] != 123) { rpc_error(id,-32602,"Expected tool arguments"); return }
+    advanced_call(id,extra,args); return
+  }
+  let cmd: str = name
+  let key: str = "file"
+  let path: i32 = same(name,"dependency_path")
+  if (same(name,"repo_map")) { cmd = "repo-map"; key = "" }
+  else if (same(name,"symbol_context")) { cmd = "explain"; key = "symbol" }
+  else if (same(name,"search") || same(name,"find_context")) { cmd = "search"; key = "query" }
+  else if (path) { cmd = "dependency-path"; key = "fromFile" }
+  else if (same(name,"placeholder_report")) { key = "" }
+  else if (same(name,"callers") == 0 && same(name,"callees") == 0 && same(name,"impact") == 0) {
+    rpc_error(id,-32602,"Unknown tool"); return
+  }
+  if (args && kind_of[args] != 123) { rpc_error(id,-32602,"Expected tool arguments"); return }
+  if (same(cmd,"brief") || same(cmd,"search")) { semantic[0] = server_semantic[0] }
+  let j: i32 = args+1
+  include_tests[0] = 0
+  include_docs[0] = 0
+  include_generated[0] = 0
+  if (same(name,"symbol_context") && (lsp_fields(args) < 0 || rpc_option(args,"language","--language",0) < 0 || rpc_option(args,"includeEvidence","--evidence",1) < 0)) {
+    rpc_error(id,-32602,"Invalid language, evidence or LSP options"); return
+  }
+  scope_count[0] = 0
+  pattern_count[0] = 0
+  literal_only[0] = 0
+  let snippets: i32 = 1
+  while (args && j < after[args]) {
+    let k: str = value[j]
+    let v: i32 = j+1
+    if (field(args,k) != v || ic_str_len(k) == 0) { rpc_error(id,-32602,"Duplicate or empty argument"); return }
+    if (same(name,"symbol_context") && (same(k,"language") || same(k,"includeEvidence") || same(k,"lsp") || same(k,"lspTimeoutMs") || same(k,"lspMaxFiles"))) { j = after[v]; continue }
+    if (same(k,"responseFormat")) { j = after[v]; continue }
+    if (same(k,"tokenBudget") && (same(name,"repo_map") || same(name,"placeholder_report"))) {
+      if (rpc_budget(name,args) < 1) { rpc_error(id,-32602,"Invalid token budget"); return }
+    } else if (same(k,"changeType") && same(name,"impact")) {
+      if (rpc_option(args,"changeType","--change-type",0) < 1) { rpc_error(id,-32602,"Invalid change type"); return }
+    } else if (same(k,key) || (same(k,"symbol") && same(key,"file")) || (path && (same(k,"toFile") || same(k,"fromSymbol") || same(k,"toSymbol")))) {
+      if (kind_of[v] != 34 || ic_str_len(value[v]) == 0) { rpc_error(id,-32602,"Expected nonempty string"); return }
+    } else if (same(name,"search") && same(k,"patterns") && kind_of[v] == 91) {
+      let a: i32 = v+1
+      while (a < after[v]) {
+        if (kind_of[a] != 34 || ic_str_len(value[a]) == 0 || pattern_count[0] >= 7) { rpc_error(id,-32602,"Invalid search patterns"); return }
+        patterns[pattern_count[0]] = value[a]
+        pattern_count[0] += 1
+        a = after[a]
+      }
+    } else if (same(name,"search") && (same(k,"includeRaw") || same(k,"exact") || same(k,"semantic")) && (same(raw[v],"true") || same(raw[v],"false"))) {
+      if (same(k,"exact")) { literal_only[0] = same(raw[v],"true") }
+      else if (same(k,"semantic")) { semantic[0] = same(raw[v],"true") }
+      else { snippets = same(raw[v],"true") }
+    } else if (same(name,"placeholder_report") && (same(k,"includeTests") || same(k,"includeDocs") || same(k,"includeGenerated")) && (same(raw[v],"true") || same(raw[v],"false"))) {
+      if (same(k,"includeTests")) { include_tests[0] = same(raw[v],"true") }
+      else if (same(k,"includeGenerated")) { include_generated[0] = same(raw[v],"true") }
+      else { include_docs[0] = same(raw[v],"true") }
+    } else if ((path && same(k,"maxDepth")) || (path == 0 && same(k,"limit")) || (same(k,"depth") && (same(cmd,"impact") || same(cmd,"explain")))) {
+      // Checked below before any repository access.
+    } else { rpc_error(id,-32602,"Unsupported argument"); return }
+    j = after[v]
+  }
+  if (literal_only[0]) {
+    if (same(raw[field(args,"semantic")],"true")) { rpc_error(id,-32602,"Exact and semantic search conflict"); return }
+    semantic[0] = 0
+  }
+  let limit: i32 = rpc_query_limit(args,name)
+  if (same(name,"placeholder_report") == 0 && has("--budget") && limit > integer(opt("--budget",""))/100) { limit = integer(opt("--budget",""))/100 }
+  let default_depth: i32 = same(cmd,"impact") ? change_depth(1) : same(cmd,"explain") ? 1 : 3
+  if (default_depth < 0) { rpc_error(id,-32602,"Invalid change type"); return }
+  if (default_depth > 3) { default_depth = 2 }
+  let depth: i32 = rpc_number(field(args,path ? "maxDepth" : "depth"),path ? 10 : default_depth,path ? 10 : 3)
+  if (limit < 0 || depth < 0) { rpc_error(id,-32602,"Invalid limit or depth"); return }
+  if (field(args,"limit") && same(cmd,"search")) { rpc_arg("--limit",raw[field(args,"limit")]) }
+  let arg: str = value[field(args,key)]
+  let symbol: str = value[field(args,"symbol")]
+  let dest: str = value[field(args,"toFile")]
+  if (path) {
+    symbol = value[field(args,"fromSymbol")]
+    let end_name: str = value[field(args,"toSymbol")]
+    if ((ic_str_len(arg) == 0) == (ic_str_len(symbol) == 0) || (ic_str_len(dest) == 0) == (ic_str_len(end_name) == 0)) {
+      rpc_error(id,-32602,"Choose one file or symbol for each endpoint"); return
+    }
+    if (ic_str_len(end_name)) { patterns[0] = end_name; pattern_count[0] = 1 }
+  } else if (same(key,"file")) {
+    if ((ic_str_len(arg) == 0) == (ic_str_len(symbol) == 0)) { rpc_error(id,-32602,"Choose file or symbol"); return }
+  } else if (ic_str_len(key) && ic_str_len(arg) == 0) {
+    rpc_error(id,-32602,"Required string is missing"); return
+  }
+  let request_id: str = save_rpc_id(id)
+  let rc: i32 = 0
+  let structured: i32 = 1
+  tool_json[0] = structured
+  if (same(name,"placeholder_report")) { rc = placeholder_report(limit,structured) }
+  else if (path || same(key,"file")) {
+    rc = run_query(cmd,symbol,arg,dest,limit,depth,structured,1)
+  } else { rc = run_query(cmd,arg,"","",limit,depth,structured,snippets) }
+  raw[id] = request_id
+  send_tool_result(id,rc)
+}
+send_tool_result(id: i32,rc: i32) -> void = {
+  if (overflow[0] || written[0] > 524288) { rc = 5 }
+  if (rc) {
+    rpc_prefix(id)
+    wire(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+    wire(problem(rc)); wire("\"}],\"isError\":true}}\n")
+  } else { deliver(id) }
+}
+handle_request(n: i32) -> void = {
+  let s: str = ic_str_view(request,n)
+  if (clean_text(s) == 0) { rpc_error(0,-32700,"Invalid UTF-8"); return }
+  let root: i32 = document(s)
+  if (root == 0) { rpc_error(0,-32700,"Parse error"); return }
+  let id: i32 = field(root,"id")
+  let method: str = value[field(root,"method")]
+  let params: i32 = field(root,"params")
+  if (same(value[field(root,"jsonrpc")],"2.0") == 0 || ic_str_len(method) == 0 || (id && kind_of[id] != 34 && kind_of[id] != 48)) {
+    rpc_error(0,-32600,"Invalid request"); return
+  }
+  if (id == 0) { return }
+  if (same(method,"initialize")) {
+    rpc_prefix(id)
+    wire(",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"codexa-ic\",\"version\":\""); wire(native_version()); wire("-alpha\"}")
+    if (auto_mode[0] == 1) {
+      wire(",\"instructions\":\"Use direct source tools for known files and small local edits. Use Codexa prompt locations first when supplied. For an unresolved task or shared change, call select_context once with the task and any known file. Stop when sufficient. Resolve clarification before editing. For deeper evidence use change_plan or capabilities. Record outcomes only from measured times or confirmed mistakes, never guesses. Suggested tests are not proof of execution. This server is pinned to its launch checkout. Check repoRoot before using evidence in a different workspace.\"")
+    }
+    wire("}}\n")
+  } else if (auto_mode[0] < 0 && same(method,"tools/list")) {
+    rpc_prefix(id); wire(",\"result\":{\"tools\":[]}}\n")
+  } else if (auto_mode[0] < 0 && same(method,"tools/call")) {
+    rpc_error(id,-32602,"No active Git checkout under the configured directory")
+  } else if (auto_mode[0] < 0 && same(method,"resources/templates/list")) {
+    rpc_prefix(id); wire(",\"result\":{\"resourceTemplates\":[]}}\n")
+  } else if (same(method,"ping")) {
+    rpc_prefix(id); wire(",\"result\":{}}\n")
+  } else if (same(method,"resources/read")) { read_detail(id,params) }
+  else if (same(method,"resources/list")) { rpc_prefix(id); wire(",\"result\":{\"resources\":[]}}\n") }
+  else if (same(method,"resources/templates/list")) {
+    rpc_prefix(id); wire(",\"result\":{\"resourceTemplates\":[{\"name\":\"Detailed result\",\"uriTemplate\":\"codexa://repo/mcp-results/{repo}/{id}\",\"mimeType\":\"application/json\"}]}}\n")
+  } else if (same(method,"tools/list")) {
+    tool_list("",0)
+    rpc_prefix(id); wire(",\"result\":{\"tools\":")
+    wire(output())
+    wire("}}\n")
+  } else if (same(method,"tools/call")) {
+    if (auto_mode[0] == 1 && auto_current() == 0) {
+      auto_mode[0] = -1
+      rpc_error(id,-32602,"Checkout moved or changed. Restart Codexa in the intended repository.")
+      return
+    }
+    let ms: i32 = lsp_timeout[0]
+    let files: i32 = lsp_max[0]
+    call_tool(id,params)
+    lsp_timeout[0] = ms
+    lsp_max[0] = files
+  }
+  else { rpc_error(id,-32601,"Method not found") }
+}
+serve() -> i32 = {
+  while (1) {
+    let n: i32 = ic_stdin_read_line(request,65536)
+    if (n <= 0) { break }
+    if (n == 65535 && request[n-1] != 10) {
+      while (n > 0 && request[n-1] != 10) { n = ic_stdin_read_line(request,65536) }
+      rpc_error(0,-32700,"Request exceeds limit")
+    } else { handle_request(n) }
+    ic_stdout_flush()
+  }
+  0
+}

@@ -1,0 +1,613 @@
+// Keep one exact anchor and bounded lexical term frequencies per file.
+// Exact matching never tokenizes the whole source tree.
+@static let query: u8[8192] = {0}
+@static let terms: u8[2048] = {0}
+@static let query_n: i32[8] = {0}
+@static let total_hits: i64[1] = {0}
+@static let word_count, match_count: i32[1] = {0}
+@static let freq: i32[1048576] = {0}
+@static let word: str[16] = {""}
+@static let snippet: str[65536] = {""}
+@static let df: i32[16] = {0}
+@static let line_no, byte_column, hits, definition, sizes, ranked: i32[65536] = {0}
+@static let points: f64[65536] = {0.0}
+@static let excerpt: u8[16777216] = {0}
+@static let initials, letters: i32[256] = {0}
+@static let patterns: str[7] = {""}
+@static let pattern_count, literal_only: i32[1] = {0}
+@static let probe_offset: i32[8] = {0}
+@static let jump: i32[2048] = {0}
+@static let raw_replay: u8[8192] = {0}
+
+ident(c: i32) -> i32 = {
+  (c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? 1 : 0
+}
+space(c: i32) -> i32 = { (c == 32 || c == 9 || c == 13) ? 1 : 0 }
+trim_start(s: str) -> str = {
+  let i: i32 = 0
+  while (i < ic_str_len(s) && space(byte_at(s,i))) { i += 1 }
+  part(s,i,ic_str_len(s))
+}
+declaration(line: str, col: i32, width: i32) -> i32 = {
+  let a: str = part(line,0,col)
+  let n: i32 = ic_str_len(a)
+  while (n > 0 && space(byte_at(a,n-1))) { n -= 1 }
+  let start: i32 = n
+  while (start > 0 && ident(byte_at(a,start-1))) { start -= 1 }
+  let prefix: str = part(a,start,n)
+  if (same(prefix,"default") && ends(part(a,0,n),"export default") && byte_at(line,col+width) == '(') { return 2 }
+  if (same(prefix,"const") || same(prefix,"let")) { return 1 }
+  if (same(prefix,"function") || same(prefix,"def") || same(prefix,"class") || same(prefix,"type") || same(prefix,"interface") || same(prefix,"fn") || same(prefix,"func") || same(prefix,"enum") || same(prefix,"struct")) { return 2 }
+  if ((n == 0 || byte_at(a,n-1) == 10) && byte_at(line,col+width) == '(') {
+    let end: i32 = col+width
+    while (end < ic_str_len(line) && byte_at(line,end) != 10) { end += 1 }
+    return ic_str_indexof(part(line,col,end),"->") >= 0
+  }
+  0
+}
+
+// One jump table per requested literal. Each file is read once regardless
+// of how many spellings are searched.
+@static let probe_pair, samples: i32[8] = {0}
+@static let pattern_pairs: i32[32768] = {0}
+prepare_pattern(q: str,slot: i32) -> i32 = {
+  let n: i32 = ic_str_len(q)
+  if (n < 1 || n > 1024) { return -1 }
+  let off: i32 = slot*1024
+  query_n[slot] = n
+  probe_pair[slot] = 0; samples[slot] = 0
+  for i in 0..n { query[off+i] = u8(byte_at(q,i)) }
+  // A rare byte is a necessary condition for a literal hit. Use libc's
+  // vectorized memchr to skip whole regions before exact comparison.
+  let order: str = "QZXJVKYWBFMPHDGRNULTCAIESOqzxj"
+  let best: i32 = ic_str_len(order)
+  probe_offset[slot] = -1
+  for j in 0..n {
+    let priority: i32 = ic_byte_index(order,byte_at(q,j),0)
+    if (priority >= 0 && priority < best) {
+      best = priority
+      probe_offset[slot] = j
+    }
+  }
+  for i in 0..256 { jump[slot*256+i] = n }
+  for j in 0..(n-1) { jump[slot*256+i32(query[off+j])] = n-1-j }
+  0
+}
+// A task can contain a literal symbol inside a sentence. Prefer the longest
+// code-like identifier. Do not count it as a full-query occurrence.
+@static let task_anchor: i32[1] = {0}
+@static let task_decl, anchor_match: i32[65536] = {0}
+@static let anchor_found, scanning_anchor: i32[1] = {0}
+prepare_anchor(q: str) -> void = {
+  task_anchor[0] = 0
+  if (pattern_count[0] || ic_str_indexof(q," ") < 0) { return }
+  let start: i32 = 0
+  let mixed: i32 = 0
+  let alphabet: i32 = 0
+  let length: i32 = 4
+  for j in 0..(ic_str_len(q)+1) {
+    let c: i32 = byte_at(q,j)
+    if (ident(c)) {
+      if (j > start && (c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z' && alphabet))) { mixed = 1 }
+      if (c >= 'a' && c <= 'z') { alphabet = 1 }
+      continue
+    }
+    if (mixed && alphabet && j-start > length) {
+      length = j-start
+      prepare_pattern(part(q,start,j),1)
+      task_anchor[0] = 1
+    }
+    start = j+1; mixed = 0; alphabet = 0
+  }
+}
+anchor_hits(id: i32,n: i32) -> void = {
+  if (task_anchor[0] == 0 || hits[id]) { return }
+  let saved: i64 = total_hits[0]
+  scanning_anchor[0] = 1
+  exact_hits(id,n,1)
+  scanning_anchor[0] = 0
+  task_decl[id] = definition[id]
+  definition[id] = 0
+  hits[id] = 0
+  total_hits[0] = saved
+}
+prepare_query(q: str) -> i32 = {
+  let n: i32 = ic_str_len(q)
+  if (prepare_pattern(q,0) < 0) { return -1 }
+  for i in 0..256 {
+    initials[i] = 0
+    letters[i] = (i >= 65 && i <= 90) ? 2 : (((i >= 97 && i <= 122) || (i >= 48 && i <= 57)) ? 1 : 0)
+  }
+  let m: i32 = normalize(query,n,terms,2048)
+  let text: str = ic_str_view(terms,m)
+  let a: i32 = 0
+  word_count[0] = 0
+  total_hits[0] = 0
+  for b in 0..(m+1) {
+    if (b < m && terms[b] != ' ') { continue }
+    let term: str = part(text,a,b)
+    a = b+1
+    if (ic_str_len(term) < 2 || same(term,"the") || same(term,"to") || same(term,"and") || same(term,"for") || same(term,"in") || same(term,"of")) { continue }
+    let seen: i32 = 0
+    for k in 0..word_count[0] {
+      if (same(word[k],term)) { seen = 1 }
+    }
+    if (seen == 0 && word_count[0] < 16) {
+      df[word_count[0]] = 0
+      let initial: i32 = byte_at(term,0)
+      initials[initial] = 1
+      if (initial >= 97) { initials[initial-32] = 1 }
+      word[word_count[0]] = term
+      word_count[0] += 1
+    }
+  }
+  prepare_anchor(q)
+  0
+}
+
+save_line(id: i32, text: str, n: i32) -> void = {
+  let s: str = trim_start(text)
+  let len: i32 = ic_str_len(s)
+  if (len > 252) {
+    len = 252
+    while (len > 0 && (byte_at(s,len) & 192) == 128) { len -= 1 }
+  }
+  if (clean_text(part(s,0,len)) == 0) {
+    s = "[non-text line]"
+    len = ic_str_len(s)
+  }
+  let p: i32 = 256*id
+  for j in 0..len { excerpt[p+j] = u8(byte_at(s,j)) }
+  snippet[id] = part(ic_str_view(excerpt,p+len),p,p+len)
+  line_no[id] = n
+}
+
+// Capture line-oriented evidence while the matched bytes are in memory.
+// A line with several literal hits remains one result. The occurrence count
+// is independent of the bounded raw result and of ranked file selection.
+@static let raw_limit, raw_count: i32[1] = {0}
+@static let raw_file, raw_row, raw_slot, raw_decl: i32[201] = {0}
+@static let raw_text: str[201] = {""}
+@static let raw_lines: u8[180000] = {0}
+pattern_at(slot: i32) -> str = {
+  let start: i32 = slot*1024
+  let end: i32 = start+query_n[slot]
+  part(ic_str_view(query,end),start,end)
+}
+record_raw(file: i32,row: i32,slot: i32,text: str,start: i32,at: i32) -> void = {
+  let n: i32 = raw_count[0]
+  for prior in 0..n { if (raw_file[prior] == file && raw_row[prior] == row) { return } }
+  let stop: i32 = ic_byte_index(part(text,start,ic_str_len(text)),10,0)
+  if (stop < 0) { stop = ic_str_len(text)-start }
+  let is_decl: i32 = declaration(part(text,start,start+stop),at-start,query_n[slot])
+  let i: i32 = n
+  while (i > 0 && (is_decl > raw_decl[i-1] || (is_decl == raw_decl[i-1] && (file < raw_file[i-1] || (file == raw_file[i-1] && row < raw_row[i-1]))))) {
+    i -= 1
+  }
+  let p: i32 = start
+  while (p < ic_str_len(text) && byte_at(text,p) != 10 && space(byte_at(text,p))) { p += 1 }
+  let a: i32 = p
+  let units: i32 = 0
+  while (p < ic_str_len(text) && byte_at(text,p) != 10 && p-a < 880) {
+    let c: i32 = byte_at(text,p)
+    if (c < 128 || c >= 192) { units += 1 }
+    if (c >= 240) { units += 1 }
+    if (units > 220) { break }
+    p += 1
+  }
+  let line: str = strip(part(text,a,p))
+  if (clean_text(line) == 0) { line = "[non-text line]" }
+  let off: i32 = n*880
+  ic_copy_at(raw_lines,off,line)
+  let pos: i32 = n
+  while (pos > i) {
+    raw_file[pos] = raw_file[pos-1]; raw_row[pos] = raw_row[pos-1]
+    raw_slot[pos] = raw_slot[pos-1]; raw_decl[pos] = raw_decl[pos-1]; raw_text[pos] = raw_text[pos-1]
+    pos -= 1
+  }
+  raw_file[i] = file; raw_row[i] = row; raw_slot[i] = slot; raw_decl[i] = is_decl
+  raw_text[i] = part(ic_str_view(raw_lines,off+ic_str_len(line)),off,off+ic_str_len(line))
+  raw_count[0] += 1
+}
+emit_patterns() -> void = {
+  put(",\"patterns\":[")
+  for j in 0..(pattern_count[0]+1) {
+    if (query_n[j] == 0) { continue }
+    if (j) { put(",") }
+    quoted(pattern_at(j))
+  }
+  put("]")
+}
+// Return a pasteable equivalent of the bounded literal search when the
+// pattern can be represented without shell escaping. Unsafe patterns still
+// get the native result, but deliberately omit a misleading replay command.
+raw_replay_command() -> str = {
+  let q: str = pattern_at(0)
+  let n: i32 = ic_str_len(q)
+  if (pattern_count[0] != 0 || n == 0 || n > 1024) { return "" }
+  for i in 0..n {
+    let c: i32 = byte_at(q,i)
+    if (ident(c) == 0 && c != '.' && c != '/' && c != ':' && c != '-' && c != ' ') { return "" }
+  }
+  let p: i32[1] = {0}
+  ic_buf_str(raw_replay,p,8192,"rg --no-config -n --fixed-strings -- \"")
+  ic_buf_str(raw_replay,p,8192,q)
+  ic_buf_str(raw_replay,p,8192,"\" .")
+  ic_str_view(raw_replay,p[0])
+}
+emit_raw(snippets: i32) -> void = {
+  let count: i32 = raw_count[0] > raw_limit[0] ? raw_limit[0] : raw_count[0]
+  let exact: i32 = 0
+  put(",\"query\":"); quoted(pattern_at(0))
+  emit_patterns()
+  put(",\"raw\":{\"hits\":[")
+  for j in 0..count {
+    if (j) { put(",") }
+    put("{\"path\":"); quoted(paths[raw_file[j]]); put(",\"line\":"); num(raw_row[j])
+    if (snippets) { put(",\"text\":"); quoted(raw_text[j]) }
+    let key: str = pattern_at(raw_slot[j])
+    if (ic_str_len(key) >= 3 && ic_str_indexof(raw_text[j],key) >= 0) {
+      exact = 1; put(",\"pattern\":"); quoted(key)
+    }
+    put("}")
+  }
+  put("],\"files\":[")
+  let ordered: i32[201] = {0}
+  let files: i32 = 0
+  for j in 0..count {
+    let id: i32 = raw_file[j]
+    let found: i32 = 0
+    for k in 0..files { if (ordered[k] == id) { found = 1; break } }
+    if (found) { continue }
+    let pos: i32 = files
+    while (pos > 0 && compare_path(paths[ordered[pos-1]],paths[id]) > 0) { ordered[pos] = ordered[pos-1]; pos -= 1 }
+    ordered[pos] = id; files += 1
+  }
+  for j in 0..files { if (j) { put(",") }; quoted(paths[ordered[j]]) }
+  put("],\"sufficient\":")
+  boolean(exact && files <= 3 && count <= 20 && count == raw_count[0] && skipped[0] == 0)
+  if (count < raw_count[0]) { put(",\"truncated\":true") }
+  let replay: str = raw_replay_command()
+  if (ic_str_len(replay)) { put(",\"command\":"); quoted(replay) }
+  emit_patterns()
+  put("},\"rawExactHitCount\":"); num(count); put(",\"rawExactFileCount\":"); num(files)
+}
+
+// A suffix like "on" can occur in nearly every line. Sample up to four
+// source files to choose a cheap necessary pair anywhere in the literal.
+// The full byte comparison and jump table still decide every match.
+select_pair(slot: i32,off: i32,m: i32) -> i32 = {
+  let base: i32 = slot*4096
+  if (samples[slot] == 0) { for i in 0..4096 { pattern_pairs[base+i] = 0 } }
+  samples[slot] += 1
+  for i in 1..4096 {
+    let index: i32 = term_pair(i32(source[i-1]),i32(source[i]))
+    pattern_pairs[base+index] += 1
+  }
+  let best: i32 = 65536
+  let chosen: i32 = m-1
+  for j in 1..m {
+    let cost: i32 = pattern_pairs[base+term_pair(i32(query[off+j-1]),i32(query[off+j]))]
+    // Favor the suffix unless the estimated saving exceeds sampling noise.
+    if (j == m-1 && cost <= best+best/4+8) { return j }
+    if (cost <= best) { best = cost; chosen = j }
+  }
+  chosen
+}
+exact_hits(id: i32, n: i32, slot: i32) -> void = {
+  let m: i32 = query_n[slot]
+  if (m == 0) { return }
+  let off: i32 = slot*1024
+  let i: i32 = m-1
+  let row: i32 = 1
+  let start: i32 = 0
+  let cursor: i32 = 0
+  let lex: i32 = 0
+  let token_end: i32 = 0
+  let token: i32 = 4
+  let view: str = ic_str_view(source,n)
+  let probe: i32 = m == 1 ? 0 : probe_offset[slot]
+  let distance: i32 = m-1-probe
+  let pair: i32 = -1
+  let back: i32 = 0
+  if (probe < 0 && m >= 2 && m <= 16) {
+    if (samples[slot] < 4 && m > 3 && n >= 4096 && is_prose(paths[id]) == 0) { probe_pair[slot] = select_pair(slot,off,m) }
+    let end: i32 = probe_pair[slot] ? probe_pair[slot] : m-1
+    back = m-1-end
+    pair = (i32(query[off+end-1]) & 95) | ((i32(query[off+end]) & 95) << 8)
+  }
+  let misses: i32 = 0
+  while (i < n) {
+    if (pair >= 0) {
+      let next: i32 = ic_find_pairs(view,i-back,pair,pair,pair,pair)+back
+      if (next >= n) { return }
+      if (next-i < 16) { misses += 1; if (misses == 8 && m > 2) { pair = -1 } }
+      i = next
+    }
+    if (probe >= 0) {
+      let next: i32 = ic_byte_index(part(view,i-distance,n-distance),i32(query[off+probe]),0)
+      if (next < 0) { return }
+      i += next
+      // For dense candidates the bad-character table is cheaper.
+      if (m > 1 && next < 16) { misses += 1; if (misses == 8) { probe = -1 } }
+    }
+    let c: i32 = i32(source[i])
+    let p: i32 = i+1-m
+    if (c == i32(query[off+m-1]) && source[p] == query[off] && (m <= 2 || ic_eq_slice(source,p,m,query,off,m))) {
+      if (scanning_anchor[0]) {
+        if (ident(byte_at(view,p-1)) == 0 && ident(byte_at(view,i+1)) == 0) {
+          anchor_found[0] = 1; anchor_match[id] = 1
+        } else if (scanning_anchor[0] == 2) { i += 1; continue }
+        else if (anchor_match[id] == 0) { anchor_match[id] = -1 }
+      }
+      hits[id] += 1
+      total_hits[0] += 1
+      let raw: i32 = raw_limit[0] && raw_count[0] <= raw_limit[0] && scanning_anchor[0] == 0
+      let decl: i32 = 0
+      // A repeated use needs only the current line to rule out a
+      // declaration. Count intervening lines only for displayed hits.
+      if (definition[id] == 0 && ident(byte_at(view,p-1)) == 0 && ident(byte_at(view,i+1)) == 0) {
+        let kind: i32 = declaration(part(view,0,n < i+256 ? n : i+256),p,m)
+        if (kind && is_prose(paths[id]) == 0) {
+          let hash: i32 = hash_comments(paths[id])
+          while (lex < p) {
+            // Only a quote or a comment delimiter can start a skipped
+            // region. Never look beyond the declaration candidate.
+            lex = ic_find_four(view,lex,p,34,39,96,hash ? 35 : 47)
+            if (lex == p) { break }
+            let end: i32 = skip_literal(lex,n,hash)
+            lex = (end > lex) ? end : lex+1
+          }
+          if (lex == p) { decl = kind }
+          else if (hash == 0 && ic_byte_index(view,96,0) >= 0) {
+            // Nested template expressions can contain further templates.
+            // Confirm a disputed declaration with the full token pass.
+            if (token_end == 0) { token_end = sem_tokens(n,0) }
+            while (token < token_end && sa[token] < p) { token += 1 }
+            if (token < token_end && sa[token] == p && sb[token] == p+m) { decl = kind }
+          }
+        }
+      }
+      let display: i32 = hits[id] == 1 || decl
+      if (raw || display) {
+        while (cursor < p) {
+          let newline: i32 = ic_byte_index(part(view,cursor,p),10,0)
+          if (newline < 0) { cursor = p; break }
+          cursor += newline+1
+          row += 1; start = cursor
+        }
+        if (raw) { record_raw(id,row,slot,view,start,cursor) }
+        if (display) {
+          let e: i32 = n < i+256 ? n : i+256
+          let endline: i32 = ic_byte_index(part(view,i+1,e),10,0)
+          if (endline >= 0) { e = i+1+endline }
+          byte_column[id] = p-start+1
+          let left: i32 = start
+          if (p-start > 160) {
+            left = p-96
+            while (left < p && (source[left] & 192) == 128) { left += 1 }
+          }
+          save_line(id,part(view,left,e),row)
+          definition[id] = decl
+        }
+      }
+      i += m
+    } else { i += jump[slot*256+c] }
+  }
+}
+
+// A two-byte jump table rejects non-candidates before decoding token
+// boundaries. Compare the full term after every table hit. A hash collision
+// can only reduce the jump distance, never discard a candidate.
+@static let pair_shift, pair_mask: i32[4096] = {0}
+@static let window_size: i32[1] = {0}
+term_pair(a: i32,b: i32) -> i32 = { ((a & 95)*97+(b & 95)) & 4095 }
+@static let probes: i32[8] = {0}
+@static let sample_pairs: i32[4096] = {0}
+@static let sample_pending: i32[1] = {0}
+term_table(width: i32) -> void = {
+  window_size[0] = width
+  if (word_count[0] > 0 && word_count[0] <= 8) {
+    for j in 0..8 {
+      let term: str = word[j < word_count[0] ? j : word_count[0]-1]
+      probes[j] = (byte_at(term,width-2) & 95) | ((byte_at(term,width-1) & 95) << 8)
+    }
+  }
+  for i in 0..4096 { pair_shift[i] = width-1; pair_mask[i] = 0 }
+  for j in 0..word_count[0] {
+    let term: str = word[j]
+    for i in 1..width {
+      let h: i32 = term_pair(byte_at(term,i-1),byte_at(term,i))
+      let jump_by: i32 = width-1-i
+      if (jump_by < pair_shift[h]) { pair_shift[h] = jump_by }
+      if (jump_by == 0) { pair_mask[h] = pair_mask[h] | (1 << j) }
+    }
+  }
+}
+prepare_terms() -> void = {
+  let width: i32 = 12
+  for i in 0..word_count[0] {
+    let n: i32 = ic_str_len(word[i])
+    if (n < width) { width = n }
+  }
+  sample_pending[0] = width > 2 && word_count[0] > 0 && word_count[0] <= 8
+  term_table(width)
+}
+// All terms share an offset, so candidates still arrive in source order.
+// A bounded sample chooses the least common pair across those offsets.
+// This changes the cost of candidate rejection only, never term identity.
+sample_terms() -> void = {
+  sample_pending[0] = 0
+  for j in 0..4096 { sample_pairs[j] = 0 }
+  for j in 1..8192 {
+    let h: i32 = term_pair(i32(source[j-1]),i32(source[j]))
+    sample_pairs[h] += 1
+  }
+  let best: i32 = 65536
+  let chosen: i32 = window_size[0]
+  for i in 1..window_size[0] {
+    let cost: i32 = 0
+    for j in 0..word_count[0] {
+      cost += sample_pairs[term_pair(byte_at(word[j],i-1),byte_at(word[j],i))]
+    }
+    if (cost <= best) { chosen = i+1; best = cost }
+  }
+  if (chosen != window_size[0]) { term_table(chosen) }
+}
+lexical_hits(id: i32,n: i32) -> void = {
+  if (sample_pending[0] && n >= 8192) { sample_terms() }
+  let width: i32 = window_size[0]
+  let b: i32 = width-1
+  let left: i32 = 0
+  let right: i32 = 0
+  let line_end: i32 = -1
+  let line_terms: i32 = 0
+  let strength: i32 = 0
+  let best: i32 = 0
+  let anchor: i32 = -1
+  let text: str = ic_str_view(source,n)
+  if (word_count[0] == 0) { return }
+  while (b < n) {
+    // With up to four terms, check 16 consecutive pairs before
+    // serially computing the next jump. Stop on any possible prefix.
+    if (word_count[0] <= 4) {
+      b = ic_find_pairs(text,b,probes[0],probes[1],probes[2],probes[3])
+      if (b >= n) { break }
+    } else if (word_count[0] <= 8 && width <= 7) {
+      // Longer windows already skip large gaps with the jump table.
+      // Merge two ordered candidate streams. A common pair in one group
+      // must not cause a second scan of the other group's rejected bytes.
+      if (left < b) { left = ic_find_pairs(text,b,probes[0],probes[1],probes[2],probes[3]) }
+      if (right < b) { right = ic_find_pairs(text,b,probes[4],probes[5],probes[6],probes[7]) }
+      b = left < right ? left : right
+      if (b >= n) { break }
+    } else if (width <= 3) {
+      while (b+3 < n) {
+        let mask: i32 = pair_mask[term_pair(i32(source[b-1]),i32(source[b]))] | pair_mask[term_pair(i32(source[b]),i32(source[b+1]))] | pair_mask[term_pair(i32(source[b+1]),i32(source[b+2]))] | pair_mask[term_pair(i32(source[b+2]),i32(source[b+3]))]
+        if (mask) { break }
+        b += 4
+      }
+      if (b >= n) { break }
+    }
+    let h: i32 = term_pair(i32(source[b-1]),i32(source[b]))
+    let shift: i32 = pair_shift[h]
+    if (shift) { b += shift; continue }
+    let a: i32 = b+1-width
+    b += 1
+    let first: i32 = i32(source[a])
+    if (initials[first] == 0) { continue }
+    if (a > 0) {
+      let previous: i32 = letters[i32(source[a-1])]
+      if (previous && (previous != 1 || letters[first] != 2)) { continue }
+    }
+    let candidates: i32 = pair_mask[h]
+    for j in 0..word_count[0] {
+      if ((candidates & (1 << j)) == 0) { continue }
+      let term: str = word[j]
+      let end: i32 = a+ic_str_len(term)
+      if (end > n) { continue }
+      if (end < n) {
+        let next: i32 = letters[i32(source[end])]
+        if (next && (next != 2 || letters[i32(source[end-1])] != 1)) { continue }
+      }
+      let k: i32 = a
+      while (k < end) {
+        let x: i32 = i32(source[k])
+        if (k > a && letters[x] == 2 && letters[i32(source[k-1])] == 1) { break }
+        if (x >= 65 && x <= 90) { x += 32 }
+        if (x != byte_at(term,k-a)) { break }
+        k += 1
+      }
+      if (k < end) { continue }
+      let slot: i32 = id*16+j
+      if (freq[slot] == 0) { df[j] += 1 }
+      freq[slot] += 1
+      if (hits[id] || best == word_count[0]) { break }
+      if (a > line_end) {
+        let tail: i32 = ic_byte_index(part(text,a,n),10,0)
+        line_end = (tail < 0) ? n : a+tail
+        line_terms = 0; strength = 0
+      }
+      if ((line_terms & (1 << j)) == 0) {
+        line_terms = line_terms | (1 << j)
+        strength += 1
+        if (strength > best) { anchor = a; best = strength }
+      }
+      break
+    }
+  }
+  if (anchor >= 0) {
+    let start: i32 = 0
+    let row: i32 = 1
+    while (start < anchor) {
+      let nl: i32 = ic_byte_index(part(text,start,anchor),10,0)
+      if (nl < 0) { break }
+      row += 1; start += nl+1
+    }
+    let tail: i32 = ic_byte_index(part(text,anchor,n),10,0)
+    save_line(id,part(text,start,(tail < 0) ? n : anchor+tail),row)
+  }
+}
+// A copied task sentence in a fixture or comment should not suppress
+// implementation files. Keep literal counts and exact search unchanged.
+task_sentence(q: str) -> i32 = {
+  literal_only[0] == 0 && word_count[0] >= 4 && total_hits[0] > 0 && ic_str_indexof(q," ") >= 0
+}
+rank_results(limit: i32, avg: f64, sentence: i32) -> i32 = {
+  let count: i32 = 0
+  let q: str = ic_str_view(query,query_n[0])
+  for i in 0..file_count[0] {
+    if (sizes[i] < 0) { continue }
+    let priority: i32 = brief_active[0] ? brief_priority[i] : 0
+    if (literal_only[0] && hits[i] == 0) { continue }
+    // Once an exact result exists, avoid adding unrelated path-only hits.
+    if (priority == 0 && semantic[0] == 0 && sentence == 0 && total_hits[0] > 0 && hits[i] == 0 && ic_str_indexof(paths[i],q) < 0) { continue }
+    let score_value: f64 = 0.0
+    if (hits[i] > 0 && sentence == 0) { score_value = 100.0 + 2.0*log(1.0+f64(hits[i])) }
+    if (definition[i]) { score_value += 100.0 + f64(definition[i])*10.0 }
+    if (definition[i] && begins(paths[i],"src/")) { score_value += 8.0 }
+    if (ic_str_indexof(paths[i],q) >= 0) { score_value += 80.0 }
+    let path_matches: i32 = 0
+    for j in 0..word_count[0] {
+      let tf: i32 = freq[16*i+j]
+      if (tf > 0) { score_value += bm25(f64(tf),f64(df[j]),f64(file_count[0]),f64(sizes[i]),avg) }
+      if (ic_str_indexof(paths[i],word[j]) >= 0) { path_matches += 1 }
+    }
+    if (total_hits[0] == 0 || sentence) {
+      if (task_anchor[0] && task_decl[i]) { score_value += 40.0 }
+      score_value += f64(path_matches * (2+path_matches))
+      if (begins(paths[i],"src/")) { score_value *= 1.1 }
+    }
+    if ((total_hits[0] == 0 || sentence) && (ends(paths[i],".md") || ends(paths[i],".txt")) && ic_str_indexof(q,"doc") < 0) { score_value *= 0.55 }
+    if (sentence && hits[i] && definition[i] == 0) {
+      score_value *= 0.5
+      if (is_test(paths[i]) || ic_str_indexof(paths[i],"benchmark") >= 0) { score_value *= 0.5 }
+    }
+    if (semantic[0]) { score_value += 4.0*affinity[i] }
+    if (brief_active[0] && priority == 0) {
+      let e: i32 = first_out[i]
+      let linked: i32 = 0
+      while (e >= 0) {
+        if (brief_priority[dst_id[e]]) { linked = 1; break }
+        e = next_out[e]
+      }
+      if (linked) { score_value += 20.0 }
+      // An unrelated declaration with only a longer identifier is a weak
+      // lead when the requested name is present as a complete identifier.
+      if (linked == 0 && task_anchor[0] && anchor_found[0] && anchor_match[i] < 0 && hits[i] == 0) { continue }
+    }
+    if (priority) { score_value = 1000000.0-f64(priority) }
+    if (score_value <= 0.0) { continue }
+    if (priority == 0 && is_test(paths[i]) && ic_str_indexof(q,"test") < 0) { score_value *= 0.90 }
+    match_count[0] += 1
+    points[i] = score_value
+    let pos: i32 = count
+    while (pos > 0 && points[ranked[pos-1]] < score_value) {
+      if (pos < limit) { ranked[pos] = ranked[pos-1] }
+      pos -= 1
+    }
+    if (pos < limit) { ranked[pos] = i }
+    if (count < limit) { count += 1 }
+  }
+  count
+}

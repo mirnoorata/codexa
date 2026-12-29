@@ -1,0 +1,119 @@
+// Read-only evidence from v1 snapshots. A clean Git baseline allows an
+// exact working-tree comparison. A native plan is still required to resume
+// the write lifecycle. Never recover from an invalid native manifest by
+// switching formats.
+@static let legacy_review, legacy_count, legacy_stop, legacy_sequence: i32[1] = {0}
+@static let legacy_time: u8[24] = {0}
+@static let legacy_ids: u8[480] = {0}
+@static let legacy_path: u8[160] = {0}
+legacy_leaf(task: str,blocked: i32) -> str = {
+  let pos: i32[1] = {0}
+  ic_buf_str(legacy_path,pos,160,".codex/cache/codexa-tasks/")
+  ic_buf_str(legacy_path,pos,160,task)
+  ic_buf_str(legacy_path,pos,160,blocked ? ".blocked.json" : ".json")
+  ic_str_view(legacy_path,pos[0])
+}
+legacy_invariants(doc: i32,load: i32) -> i32 = {
+  let arr: i32 = field(doc,"invariants")
+  if (kind_of[arr] != 91) { return 12 }
+  let count: i32 = 0
+  let i: i32 = arr+1
+  while (i < after[arr]) {
+    if (kind_of[i] != 123) { return 12 }
+    let statement: str = prop(i,"statement")
+    if (load && add_invariant(statement)) { return 12 }
+    if (count >= inv_count[0] || same(inv_name[count],prop(i,"id")) == 0 || same(inv_statement[count],statement) == 0) { return 12 }
+    count += 1; i = after[i]
+  }
+  count == inv_count[0] ? 0 : 12
+}
+legacy_lifecycle(task: str) -> i32 = {
+  let key: u8[96] = {0}
+  let sha: u8[41] = {0}
+  ic_copy_at(key,0,"task-lifecycle-state")
+  ic_copy_at(key,21,task)
+  ic_sha1_text(ic_str_view(key,21+ic_str_len(task)),sha)
+  let pos: i32[1] = {0}
+  ic_buf_str(legacy_path,pos,160,".codex/cache/codexa-task-lifecycle/")
+  ic_buf_str(legacy_path,pos,160,ic_str_view(sha,16))
+  ic_buf_str(legacy_path,pos,160,".json")
+  let n: i32 = ic_read_beneath(repo(),ic_str_view(legacy_path,pos[0]),request,65536)
+  if (n < 1 || n >= 65536) { return 12 }
+  let doc: i32 = document(ic_str_view(request,n))
+  if (doc == 0 || same(raw[field(doc,"schemaVersion")],"1") == 0 || same(prop(doc,"taskId"),task) == 0) { return 12 }
+  if (integer(raw[field(doc,"planRevision")]) != plan_revision[0] || legacy_invariants(doc,0)) { return 12 }
+  let arr: i32 = field(doc,"attempts")
+  if (kind_of[arr] != 91 || kind_of[field(doc,"latestInvariantReviews")] != 91) { return 12 }
+  let count: i32 = 0
+  let i: i32 = arr+1
+  while (i < after[arr]) {
+    if (kind_of[i] != 123 || count >= 30) { return 12 }
+    let id: str = prop(i,"attemptId")
+    let rev: i32 = integer(raw[field(i,"planRevision")])
+    let status: str = prop(i,"attemptStatus")
+    if (valid_short_hash(id) == 0 || rev < 1 || rev > plan_revision[0] || (same(status,"resolved") == 0 && same(status,"unresolved") == 0)) { return 12 }
+    for j in 0..count { if (same(attempt_keys[j],id) || attempt_rev[j] > rev) { return 12 } }
+    ic_copy_at(legacy_ids,16*count,id)
+    attempt_keys[count] = part(ic_str_view(legacy_ids,480),16*count,16*count+16)
+    attempt_open[count] = same(status,"unresolved"); attempt_rev[count] = rev
+    attempt_clean[count] = same(prop(field(i,"diffFootprint"),"fingerprint"),"8b6444d4a4f3c988")
+    attempt_result[count] = 0
+    count += 1; i = after[i]
+  }
+  legacy_count[0] = count
+  legacy_stop[0] = field(doc,"pendingStop") != 0
+  0
+}
+legacy_compare(task: str,json: i32,limit: i32) -> i32 = {
+  if (open_history() || ic_read_beneath(repo(),legacy_leaf(task,1),request,1) >= 0) { return 12 }
+  let rc: i32 = portable_plan(head_oid(),legacy_leaf(task,0),task)
+  if (rc) { return 12 }
+  let doc: i32 = 1
+  let base: i32 = field(doc,"dirtyBaseline")
+  let time: str = prop(doc,"createdAt")
+  let fresh: i32 = field(doc,"snapshotFreshness")
+  if (same(prop(doc,"repoRoot"),".") == 0 || same(prop(fresh,"headCommit"),head_oid()) == 0 || ic_str_len(time) != 24 || ic_iso_date(time) == 0 || ends(time,"Z") == 0) { return 12 }
+  if (same(raw[field(base,"dirtyFiles")],"[]") == 0 || same(raw[field(base,"changedEntries")],"[]") == 0 || same(raw[field(base,"dirtyFileHashes")],"{}") == 0) { return 12 }
+  legacy_sequence[0] = integer(raw[field(doc,"publicationSequence")])
+  plan_revision[0] = integer(raw[field(doc,"planRevision")])
+  if (legacy_sequence[0] < 1 || plan_revision[0] < 1 || legacy_invariants(doc,1)) { return 12 }
+  ic_copy_at(legacy_time,0,time); plan_has_time[0] = 1
+  ic_copy_at(plan_head,0,head_oid()); plan_has_head[0] = 1
+  let tests: i32 = field(doc,"plannedTests")
+  let at: i32 = tests+1
+  while (at < after[tests]) {
+    let path: str = kind_of[at] == 34 ? value[at] : prop(at,"path")
+    let id: i32 = file_id(path)
+    if (id < 0 || is_test(path) == 0) { return 12 }
+    prior_test[id] = 1; at = after[at]
+  }
+  if (legacy_lifecycle(task)) { return 12 }
+  legacy_review[0] = 1
+  let n: i32 = ic_git_diff("HEAD","",delta_buf,8388608)
+  if (n < 0) { return 18 }
+  let data: str = ic_str_view(delta_buf,n)
+  let i: i32 = 0
+  changed[0] = 0; unplanned[0] = 0
+  if (json) { put(",\"baselineSource\":\"legacy-v1\",\"changes\":[") }
+  while (i < n) {
+    let status: i32 = delta_buf[i]; i += 1
+    let a: i32 = i
+    while (i < n && delta_buf[i]) { i += 1 }
+    let path: str = part(data,a,i); i += 1
+    if (i > n || safe_name(path) == 0) { return 18 }
+    if (status == '?' && (begins(path,".codex/cache/") || begins(path,".codex/codebase/"))) { continue }
+    let id: i32 = file_id(path)
+    if (id >= 0) { affected[id] = 1 }
+    change_row(path,status == 'D' ? "deleted" : status == '?' || status == 'A' ? "added" : "modified",id >= 0 && in_scope[id],json,limit,0)
+  }
+  if (json) {
+    put("],\"changed\":"); num(changed[0])
+    put(",\"outsidePlan\":"); num(unplanned[0])
+    put(",\"changesTruncated\":"); boolean(changed[0] > limit)
+    put(",\"baselineLimitations\":[\"Read-only legacy plan. Save a native plan to resume reviews.\"]")
+  } else { put("Read-only legacy plan. Save a native plan to resume reviews.\n") }
+  0
+}
+snapshot_time() -> str = {
+  legacy_review[0] ? ic_str_view(legacy_time,24) : ic_str_view(plan_time,20)
+}

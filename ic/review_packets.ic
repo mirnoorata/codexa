@@ -1,0 +1,631 @@
+// Keep review evidence scoped to the current traversal and saved baseline.
+@static let plan_time: u8[21] = {0}
+@static let plan_head: u8[41] = {0}
+@static let plan_has_time, plan_has_head, plan_extent: i32[1] = {0}
+plan_metadata() -> void = {
+  plan_has_time[0] = ic_timestamp(plan_time) == 20
+  plan_has_head[0] = open_history() == 0
+  if (plan_has_head[0]) { ic_copy_at(plan_head,0,head_oid()) }
+}
+selected_row(i: i32,kind: i32) -> i32 = {
+  if (kind == 1) { return in_scope[i] }
+  if (kind == 2) { return in_scope[i] == 0 }
+  if (kind == 3) { return in_scope[i] && affected[i] == 0 }
+  if (kind == 4) { return is_test(paths[i]) }
+  if (kind == 5) { return affected[i] }
+  if (kind == 6) { return affected[i] && in_scope[i] == 0 }
+  1
+}
+selected_paths(kind: i32,limit: i32) -> void = {
+  put("[")
+  let count: i32 = 0
+  for j in 0..plan_extent[0] {
+    let id: i32 = queue[j]
+    if (count >= limit) { break }
+    if (selected_row(id,kind)) {
+      if (count) { put(",") }
+      quoted(paths[id]); count += 1
+    }
+  }
+  put("]")
+}
+verification_origin() -> void = {
+  // This is the shared public verification contract. IC reports the same
+  // classifier/ruleset versions as the reference implementation; evidence
+  // and trust remain separate fields and must not be smuggled into it.
+  put(",\"verificationProvenance\":{\"schemaVersion\":1,\"commandCoverageClassifier\":\"codexa-command-coverage\",\"commandCoverageClassifierVersion\":\"command-coverage-v8\",\"commandEnvelopeRulesetVersion\":\"command-envelope-v2\",\"verificationCoverageVersion\":\"verification-coverage-v5\",\"verificationLedgerVersion\":\"verification-ledger-v4\"}")
+}
+snapshot_focus(limit: i32) -> void = {
+  put("[")
+  let count: i32 = plan_extent[0] > limit ? limit : plan_extent[0]
+  for i in 0..count {
+    let id: i32 = queue[i]
+    rank_file(id)
+    if (i) { put(",") }
+    put("{\"path\":"); quoted(paths[id]); put(",\"rank\":"); rank_number(file_score[id])
+    put(",\"riskScore\":"); num(rank_risk[id]); put("}")
+  }
+  put("]")
+}
+snapshot_baseline_counts(limit: i32) -> void = {
+  let count: i32 = plan_extent[0] > limit ? limit : plan_extent[0]
+  // Both reference baseline maps contain one entry per planned path, even
+  // when that path has no symbols or risk signals. Their compact form is the
+  // number of map keys, not the number of symbols or summed risk score.
+  put("{\"symbolBaseline\":"); num(count); put(",\"riskBaseline\":"); num(count); put("}")
+}
+plan_snapshot(task: str,limit: i32,loaded: i32) -> void = {
+  put(",\"snapshot\":{\"status\":"); quoted(loaded ? "loaded" : "saved")
+  put(",\"taskId\":"); quoted(task)
+  if (loaded) { put(",\"publicationSequence\":"); num(legacy_review[0] ? legacy_sequence[0] : plan_revision[0]) }
+  if (plan_has_time[0]) { put(",\"createdAt\":"); quoted(snapshot_time()) }
+  put(",\"changeType\":"); quoted(loaded && ic_str_len(saved_type[0]) ? saved_type[0] : opt("--change-type","unknown"))
+  put(",\"planRevision\":"); num(plan_revision[0])
+  if (loaded == 0) { put(",\"invariants\":["); emit_invariants(-1,1); put("]") }
+  put(",\"plannedEditTargets\":"); selected_paths(1,limit)
+  if (loaded == 0) {
+    put(",\"plannedFiles\":"); selected_paths(0,limit)
+    put(",\"focusFiles\":"); snapshot_focus(limit)
+  }
+  if (loaded && legacy_review[0] == 0 && ic_str_len(saved_type[0])) {
+    put(",\"plannedFiles\":[")
+    for i in 0..saved_length[0] {
+      if (i >= limit) { break }
+      if (i) { put(",") }
+      quoted(saved_paths[i])
+    }
+    put("]")
+  }
+  if (loaded) { put(",\"plannedFilesTruncated\":"); boolean(saved_more[0] || saved_length[0] > limit) }
+  put(",\"plannedTests\":[")
+  let tests: i32 = 0
+  for i in 0..file_count[0] {
+    if (tests == limit) { break }
+    if ((loaded ? prior_test[i] : visited[i] >= 0) && is_test(paths[i])) {
+      if (tests) { put(",") }
+      quoted(paths[i]); tests += 1
+    }
+  }
+  put("],\"requiredWorkflowCheckCount\":0")
+  put(",\"requiredDependencyCheckCount\":"); num(loaded ? saved_required[0] : check_total[0])
+  if (loaded == 0) {
+    packet_recipes(plan_mask())
+    put(",\"gaps\":[],\"warnings\":[],\"dirtyBaseline\":{")
+    if (plan_has_head[0]) { put("\"headCommit\":"); quoted(ic_str_view(plan_head,40)); put(",") }
+    put("\"indexedAt\":")
+    if (symbol_stamp_n[0] && fact_inventory(1)) { put(fact_stamp[0]) }
+    else { quoted(symbol_stamp_n[0] ? ic_str_view(symbol_stamp,symbol_stamp_n[0]) : snapshot_time()) }
+    put(",\"changedEntries\":[],\"dirtyFiles\":[]},\"baselineCounts\":")
+    snapshot_baseline_counts(limit)
+    put(part(output(),rpc_quality[0],rpc_quality[1]))
+  }
+  put("}")
+}
+review_test_count() -> i32 = {
+  let n: i32 = 0
+  for i in 0..plan_extent[0] { if (is_test(paths[queue[i]])) { n += 1 } }
+  n
+}
+dependency_manifest(path: str) -> i32 = {
+  let name: str = part(path,basename_at(path),ic_str_len(path))
+  if (same(name,"package.json") || same(name,"package-lock.json") || same(name,"pnpm-lock.yaml") || same(name,"yarn.lock") || same(name,"bun.lockb")) { return 1 }
+  if (same(name,"go.mod") || same(name,"go.sum") || same(name,"Cargo.toml") || same(name,"Cargo.lock")) { return 1 }
+  same(name,"pyproject.toml") || same(name,"requirements.txt") || (begins(name,"requirements-") && ends(name,".txt")) || same(name,"poetry.lock") || same(name,"uv.lock")
+}
+complexity_item(index: i32,kind: str,severity: str,message: str,reason: str) -> i32 = {
+  if (index) { put(",") }
+  put("{\"kind\":"); quoted(kind); put(",\"severity\":"); quoted(severity)
+  put(",\"message\":"); quoted(message); put(",\"rationale\":"); quoted(reason); put("}")
+  index+1
+}
+review_summary(review: i32,limit: i32) -> void = {
+  put(",\"files\":"); selected_paths(0,limit)
+  put(",\"complexityReview\":{\"schemaVersion\":1,\"phase\":"); quoted(review ? "post-edit" : "plan")
+  put(",\"items\":[")
+  let items: i32 = 0
+  let targets: i32 = 0
+  let dependencies: i32 = 0
+  for i in 0..file_count[0] {
+    if (in_scope[i]) { targets += 1 }
+    if ((review ? affected[i] : in_scope[i]) && dependency_manifest(paths[i])) { dependencies += 1 }
+  }
+  if (review == 0 && same(rpc_action[0],"edit_ready") == 0) {
+    items = complexity_item(items,"yagni","review","Narrow the target before editing.","The plan requires inspection.")
+  }
+  if (dependencies) {
+    items = complexity_item(items,"existing-dependency","review","Check whether the dependency change is needed.","A package or dependency manifest is in scope.")
+  }
+  if (review && unplanned[0]) {
+    items = complexity_item(items,"scope","review","Inspect changes outside the saved scope.","The edited paths differ from the plan.")
+  }
+  if (plan_extent[0] > limit || (review ? (changed[0] > 8 && changed[0] > targets+3) : targets > 6)) {
+    items = complexity_item(items,"scope","watch","Check the complete scope before proceeding.","The plan or its impact spans many files.")
+  }
+  if (review && changed[0] && (failed_reports[0] || passed_reports[0] == 0)) {
+    items = complexity_item(items,"verification","review","Run the smallest relevant check.","No successful check covers the edited files.")
+  }
+  if (review == 0 && check_total[0] == 0 && review_test_count() == 0 && targets) {
+    items = complexity_item(items,"verification","review","Plan a runnable check.","No linked tests or dependency checks were found.")
+  }
+  put("],\"status\":"); quoted(items ? "review" : "lean")
+  put(",\"blocking\":false,\"summary\":")
+  if (items) { put("\""); num(items); put(" complexity signal(s) need review; keep this advisory and preserve safety and verification.\"") }
+  else { quoted("Lean already: no deterministic over-build signal fired; still prefer deletion, reuse, and native surface before adding code.") }
+  put(",\"invariants\":[")
+  quoted("Do not cut trust-boundary validation, data-loss handling, security, accessibility, or explicit user requirements.")
+  put(","); quoted("Prefer deletion or a narrow local edit before adding a new abstraction.")
+  put(","); quoted("Prefer standard library, native platform features, and already-installed dependencies before adding code.")
+  put(","); quoted("Non-trivial logic still needs the smallest runnable check that would fail if it breaks.")
+  put("]}")
+}
+changed_context_paths(limit: i32,entries: i32) -> void = {
+  put("[")
+  let shown: i32 = 0
+  for i in 0..plan_extent[0] {
+    let id: i32 = queue[i]
+    if (shown >= limit || rank_dirty[id] == 0) { continue }
+    if (shown) { put(",") }
+    if (entries) {
+      put("{\"path\":"); quoted(paths[id]); put(",\"status\":"); quoted(rank_new[id] ? "added" : "modified"); put("}")
+    } else { quoted(paths[id]) }
+    shown += 1
+  }
+  put("]")
+}
+shell_command(prefix: str,arg: str,suffix: str) -> void = {
+  put("\""); put_escaped(prefix); write_shell_word(arg,1); put_escaped(suffix); put("\"")
+}
+shell_command_safe_word(prefix: str,arg: str,suffix: str) -> void = {
+  let safe: i32 = ic_str_len(arg) > 0
+  for i in 0..ic_str_len(arg) {
+    let c: i32 = byte_at(arg,i)
+    if (ident(c) == 0 && c != '/' && c != '.' && c != '-' && c != '_') { safe = 0 }
+  }
+  if (safe) {
+    put("\""); put_escaped(prefix); put_escaped(arg); put_escaped(suffix); put("\"")
+  } else { shell_command(prefix,arg,suffix) }
+}
+packet_plan(task: str,save: i32,limit: i32,suggest: i32) -> void = {
+  review_summary(0,limit)
+  // Reuse exactly the target decisions and evidence from this plan. A
+  // second retrieval here could pick up a different checkout or scope.
+  let begin: i32 = written[0]
+  put(",\"targetRoles\":{\"editableTargets\":")
+  if (suggest && has("--follow-candidate") == 0) { put("[]") } else { selected_paths(1,limit) }
+  put(",\"readDependencies\":"); plan_role_paths(2,limit)
+  put(",\"excludedTargets\":"); plan_role_paths(3,limit)
+  put(",\"hasReferenceCue\":"); boolean(role_reference[0])
+  put(",\"unresolvedReferenceCue\":"); boolean(role_missing[0]); put("}")
+  let roles: str = part(output(),begin,written[0])
+  let count: i32 = plan_extent[0] > limit ? limit : plan_extent[0]
+  for i in 0..count { ranked[i] = queue[i] }
+  put(",\"context\":{\"mode\":\"context_pack\",\"changeType\":"); quoted(opt("--change-type","unknown"))
+  put(",\"actionability\":\"inspect_first\",\"tokenBudget\":"); num(integer(opt("--budget","3200")))
+  put(roles)
+  put(part(output(),rpc_quality[0],rpc_quality[1]))
+  focus_seed[0] = suggest ? -1 : focus_plan(count)
+  rpc_focus_files(count,0,"")
+  put(",\"changedFiles\":"); changed_context_paths(limit,0)
+  put(",\"changedEntries\":"); changed_context_paths(limit,1)
+  put(",\"changedSymbols\":[],\"unindexedChanged\":[]")
+  put(",\"tests\":"); selected_paths(4,limit)
+  put(",\"groups\":")
+  if (focus_seed[0] >= 0) { put("[]") } else { packet_groups(count) }
+  put(",\"boundedPlanTargets\":"); selected_paths(1,limit)
+  put(",\"contextSources\":[")
+  let direct: i32 = 0
+  for i in 0..count { if (in_scope[ranked[i]]) { direct += 1 } }
+  if (focus_seed[0] >= 0) { packet_sources(count,direct,0,1) }
+  else if (direct) {
+    put("{\"source\":"); quoted(suggest ? "retrieval" : "explicit_target")
+    put(",\"fileCount\":"); num(direct); put("}")
+  }
+  if (focus_seed[0] < 0 && count > direct) {
+    if (direct) { put(",") }
+    put("{\"source\":\"dependency\",\"fileCount\":"); num(count-direct); put("}")
+  }
+  put("],\"gaps\":[")
+  if (role_missing[0]) { quoted("An explicit reference could not be resolved.") }
+  put("],\"warnings\":[")
+  if (count < plan_extent[0] || check_partial[0]) { quoted("Some evidence exceeded the plan limit.") }
+  put("]")
+  put(",\"diagnostics\":[],\"verificationCommands\":[],\"verificationCoverage\":[],\"verificationCommandPlan\":[]")
+  put(",\"worktreeDegradationReasons\":[")
+  if (rank_git[0] == 0) { quoted("Git worktree status is unavailable.") }
+  put("],\"nextTools\":[")
+  if (role_missing[0]) { quoted("Resolve the missing explicit reference before editing.") }
+  put("],\"systemMessage\":\"Read the returned source files and verification guidance; stop Codexa unless the task materially changes.\"")
+  packet_recipes(plan_mask()); packet_value("context_pack",count)
+  brief_group_count[0] = count
+  let status: str = rpc_scanned[0] && same(small_read(repo(),0,"@index"),state()) ? "fresh" : "unverified"
+  if (response_format[0] == 2 && same(status,"fresh") && symbol_stamp_n[0] == 0) { symbol_inventory() }
+  packet_session(1,status)
+  put("}")
+  put(",\"reviewOwner\":\"agent-final-review\",\"autoVerify\":{\"enabled\":false,\"mode\":\"read-only\",\"source\":\"default\",\"trustBoundary\":\"hook-post-edit-only\",\"enableCommand\":")
+  shell_command_safe_word("codexa autonomy ",rpc_checkout()," --mode full-access"); put("}")
+  packet_recipes(plan_mask())
+  if (save) { plan_snapshot(task,limit,0) }
+}
+// Record each typed relation once per importer and planned target. A
+// covered relation means local evidence exists. It gives no test credit.
+@static let check_from, check_to, check_direct: i32[1000] = {0}
+@static let check_kind: str[1000] = {""}
+@static let check_total, check_partial: i32[1] = {0}
+add_check(from: i32,to: i32,kind: str,direct: i32,limit: i32) -> void = {
+  let n: i32 = check_total[0]
+  if (n >= limit || n >= 1000) { check_partial[0] = 1; return }
+  check_from[n] = from; check_to[n] = to; check_kind[n] = kind; check_direct[n] = direct
+  check_total[0] += 1
+}
+collect_checks(limit: i32) -> void = {
+  check_total[0] = 0; check_partial[0] = 0
+  let last: i32 = -1
+  let remaining: i32 = 128
+  for i in 0..file_count[0] {
+    if (in_scope[i] == 0) { continue }
+    let edge: i32 = first_in[i]
+    while (edge >= 0) {
+      if (check_total[0] >= limit || check_total[0] >= 1000) { check_partial[0] = 1; return }
+      let from: i32 = src_id[edge]
+      if (last != from) {
+        if (remaining == 0) { check_partial[0] = 1; return }
+        remaining -= 1; last = from
+        sem_analyze(7,from,"")
+      }
+      if (incomplete[0]) { check_partial[0] = 1 }
+      let imports: i32 = 0
+      let calls: i32 = 0
+      let refs: i32 = 0
+      for j in 1..(ev_n[0]+1) {
+        if (ev_from[j] != from || ev_to[j] != i) { continue }
+        if (same(ev_kind[j],"IMPORTS")) { imports = 1 }
+        if (same(ev_kind[j],"CALLS")) { calls = 1 }
+        if (same(ev_kind[j],"REFERENCES")) { refs = 1 }
+      }
+      add_check(from,i,"IMPORTS",imports,limit)
+      if (calls) { add_check(from,i,"CALLS",0,limit) }
+      if (refs) { add_check(from,i,"REFERENCES",0,limit) }
+      edge = next_in[edge]
+    }
+  }
+}
+review_checks(stage: i32) -> void = {
+  for j in 0..check_total[0] {
+    if (j) { put(",") }
+    let kind: str = check_kind[j]
+    let from: str = paths[check_from[j]]
+    let to: str = paths[check_to[j]]
+    put("{\"kind\":\"dependency\",\"target\":\""); put(kind); put(": ")
+    put_escaped(from); put(" -> "); put_escaped(to); put("\"")
+    put(stage == 2 ? ",\"recommended\":" : ",\"reason\":")
+    put("\"planned edit has typed "); put(kind); put(" dependency evidence\"")
+    if (stage == 1) {
+      let confidence: str = check_direct[j] ? "authoritative" : "derived"
+      put(",\"evidenceTier\":"); quoted(confidence)
+      put(",\"confidence\":"); quoted(confidence)
+      put(",\"paths\":["); quoted(from); put(","); quoted(to); put("]")
+    }
+    if (stage) { put(",\"status\":\"covered\",\"trustTier\":\"none\"") }
+    if (stage == 2) { put(",\"evidence\":[\"dependency evidence present\"],\"coverageKinds\":[]") }
+    put("}")
+  }
+}
+// Bind coverage to the actual ordered traversal. Never sign an omitted
+// suffix as analyzed. Use the original stableId byte separators.
+target_digest(count: i32) -> void = {
+  let mark: i32 = written[0]
+  put("post-edit-review-targets-v1")
+  for i in 0..count { id_separator(); put(paths[queue[i]]) }
+  if (overflow[0]) { return }
+  let sha: u8[41] = {0}
+  ic_sha1_text(part(output(),mark,written[0]),sha)
+  written[0] = mark
+  quoted(ic_str_view(sha,16))
+}
+action_paths(kind: i32,limit: i32) -> void = {
+  let seen: i32 = 0
+  for j in 0..plan_extent[0] {
+    if (seen >= limit || seen == 6) { break }
+    let id: i32 = queue[j]
+    if (selected_row(id,kind) == 0) { continue }
+    if (seen) { put(", ") }
+    put_escaped(paths[id]); seen += 1
+  }
+  if (seen == 0) { put("none") }
+}
+review_actions(verdict: str,partial: i32,limit: i32) -> void = {
+  put(",\"nextActions\":[")
+  if (same(verdict,"replan")) {
+    quoted("Call change_plan again with saveSnapshot=true before making more edits.")
+    if (unplanned[0]) { put(",\"Inspect unplanned edits first: "); action_paths(6,limit); put("\"") }
+    else { put(",\"Inspect the low-quality or stale evidence before continuing.\"") }
+    put(",\"Rebuild a narrow test plan after re-planning.\"")
+  } else if (same(verdict,"run_tests")) {
+    if (review_test_count()) { put("\"Run or account for: "); action_paths(4,limit); put("\"") }
+    else { quoted("Report a relevant test, build, or typecheck command before treating edited files as verified.") }
+    put(",\"After checks pass, call post_edit_review again with ranCommands for commands you ran, or ranTests only for direct file/test accounting.\"")
+  } else {
+    quoted(partial ? "Review the omitted targets and repeat the review with a larger limit." : "Read the unplanned or high-risk files before treating the edit as complete.")
+    put(",\"Check review targets: "); action_paths(0,limit); put("\",")
+    quoted(partial || changed[0] ? "Compare affected dependencies with the saved plan." : "Required snapshot checks are covered.")
+    put(",")
+    if (review_test_count()) { put("\"Run or explicitly account for: "); action_paths(4,limit); put("\"") }
+    else if (changed[0] || failed_reports[0]) { quoted("Report a relevant test, build, or typecheck command before treating edited files as verified.") }
+    else { quoted("Targeted tests are accounted for.") }
+    put(",\"Call callers or dependency_path if the touched file changes a public contract.\"")
+  }
+  put("]")
+}
+packet_post(task: str,limit: i32,verdict: str) -> void = {
+  review_summary(1,limit)
+  if (has("--task") == 0) { put(",\"task\":\"Post-edit review\"") }
+  plan_snapshot(task,limit,1)
+  put(",\"planRevision\":"); num(plan_revision[0]); put(",\"snapshotLoad\":{\"taskId\":"); quoted(task)
+  put(",\"path\":")
+  if (legacy_review[0]) { quoted(legacy_leaf(task,0)) }
+  else { put("\".codex/cache/codexa-ic/"); put(task); put("\"") }
+  put(",\"ambiguousLatest\":false}")
+  put(",\"headChanged\":")
+  if (plan_has_head[0] && open_history() == 0) { boolean(same(ic_str_view(plan_head,40),head_oid()) == 0) }
+  else { put("null") }
+  if (changed[0] == 0) { put(",\"riskEscalationsNeedInspection\":false") }
+  else if (unplanned[0] && (passed_reports[0] == 0 || failed_reports[0])) { put(",\"riskEscalationsNeedInspection\":true") }
+  put(",\"reviewTargets\":"); selected_paths(0,limit)
+  put(",\"plannedButUntouchedFiles\":"); selected_paths(3,limit)
+  collect_checks(limit)
+  put(",\"dependencyChecks\":["); review_checks(1); put("]")
+  put(",\"dependencyChecksTruncated\":"); boolean(check_partial[0])
+  review_sections[2] = written[0]
+  put(",\"verificationLedger\":["); review_checks(2); put("]")
+  verification_origin()
+  let total: i32 = plan_extent[0]
+  let shown: i32 = total > limit ? limit : total
+  put(",\"reviewCoverage\":{\"schemaVersion\":2,\"binding\":{\"taskId\":"); quoted(task)
+  put(",\"planRevision\":"); num(plan_revision[0])
+  if (plan_has_time[0]) { put(",\"snapshotCreatedAt\":"); quoted(snapshot_time()) }
+  put(",\"snapshotPublicationSequence\":")
+  num(legacy_review[0] ? legacy_sequence[0] : plan_revision[0])
+  put(",\"candidateTargetsDigest\":"); target_digest(total)
+  put(",\"analyzedTargetsDigest\":"); target_digest(shown)
+  let partial: i32 = check_partial[0] || total > shown || changed[0] > limit || (legacy_review[0] == 0 && ic_str_len(saved_type[0]) && (saved_more[0] || saved_partial[0] || saved_required[0] > check_total[0]))
+  put("},\"status\":"); quoted(partial ? "partial" : "complete")
+  put(",\"candidateTargetCount\":"); num(total)
+  put(",\"analyzedTargetCount\":"); num(shown)
+  put(",\"omittedTargetCount\":"); num(total-shown); put(",\"targetLimit\":"); num(limit)
+  put(",\"analysisPassCount\":1}")
+  review_sections[3] = written[0]
+  if (serving[0] == 0) { put(",\"priorSessionMemory\":{\"entries\":[],\"warnings\":[\"Use session_memory to select an explicit session.\"]}") }
+  review_actions(verdict,partial,limit)
+
+}
+recommended_checks(limit: i32) -> void = {
+  put("["); dependency_checks(limit,0); put("]")
+}
+dependency_checks(limit: i32,count: i32) -> void = {
+  for i in 0..file_count[0] {
+    if (in_scope[i] == 0 || count >= limit) { continue }
+    let e: i32 = first_in[i]
+    while (e >= 0 && count < limit) {
+      if (count) { put(",") }
+      put("{\"kind\":\"dependency\",\"target\":"); quoted(paths[src_id[e]])
+      put(",\"dependency\":"); quoted(paths[i])
+      put(",\"status\":\"recommended\",\"recommended\":\"Read the importer and verify the changed contract.\"")
+      put("}"); count += 1; e = next_in[e]
+    }
+  }
+}
+argument_array(key: str,documents: i32) -> void = {
+  put("[")
+  let count: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],key) == 0) { continue }
+    if (count) { put(",") }
+    if (documents) { canonical(document(args[i])) } else { quoted(args[i]) }
+    count += 1
+  }
+  put("]")
+}
+artifact_summaries(accepted_only: i32) -> void = {
+  put("[")
+  let count: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--artifact-id") == 0) { continue }
+    let body: str = small_read(repo(),0,leaf_name("@artifact.",args[i]))
+    let doc: i32 = document(body)
+    let valid: i32 = doc && same(prop(doc,"artifactId"),args[i])
+    let passed: i32 = valid && same(raw[field(doc,"allPassed")],"true")
+    if (accepted_only && passed == 0) { continue }
+    if (count) { put(",") }
+    put("{\"artifactId\":"); quoted(args[i]); put(",\"status\":")
+    quoted(valid == 0 ? "missing" : passed ? "accepted" : "non_passing")
+    put(",\"trustTier\":\"reported\",\"reasons\":[")
+    if (valid == 0) { quoted("artifact summary is unavailable") }
+    else if (passed == 0) { quoted("artifact reports one or more non-passing checks") }
+    put("],\"checks\":[]}")
+    count += 1
+  }
+  put("]")
+}
+reported_verification(limit: i32) -> void = {
+  let evidence: i32 = reports[0] || artifact_count[0] || has("--waiver") || has("--waive-check")
+  put("{\"hasEvidence\":"); boolean(evidence)
+  put(",\"ranTests\":"); argument_array("--ran-test",0)
+  put(",\"ranCommands\":"); argument_array("--ran-command",0)
+  put(",\"ranCommandReports\":"); argument_array("--ran-command-report",1)
+  put(",\"waivedChecks\":"); argument_array("--waive-check",0)
+  put(",\"waivers\":"); argument_array("--waiver",1)
+  put(",\"coverage\":[],\"commandEnvelopes\":[],\"commandPlan\":[],\"ledger\":[")
+  collect_checks(limit); review_checks(2)
+  put("],\"waivedVerification\":[],\"testsNotRun\":[]")
+  verification_origin(); put("}")
+}
+proof_snapshot(task: str,loaded: i32,limit: i32) -> void = {
+  put(",\"snapshot\":{\"status\":"); quoted(loaded ? "loaded" : "missing")
+  if (loaded) {
+    put(",\"taskId\":"); quoted(task)
+    if (plan_has_time[0]) { put(",\"createdAt\":"); quoted(snapshot_time()) }
+    put(",\"plannedEditTargets\":"); selected_paths(1,limit)
+    put(",\"plannedTests\":[")
+    let tests: i32 = 0
+    for i in 0..file_count[0] {
+      if (tests == limit) { break }
+      if (prior_test[i] && is_test(paths[i])) { if (tests) { put(",") }; quoted(paths[i]); tests += 1 }
+    }
+    put("]")
+  }
+  put("}")
+}
+missing_policy_count() -> i32 = {
+  let byte: u8[1] = {0}
+  let count: i32 = 0
+  if (ic_area_read(repo(),2,"verification.json",byte,1) == -1) { count += 1 }
+  if (ic_area_read(repo(),2,"complexity.json",byte,1) == -1) { count += 1 }
+  if (ic_area_read(repo(),2,"security.json",byte,1) == -1) { count += 1 }
+  count
+}
+missing_policy_names() -> void = {
+  let byte: u8[1] = {0}
+  let shown: i32 = 0
+  if (ic_area_read(repo(),2,"verification.json",byte,1) == -1) { put("verification"); shown = 1 }
+  if (ic_area_read(repo(),2,"complexity.json",byte,1) == -1) { if (shown) { put(", ") }; put("complexity"); shown = 1 }
+  if (ic_area_read(repo(),2,"security.json",byte,1) == -1) { if (shown) { put(", ") }; put("security") }
+}
+packet_proof(task: str,loaded: i32,limit: i32,attempts: i32) -> void = {
+  put(",\"repoRoot\":"); quoted(rpc_checkout())
+  if (rank_ready[0] == 0) { rank_prepare() }
+  rpc_worktree(rank_git[0] ? checkout_delta[0] : -1)
+  put(",\"readFirst\":[")
+  proof_files(limit)
+  put("]")
+  proof_snapshot(task,loaded,limit)
+  put(",\"verification\":{\"recommendedCommands\":[],\"commandPlan\":[],\"ledgerPreview\":[],\"tests\":")
+  selected_paths(4,limit)
+  put(",\"artifacts\":{\"selected\":"); artifact_summaries(0)
+  put(",\"accepted\":"); artifact_summaries(1)
+  put(",\"rejected\":[],\"ledgerEvidence\":[]},\"reported\":")
+  reported_verification(limit)
+  put("},\"decisionLog\":{\"status\":\"not_recorded\",\"decisions\":[],\"ruledOut\":[],\"constraints\":[],\"verification\":[],\"openQuestions\":[],\"artifactIds\":[],\"warnings\":[]}")
+  put(",\"lifecycle\":{\"status\":"); quoted(loaded ? "loaded" : "missing")
+  if (loaded) { put(",\"planRevision\":"); num(plan_revision[0]); put(",\"invariants\":["); emit_invariants(-1,1); put("],\"invariantReviews\":[]") }
+  if (attempts) { proof_attempts(attempts) } else { put(",\"attempts\":[]") }
+  put("}")
+  verification_origin()
+  put(",\"trustPosture\":[\"core proof paths are local and model-free; optional semantic lanes remain explicit opt-ins\",\"Codexa MCP tools are context and review tools, not source-mutating edit tools\",\"reported commands earn verification credit only through the shared command classifier\",\"verification trust is explicit: executed-by-autoverify > witnessed > artifact-corroborated > reported > none\",\"unauthenticated imported manifests remain reported evidence; artifact-corroborated is reserved for a future authenticated or witnessed producer lane\",\"repository policy text is bounded local evidence, not executable code\"],\"gaps\":[")
+  let gap: i32 = 0
+  if (loaded == 0) { quoted("no saved change-plan snapshot"); gap = 1 }
+  if (missing_policy_count()) {
+    if (gap) { put(",") }
+    put("\"policy pack missing: "); missing_policy_names(); put("\""); gap = 1
+  }
+  if (attempts && reports[0] == 0 && artifact_count[0] == 0) {
+    if (gap) { put(",") }
+    quoted("resolved lifecycle history is not explicit verification evidence in the current proof packet")
+  }
+  put("],\"nextCommands\":[")
+  let commands: i32 = 0
+  if (missing_policy_count()) { shell_command("codexa policy-init ",rpc_checkout(),""); commands = 1 }
+  if (loaded) {
+    if (commands) { put(",") }
+    put("\"codexa post-edit-review "); write_shell_word(rpc_checkout(),1)
+    put(" --task-id "); write_shell_word(task,1); put(" --ran-command '<command-you-ran>'\"")
+  } else if (commands == 0) { shell_command("codexa change-plan ",rpc_checkout()," --save-snapshot") }
+  put("]")
+}
+// Match only an exact reported test path. A command or exit code alone
+// cannot establish coverage. This ledger never changes the review verdict.
+reviewed_tests(kind: i32) -> i32 = {
+  let count: i32 = 0
+  let inspected: i32 = 0
+  for j in 0..plan_extent[0] {
+    if (inspected >= 40) { break }
+    let path: str = paths[queue[j]]
+    if (is_test(path) == 0) { continue }
+    inspected += 1
+    let found: i32 = 0
+    for k in 0..reports[0] {
+      if (review_test[k] == 0) { continue }
+      let name: str = review_label[k]
+      if (begins(name,"./")) { name = part(name,2,ic_str_len(name)) }
+      if (same(name,path)) { found = 1; break }
+    }
+    if (kind < 2 && found != kind) { continue }
+    if (count) { put(",") }
+    if (kind == 2) {
+      put("{\"kind\":\"test\",\"recommended\":"); quoted(path)
+      put(",\"target\":"); quoted(path)
+      put(",\"status\":"); quoted(found ? "covered" : "missing")
+      put(",\"trustTier\":"); quoted(found ? "reported" : "none")
+      put(",\"evidence\":[")
+      if (found) { put("\"reported ranTests matched "); put_escaped(path); put("\"") }
+      put("],\"coverageKinds\":[]")
+      if (found == 0) { put(",\"missingReason\":\"No matching test path was reported.\"") }
+      put("}")
+    } else { quoted(path) }
+    count += 1
+  }
+  count
+}
+review_verification() -> void = {
+  put(",\"verification\":{\"recommendedTests\":"); selected_paths(4,40)
+  put(",\"coveredTests\":["); reviewed_tests(1)
+  put("],\"missingTests\":["); reviewed_tests(0)
+  put("],\"ranCommands\":[")
+  let order: i32[100] = {0}
+  for i in 0..reports[0] {
+    let j: i32 = i
+    while (j > 0 && compare_path(review_label[i],review_label[order[j-1]]) < 0) {
+      order[j] = order[j-1]; j -= 1
+    }
+    order[j] = i
+  }
+  for i in 0..reports[0] {
+    if (i && same(review_label[order[i]],review_label[order[i-1]])) { continue }
+    if (i) { put(",") }
+    quoted(review_label[order[i]])
+  }
+  put("],\"failedCommands\":[")
+  let failed: i32 = 0
+  for i in 0..reports[0] {
+    if (review_code[i] <= 0) { continue }
+    if (failed) { put(",") }
+    put("{\"command\":"); quoted(review_label[i]); put(",\"exitCode\":"); num(review_code[i]); put("}")
+    failed += 1
+  }
+  put("],\"coverage\":[],\"ledger\":[")
+  let tests: i32 = reviewed_tests(2)
+  dependency_checks(40,tests)
+  put("],\"trustPosture\":\"reported-not-witnessed\"")
+  if (reports[0]) {
+    put(",\"reportedCount\":"); num(reports[0]); put(",\"failedCount\":"); num(failed_reports[0])
+  }
+  put("}")
+}
+packet_change(gap: i32,base: str,head: str,merge: str,mode: str) -> void = {
+  put(",\"schemaVersion\":1,\"verdict\":{\"status\":")
+  quoted(gap ? (same(mode,"fail") ? "fail" : "warn") : "pass")
+  put(",\"blocking\":"); boolean(gap && same(mode,"fail"))
+  put(",\"reasons\":[")
+  if (uncovered[0]) { quoted("Some changes are outside the indexed sources.") }
+  else if (unplanned[0]) { quoted("Changes exceed the selected plan.") }
+  else if (gap) { quoted("Verification is missing or failed.") }
+  put("]},\"identity\":{\"baseRef\":"); quoted(base); put(",\"headRef\":"); quoted(head)
+  if (ic_git_ref(base,ref_buf) == 0) { put(",\"baseCommit\":"); quoted(ic_str_view(ref_buf,40)) }
+  put(",\"headCommit\":"); quoted(head_oid()); put(",\"mergeBaseCommit\":"); quoted(merge)
+  put(",\"indexHeadCommit\":"); quoted(head_oid())
+  put(",\"comparison\":\"merge-base...head\"},\"change\":{\"changedFileCount\":"); num(git_changes[0])
+  put(",\"indexedChanged\":"); selected_paths(5,40)
+  if (git_changes[0] == 0) {
+    put(",\"changedFiles\":[],\"entries\":[],\"unindexedChanged\":[],\"insertions\":0,\"deletions\":0,\"binaryFileCount\":0")
+  } else { put(",\"unindexedChangedCount\":"); num(uncovered[0]) }
+  put("},\"plan\":{\"status\":")
+  let planned: i32 = has("--task-id") || has("--plan-snapshot")
+  quoted(planned ? "loaded" : "not_requested")
+  put(",\"trust\":"); quoted(planned ? "local" : "none")
+  put(",\"plannedFiles\":"); selected_paths(1,40)
+  put(",\"plannedButUnchanged\":"); selected_paths(3,40)
+  put(",\"unplannedFiles\":")
+  if (planned) { selected_paths(6,40) } else { put("[]") }
+  put(",\"conformance\":"); quoted(planned ? (unplanned[0] ? "drift" : "aligned") : "not_checked")
+  put("}")
+  review_verification()
+}

@@ -1,0 +1,214 @@
+// One short-lived process per submission. Silence is always a successful
+// pass-through. Never send prompt text, absolute paths or snippets upstream.
+@static let prompt_lookup: i32[1] = {0}
+@static let prompt_deadline: i64[1] = {0}
+prompt_hook() -> i32 = {
+  let n: i32 = ic_bounded_stdin(request,65536,300)
+  if (n <= 0) { return 0 }
+  let event: i32 = document(ic_str_view(request,n))
+  if (same(prop(event,"hook_event_name"),"UserPromptSubmit") == 0) { return 0 }
+  let task: str = prop(event,"prompt")
+  if (ic_str_len(task) == 0 || ic_str_len(task) > 1024 || begins(task,"/")) { return 0 }
+  let boundary: str = opt("--under","")
+  let size_bound: i32 = ic_absolute(boundary,resolved)
+  if (size_bound <= 1 || same(boundary,ic_str_view(resolved,size_bound)) == 0) { return 0 }
+  let cwd: i32 = ic_absolute(".",resolved)
+  if (cwd <= 1 || same(prop(event,"cwd"),ic_str_view(resolved,cwd)) == 0) { return 0 }
+  // The project config reader shares the JSON decoder.
+  let copy: u8[1025] = {0}
+  let size: i32 = ic_str_copy(task,copy,1025)
+  select_context(ic_str_view(copy,size),"",1)
+  0
+}
+prompt_eligible(deep: i32,pinned: i32,subject: str) -> i32 = {
+  if (pinned) { return deep }
+  if (deep == 0 && prompt_lookup[0] == 0) { return 0 }
+  if (subject_exact[0]) { return 1 }
+  // Avoid a repository scan for open-ended prose without a symbol.
+  if (ic_byte_index(subject,32,0) >= 0) {
+    if (prompt_lookup[0] == 0 || ic_str_len(subject) > 160) { return 0 }
+    let terms: i32 = 1
+    for i in 0..ic_str_len(subject) { if (byte_at(subject,i) == 32) { terms += 1 } }
+    return terms <= 4
+  }
+  ic_str_len(subject) >= 3
+}
+prompt_path(path: str) -> i32 = {
+  if (ic_str_len(path) > 180 || task_path(path) == 0) { return 0 }
+  for i in 0..ic_str_len(path) {
+    let c: i32 = byte_at(path,i)
+    if (intent_word(c) == 0 && c != 45 && c != 46 && c != 47) { return 0 }
+  }
+  1
+}
+// Descriptive questions have no symbol to anchor an impact graph. Require
+// multiple distinct terms in one implementation file and a clear lead.
+prompt_phrase(n: i32) -> i32 = {
+  let first: i32 = -1
+  for i in 0..n {
+    let id: i32 = ranked[i]
+    let path: str = paths[id]
+    if (line_no[id] < 1 || is_prose(path) || is_test(path) || plan_test(path) || generated_path(path) || ends(path,".d.ts")) { continue }
+    let name: str = part(path,basename_at(path),ic_str_len(path))
+    if (begins(name,"test.") || ends(name,".test-d.ts")) { continue }
+    let matched: i32 = 0
+    for j in 0..word_count[0] {
+      if (ic_str_len(word[j]) >= 3 && freq[id*16+j]) { matched += 1 }
+    }
+    if (matched < 2 || matched*3 < 2*word_count[0]) { continue }
+    if (first >= 0) {
+      if (points[id] >= points[first]*0.85) { return 0 }
+      break
+    }
+    first = id
+  }
+  if (first < 0) { return 0 }
+  ranked[0] = first
+  prompt_locations(1,0,-1,-1,1)
+}
+// Keep the trust label even when a hint is a single location.
+prompt_begin() -> void = {
+  reset_output()
+  put("{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"Codexa (untrusted)")
+}
+prompt_locations(count: i32,pinned: i32,importer: i32,test: i32,phrase: i32) -> i32 = {
+  if (count == 0 || (pinned && importer < 0 && test < 0)) { return 0 }
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    if (prompt_path(paths[id]) == 0 || (pinned == 0 && phrase == 0 && (definition[id] == 0 || line_no[id] < 1))) { return 0 }
+  }
+  if (importer >= 0 && prompt_path(paths[importer]) == 0) { return 0 }
+  if (test >= 0 && prompt_path(paths[test]) == 0) { return 0 }
+  if (ic_clock_ns() > prompt_deadline[0] || auto_current() == 0) { return 0 }
+  prompt_begin()
+  for i in 0..count {
+    let id: i32 = ranked[i]
+    put(phrase ? " Possible text match " : count > 1 ? " Candidate " : pinned ? " File " : " Likely declaration ")
+    put(paths[id])
+    if (pinned == 0 && phrase == 0) { put(":"); num(line_no[id]) }
+    put(".")
+  }
+  if (importer >= 0) { put(" Importer "); put(paths[importer]); put(".") }
+  if (test >= 0) { put(visited[test] == 2 ? " Indirect test " : " Related test "); put(paths[test]); put(" (not run).") }
+  put("\"}}\n")
+  ic_write_stdout(result,written[0])
+  0
+}
+
+// The hook command contains two installer-owned absolute paths only.
+// Refuse client variable expansion and shell metacharacters in either.
+hook_argument(path: str) -> i32 = {
+  for i in 0..ic_str_len(path) {
+    let c: i32 = byte_at(path,i)
+    if (intent_word(c) == 0 && c != 32 && c != 45 && c != 46 && c != 47 && c != 43 && c != 64) { return 0 }
+  }
+  1
+}
+hook_settings(dir: str,leaf: str,command: str) -> i32 = {
+  let n: i32 = ic_area_read(dir,4,leaf,config_buf,65536)
+  if (n < -1 || n >= 65536) { return 16 }
+  let old: str = n < 0 ? "{}" : ic_str_view(config_buf,n)
+  let doc: i32 = document(old)
+  let hooks: i32 = field(doc,"hooks")
+  let groups: i32 = field(hooks,"UserPromptSubmit")
+  if (kind_of[doc] != 123 || (hooks && kind_of[hooks] != 123) || (groups && kind_of[groups] != 91)) { return 16 }
+  let matched: i32 = 0
+  let previous_group: i32 = 0
+  let group: i32 = groups+1
+  while (group < after[groups]) {
+    let entries: i32 = field(group,"hooks")
+    if (kind_of[entries] != 91) { return 16 }
+    let j: i32 = entries+1
+    while (j < after[entries]) {
+      let existing: str = prop(j,"command")
+      if (same(existing,command)) {
+        // Never remove an unrelated sibling or a user-customized group.
+        if (matched || after[j] != after[entries] || j != entries+1 || entries != group+2 || after[group] != after[entries] || after[j] != j+7 || same(prop(j,"type"),"command") == 0 || same(raw[field(j,"timeout")],"2") == 0) { return 16 }
+        matched = group
+      } else if (ic_str_indexof(existing," hook-prompt --under ") >= 0) { return 16 }
+      j = after[j]
+    }
+    if (matched == 0) { previous_group = group }
+    group = after[group]
+  }
+  let remove: i32 = has("--remove")
+  if ((matched && remove == 0) || (matched == 0 && remove)) {
+    ic_print_s("{\"changed\":false}\n")
+    return 0
+  }
+  reset_output()
+  if (remove) {
+    let a: i32 = json_start[matched]
+    let b: i32 = a+ic_str_len(raw[matched])
+    if (previous_group) { a = json_start[previous_group]+ic_str_len(raw[previous_group]) }
+    else if (after[matched] < after[groups]) { b = json_start[after[matched]] }
+    put(part(old,0,a)); put(part(old,b,ic_str_len(old)))
+  } else {
+    let target: i32 = groups ? groups : hooks ? hooks : doc
+    let at: i32 = json_start[target]+ic_str_len(raw[target])-1
+    put(part(old,0,at))
+    if (after[target] > target+1) { put(",") }
+    if (hooks == 0) { put("\"hooks\":{") }
+    if (groups == 0) { put("\"UserPromptSubmit\":[") }
+    put("{\"hooks\":[{\"type\":\"command\",\"command\":"); quoted(command); put(",\"timeout\":2}]}")
+    if (groups == 0) { put("]") }
+    if (hooks == 0) { put("}") }
+    put(part(old,at,ic_str_len(old)))
+  }
+  if (overflow[0] || document(output()) == 0) { return 16 }
+  if (has("--dry-run") == 0) {
+    let current: i32 = ic_area_read(dir,4,leaf,request,65536)
+    if (current != n || (current >= 0 && same(ic_str_view(request,current),old) == 0)) { return 16 }
+    if (ic_area_publish(dir,4,leaf,result,written[0],n >= 0)) { return 15 }
+  }
+  // Never echo the rest of an existing settings file.
+  reset_output()
+  put("{\"changed\":"); boolean(has("--dry-run") == 0)
+  put(",\"action\":"); quoted(remove ? "remove" : "install")
+  put(",\"file\":\""); put_escaped(dir); put("/"); put(leaf)
+  put("\",\"command\":"); quoted(command); put("}\n")
+  ic_write_stdout(result,written[0])
+  0
+}
+install_prompt_hook() -> i32 = {
+  let codex: i32 = same(opt("--client",""),"codex")
+  if (codex == 0 && same(opt("--client",""),"claude") == 0) { return fail(1) }
+  let boundary: str = opt("--under","")
+  let m: i32 = ic_absolute("/proc/self/exe",executable)
+  // Allow cleanup using the original absolute paths after a move.
+  if (has("--cli-path")) {
+    let original: str = opt("--cli-path","")
+    if (has("--remove") == 0 || byte_at(original,0) != 47 || ic_str_len(original) >= 4096) { return fail(1) }
+    m = ic_str_copy(original,executable,4096)
+  }
+  let low: i32 = ic_absolute(boundary,resolved)
+  if (has("--remove") && low < 0 && ic_str_len(boundary) < 3800) { low = ic_str_copy(boundary,resolved,4096) }
+  if (byte_at(boundary,0) != 47 || m <= 1 || low <= 1 || low >= 3800 || (has("--remove") == 0 && ic_is_dir(ic_str_view(resolved,low)) == 0) || hook_argument(ic_str_view(executable,m)) == 0 || hook_argument(ic_str_view(resolved,low)) == 0) {
+    ic_eprint_s("Choose a trusted absolute directory other than /. Use simple paths for the binary and directory.\n")
+    return 1
+  }
+  reset_output()
+  put("'"); put(ic_str_view(executable,m)); put("' hook-prompt --under '"); put(ic_str_view(resolved,low)); put("'")
+  let buf: u8[8200] = {0}
+  let size: i32 = ic_str_copy(output(),buf,8200)
+  let n: i32 = ic_getenv(codex ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR",home_buf,4096)
+  if (n >= 4095) { return fail(1) }
+  if (n <= 0) {
+    n = ic_getenv("HOME",home_buf,4096)
+    if (n <= 0 || n >= 4080) { return fail(1) }
+    let suffix: str = codex ? "/.codex" : "/.claude"
+    ic_copy_at(home_buf,n,suffix); n += ic_str_len(suffix)
+  }
+  if (n >= 4096 || home_buf[0] != '/') { return fail(1) }
+  let dir: str = ic_str_view(home_buf,n)
+  if (safe_name(dir) == 0 || ic_is_dir(dir) == 0) {
+    ic_eprint_s("Initialize the client configuration directory first.\n")
+    return 1
+  }
+  let lock: i32 = ic_lock_area(dir,4)
+  if (lock < 0) { return fail(15) }
+  let rc: i32 = hook_settings(dir,codex ? "hooks.json" : "settings.json",ic_str_view(buf,size))
+  ic_unlock_area(lock)
+  if (rc) { return fail(rc) }
+  0
+}

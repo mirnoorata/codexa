@@ -1,0 +1,151 @@
+// Bounded JSON request decoder. Token zero means missing. Each token
+// points past its subtree, so keys inside arguments never shadow RPC keys.
+@static let request: u8[65536] = {0}
+@static let decoded: u8[1048577] = {0}
+@static let offset, used, tokens: i32[1] = {0}
+@static let value, raw: str[65536] = {""}
+@static let after, kind_of, json_start: i32[65536] = {0}
+
+white(s: str) -> i32 = {
+  let i: i32 = offset[0]
+  while (i < ic_str_len(s) && (space(byte_at(s,i)) || byte_at(s,i) == 10)) { i += 1 }
+  offset[0] = i
+  byte_at(s,i)
+}
+hex4(s: str) -> i32 = {
+  let v: i32 = 0
+  for j in 0..4 {
+    let c: i32 = byte_at(s,offset[0])
+    offset[0] += 1
+    if (c >= 48 && c <= 57) { c -= 48 }
+    else if (c >= 65 && c <= 70) { c -= 55 }
+    else if (c >= 97 && c <= 102) { c -= 87 }
+    else { return -1 }
+    v = v*16+c
+  }
+  v
+}
+json_string(s: str, id: i32) -> i32 = {
+  let a: i32 = used[0]
+  offset[0] += 1
+  while (offset[0] < ic_str_len(s)) {
+    let c: i32 = byte_at(s,offset[0])
+    offset[0] += 1
+    if (c == 34) {
+      value[id] = part(ic_str_view(decoded,used[0]),a,used[0])
+      return 1
+    }
+    if (c < 32 || (vector_reply[0] && used[0] > 65532)) { return 0 }
+    if (c == 92) {
+      c = byte_at(s,offset[0])
+      offset[0] += 1
+      if (c == 'u') {
+        c = hex4(s)
+        if (c < 0) { return 0 }
+        if (c >= 55296 && c <= 56319) {
+          if (byte_at(s,offset[0]) != 92 || byte_at(s,offset[0]+1) != 'u') { return 0 }
+          offset[0] += 2
+          let low: i32 = hex4(s)
+          if (low < 56320 || low > 57343) { return 0 }
+          c = 65536+(c-55296)*1024+low-56320
+        } else if (c >= 56320 && c <= 57343) { return 0 }
+        if (c > 127) {
+          if (c > 65535) {
+            decoded[used[0]] = u8(240+c/262144); used[0] += 1
+            decoded[used[0]] = u8(128+(c/4096)%64); used[0] += 1
+          } else if (c > 2047) {
+            decoded[used[0]] = u8(224+c/4096); used[0] += 1
+          }
+          let tag: i32 = (c > 2047) ? 128 : 192
+          decoded[used[0]] = u8(tag+(c/64)%64); used[0] += 1
+          c = 128+c%64
+        }
+      } else if (c == 'n') { c = 10 }
+      else if (c == 't') { c = 9 }
+      else if (c == 'r') { c = 13 }
+      else if (c == 'b') { c = 8 }
+      else if (c == 'f') { c = 12 }
+      else if (c != 92 && c != 34 && c != '/') { return 0 }
+    }
+    decoded[used[0]] = u8(c)
+    used[0] += 1
+  }
+  0
+}
+digits(s: str) -> i32 = {
+  let start: i32 = offset[0]
+  while (byte_at(s,offset[0]) >= 48 && byte_at(s,offset[0]) <= 57) { offset[0] += 1 }
+  offset[0]-start
+}
+parse_value(s: str, depth: i32) -> i32 = {
+  if (depth > 32 || tokens[0] >= (store_mode[0] ? 65535 : 4095)) { return 0 }
+  let c: i32 = white(s)
+  let a: i32 = offset[0]
+  tokens[0] += 1
+  let id: i32 = tokens[0]
+  kind_of[id] = c
+  json_start[id] = a
+  if (vector_reply[0]) { vector_start[id] = 0 }
+  value[id] = ""
+  if (c == 34) {
+    if (json_string(s,id) == 0) { return 0 }
+  } else if (c == 123 || c == 91) {
+    offset[0] += 1
+    let close: i32 = c+2
+    // Provider replies can contain more numbers than the RPC token limit.
+    // Reuse a single token for each scalar in a bounded embedding array.
+    let packed: i32 = vector_reply[0] && c == 91 && id > 1 && same(value[id-1],"embedding")
+    if (packed) { vector_start[id] = vector_used[0]+1; vector_size[id] = 0 }
+    if (white(s) != close) {
+      while (1) {
+        if (c == 123) {
+          if (white(s) != 34 || parse_value(s,depth+1) == 0 || white(s) != ':') { return 0 }
+          offset[0] += 1
+        }
+        let item: i32 = parse_value(s,depth+1)
+        if (item == 0) { return 0 }
+        if (packed) {
+          if (kind_of[item] != 48 || vector_size[id] >= 3072 || vector_used[0] >= 393216) { return 0 }
+          if (ic_decimal(raw[item],vector_numbers,vector_used[0])) { return 0 }
+          vector_size[id] += 1; vector_used[0] += 1
+          tokens[0] = id
+        }
+        let delim: i32 = white(s)
+        if (delim == close) { break }
+        if (delim != ',') { return 0 }
+        offset[0] += 1
+      }
+    }
+    offset[0] += 1
+  } else if (same(part(s,a,a+4),"null") || same(part(s,a,a+4),"true")) { offset[0] += 4 }
+  else if (same(part(s,a,a+5),"false")) { offset[0] += 5 }
+  else {
+    if (c == '-') { offset[0] += 1 }
+    if (byte_at(s,offset[0]) == '0') { offset[0] += 1 }
+    else if (digits(s) == 0) { return 0 }
+    if (byte_at(s,offset[0]) == '.') {
+      offset[0] += 1
+      if (digits(s) == 0) { return 0 }
+    }
+    let e: i32 = byte_at(s,offset[0])
+    if (e == 'e' || e == 'E') {
+      offset[0] += 1
+      let sign: i32 = byte_at(s,offset[0])
+      if (sign == '-' || sign == '+') { offset[0] += 1 }
+      if (digits(s) == 0) { return 0 }
+    }
+    kind_of[id] = 48
+  }
+  raw[id] = part(s,a,offset[0])
+  after[id] = tokens[0]+1
+  id
+}
+field(id: i32,key: str) -> i32 = {
+  if (kind_of[id] != 123) { return 0 }
+  let j: i32 = id+1
+  while (j < after[id]) {
+    if (same(value[j],key)) { return j+1 }
+    j = after[j+1]
+  }
+  0
+}

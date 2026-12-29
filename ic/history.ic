@@ -1,0 +1,464 @@
+@static let delta_buf: u8[8388608] = {0}
+@static let branch_buf, remote_buf: u8[4096] = {0}
+@static let commit_buf, ref_buf: u8[41] = {0}
+@static let git_changes, uncovered: i32[1] = {0}
+head_oid() -> str = { ic_str_view(commit_buf,40) }
+open_history() -> i32 = {
+  if (ic_open_git(repo()) || ic_git_ref("HEAD",commit_buf)) { return 18 }
+  0
+}
+delta_rows(n: i32,json: i32,show: i32) -> i32 = {
+  if (n < 0) { return 18 }
+  let s: str = ic_str_view(delta_buf,n)
+  let i: i32 = 0
+  git_changes[0] = 0; uncovered[0] = 0
+  while (i < n) {
+    let a: i32 = i
+    while (i < n && delta_buf[i] != 0) { i += 1 }
+    let path: str = part(s,a+1,i)
+    i += 1
+    if (begins(path,".codex/cache/codexa-ic/") && byte_at(s,a) == '?') { continue }
+    if (safe_name(path) == 0) { return 18 }
+    if (show == 3) {
+      if (git_changes[0]) { put(",") }
+      dirty_hash(path)
+    } else if (show == 2) {
+      if (git_changes[0]) { put(",") }
+      quoted(path)
+    } else if (show) {
+      let id: i32 = file_id(path)
+      if (id >= 0) { affected[id] = 1 } else { uncovered[0] += 1 }
+      if (json) {
+        if (git_changes[0]) { put(",") }
+        put("{\"path\":"); quoted(path); put(",\"status\":"); quoted(part(s,a,a+1)); put("}")
+      } else { put(part(s,a,a+1)); put(" "); put(path); put("\n") }
+    }
+    git_changes[0] += 1
+  }
+  0
+}
+dirty() -> i32 = {
+  let rc: i32 = delta_rows(ic_git_diff("HEAD","",delta_buf,8388608),0,0)
+  if (rc) { return -1 }
+  git_changes[0]
+}
+@static let reports, failed_reports, passed_reports: i32[1] = {0}
+// A decoded report borrows the JSON scratch buffer until the next parse.
+// Keep only bounded command labels and exit codes for the current review.
+@static let review_labels: u8[262144] = {0}
+@static let review_label: str[100] = {""}
+@static let review_code, review_test: i32[100] = {0}
+report_inputs(json: i32) -> i32 = {
+  let collect: i32 = serving[0] && same(ic_str_view(tool_bytes,tool_length[0]),"change_review")
+  let pos: i32 = 0
+  if (json) { put(",\"reported\":[") }
+  for i in 0..nargs[0] {
+    let key: str = keys[i]
+    if (same(key,"--ran-command") || same(key,"--ran-test") || same(key,"--ran-command-report")) {
+      let label: str = args[i]
+      let exit: i32 = -1
+      let outcome: str = "unverified"
+      if (same(key,"--ran-command-report")) {
+        let doc: i32 = document(args[i])
+        label = prop(doc,"command")
+        if (ic_str_len(label) == 0) { return 17 }
+        let code: i32 = field(doc,"exitCode")
+        if (code) {
+          if (kind_of[code] != 48 || integer(raw[code]) < 0) { return 17 }
+          exit = integer(raw[code])
+          outcome = same(raw[code],"0") ? "passed" : "failed"
+          if (same(outcome,"failed")) { failed_reports[0] += 1 }
+        }
+      }
+      if (collect) {
+        let row: i32 = reports[0]
+        label = trim_start(label)
+        let n: i32 = ic_str_len(label)
+        while (n && space(byte_at(label,n-1))) { n -= 1 }
+        label = part(label,0,n)
+        if (row >= 100 || n == 0 || pos+n > 262144 || rpc_string_limit(label,2000) == 0) { return 17 }
+        ic_copy_at(review_labels,pos,label)
+        review_label[row] = part(ic_str_view(review_labels,pos+n),pos,pos+n)
+        review_code[row] = exit
+        review_test[row] = same(key,"--ran-test")
+        pos += n
+      }
+      if (json) {
+        if (reports[0]) { put(",") }
+        put("{\"type\":"); quoted(key); put(",\"outcome\":"); quoted(outcome); put("}")
+      }
+      reports[0] += 1
+    }
+  }
+  if (json) { put("]") }
+  else { num(reports[0]); put(" checks reported, "); num(failed_reports[0]); put(" failed.\n") }
+  let change: str = opt("--change-type","unknown")
+  if (change_type_ok(change) == 0) { return 1 }
+  if (json) { put(",\"changeType\":"); quoted(change); put(",\"waivers\":[") }
+  let waived: i32 = 0
+  for i in 0..nargs[0] {
+    if (same(keys[i],"--waiver") == 0 && same(keys[i],"--waive-check") == 0) { continue }
+    let target: str = args[i]
+    let kind: str = "test"
+    let reason: str = "explicit waiver"
+    if (same(keys[i],"--waiver")) {
+      let id: i32 = document(args[i])
+      target = prop(id,"target"); kind = prop(id,"kind"); reason = prop(id,"reason")
+      if (ic_str_len(target) == 0 || ic_str_len(reason) == 0 || (same(kind,"test") == 0 && same(kind,"workflow") == 0 && same(kind,"dependency") == 0)) { return 17 }
+    }
+    if (json) {
+      if (waived) { put(",") }
+      put("{\"kind\":"); quoted(kind); put(",\"target\":"); quoted(target); put(",\"reason\":"); quoted(reason); put("}")
+    }
+    waived += 1
+  }
+  if (json) { put("]") }
+  else if (waived) { num(waived); put(" waivers recorded separately from results.\n") }
+  0
+}
+git_review(committed: i32) -> i32 = {
+  let format: str = opt("--format",has("--json") ? "json" : "text")
+  let json: i32 = same(format,"json")
+  let mode: str = opt("--mode","observe")
+  if (json == 0 && same(format,"text") == 0 && same(format,"github") == 0) { return 1 }
+  if (same(mode,"observe") == 0 && same(mode,"warn") == 0 && same(mode,"fail") == 0) { return 1 }
+  let base: str = opt("--base","HEAD")
+  let head: str = ""
+  let start_ref: str = base
+  if (committed) {
+    if (has("--base") == 0) { return 1 }
+    head = opt("--head","HEAD")
+    if (ic_git_ref(head,ref_buf) || same(head_oid(),ic_str_view(ref_buf,40)) == 0 || dirty() != 0) { return 18 }
+    if (ic_merge_base(base,head,merge_commit)) { return 18 }
+    start_ref = ic_str_view(merge_commit,40)
+  }
+  let rc: i32 = scan_state()
+  if (rc) { return rc }
+  if (has("--plan-snapshot")) {
+    if (has("--task-id")) { return 1 }
+    rc = portable_plan(start_ref,opt("--plan-snapshot",""),"")
+    if (rc) { return rc }
+  }
+  if (json) {
+    put("{\"headCommit\":"); quoted(head_oid()); put(",\"base\":"); quoted(base)
+    if (serving[0] && same(ic_str_view(tool_bytes,tool_length[0]),"change_review")) { put(",\"mode\":\"change_review\",\"policyMode\":") }
+    else if (serving[0]) { put(",\"policyMode\":") }
+    else { put(",\"mode\":") }
+    quoted(mode); put(",\"changes\":[")
+  } else { put("Codexa IC | "); put(head_oid()); put("\n") }
+  if (has("--task-id")) {
+    let task: str = opt("--task-id","")
+    if (valid_id(task) == 0) { return 9 }
+    // Validate the same manifest, checksum and ordering as post-edit review.
+    // Restore the Git delta afterwards, since a plan can predate the base.
+    let mark: i32 = written[0]
+    if (committed && ic_area_read(repo(),0,task,manifest,1) == -1) {
+      let name: u8[160] = {0}
+      let length: i32[1] = {0}
+      ic_buf_str(name,length,160,".codex/cache/codexa-tasks/")
+      ic_buf_str(name,length,160,task); ic_buf_str(name,length,160,".json")
+      rc = portable_plan(start_ref,ic_str_view(name,length[0]),task)
+    } else { rc = compare_plan(task,0,0) }
+    if (rc) { return rc }
+    written[0] = mark
+    for i in 0..file_count[0] { affected[i] = 0 }
+  }
+  rc = delta_rows(ic_git_diff(start_ref,head,delta_buf,8388608),json,1)
+  if (rc) { return rc }
+  if (json) { put("],\"changed\":"); num(git_changes[0]); put(",\"unmapped\":"); num(uncovered[0]) }
+  if (has("--task-id") || has("--plan-snapshot")) {
+    unplanned[0] = 0
+    for i in 0..file_count[0] { if (affected[i] && in_scope[i] == 0) { unplanned[0] += 1 } }
+    if (json) { put(",\"outsidePlan\":"); num(unplanned[0]) }
+    else { num(unplanned[0]); put(" outside the saved plan.\n") }
+  }
+  plan_sections(json,40,8,"review")
+  rc = report_inputs(json)
+  if (rc) { return rc }
+  // A free-form claim is never a successful verification result.
+  let gap: i32 = uncovered[0] || unplanned[0] || failed_reports[0] || (git_changes[0] && passed_reports[0] == 0)
+  if (json && serving[0]) {
+    if (committed) { packet_change(gap,base,head,start_ref,mode) }
+    else { rpc_worktree(dirty()) }
+  }
+  if (json && committed) { put(",\"mergeBaseCommit\":"); quoted(start_ref) }
+  if (json) { put(",\"needsReview\":"); boolean(gap); put("}\n") }
+  else if (gap) {
+    if (same(format,"github")) { put(same(mode,"fail") ? "::error::" : "::warning::") }
+    put("Check changed files, plan coverage and reported verification.\n")
+  }
+  if (gap && same(mode,"fail")) { exit_status[0] = 1 }
+  0
+}
+git_name(s: str,slash: i32) -> i32 = {
+  if (ic_str_len(s) < 1 || begins(s,"-") || begins(s,".") || ic_str_indexof(s,"..") >= 0) { return 0 }
+  for i in 0..ic_str_len(s) {
+    let c: i32 = byte_at(s,i)
+    if (ident(c) == 0 && c != '-' && c != '.' && (slash == 0 || c != '/')) { return 0 }
+  }
+  1
+}
+github_slug(url: str) -> str = {
+  let start: i32 = 0
+  if (begins(url,"https://github.com/")) { start = 19 }
+  else if (begins(url,"git@github.com:")) { start = 15 }
+  else if (begins(url,"ssh://git@github.com/")) { start = 21 }
+  else { return "" }
+  let s: str = part(url,start,ic_str_len(url)-(ends(url,".git") ? 4 : 0))
+  if (git_name(s,1) == 0 || ic_str_indexof(s,"/") < 1) { return "" }
+  s
+}
+// Preview diagnostics must never trigger a Git connection or a tag write.
+warning_item(count: i32,message: str) -> i32 = {
+  if (count) { put(",") }
+  quoted(message)
+  count+1
+}
+release_slug(project: str,buf: u8[81]) -> str = {
+  let pos: i32 = 0
+  for i in 0..ic_str_len(project) {
+    let c: i32 = byte_at(project,i)
+    if (c >= 'A' && c <= 'Z') { c += 32 }
+    if (ident(c) == 0 && c != '.') { c = 45 }
+    if (c == 45 && pos == 0) { continue }
+    buf[pos] = u8(c); pos += 1
+    if (pos == 80) { break }
+  }
+  while (pos && buf[pos-1] == 45) { pos -= 1 }
+  pos ? ic_str_view(buf,pos) : "release"
+}
+sync_details(root: str,remote: str,branch: str,slug: str,count: i32,online: i32,remote_state: i32) -> void = {
+  put(",\"repoRoot\":"); quoted(root)
+  put(",\"localHead\":"); quoted(head_oid())
+  put(",\"remoteName\":"); quoted(remote)
+  put(",\"repoFullName\":"); if (ic_str_len(slug)) { quoted(slug) } else { put("null") }
+  put(",\"remoteUrlRedacted\":")
+  if (ic_str_len(slug)) { put("\"https://github.com/"); put(slug); put(".git\"") } else { put("null") }
+  put(",\"dirtyFileCount\":"); num(count)
+  put(",\"remoteChecked\":"); boolean(online)
+  // Receive-pack advertisement is not proof that a protected push will pass.
+  put(",\"pushDryRunChecked\":false,\"pushDryRunOk\":null,\"ghInstalled\":null,\"ghAuthenticated\":null")
+  put(",\"authBlocked\":false,\"warnings\":[")
+  let n: i32 = 0
+  if (ic_str_len(branch) == 0) { n = warning_item(n,"current branch could not be determined") }
+  if (ic_str_len(slug) == 0) { n = warning_item(n,"no recognized GitHub remote is configured") }
+  if (count) {
+    if (n) { put(",") }
+    put("\"working tree has "); num(count); put(" dirty file(s). Check the changes before syncing.\"")
+    n += 1
+  }
+  if (online && remote_state != 1) { warning_item(n,remote_state ? "remote branch differs from HEAD" : "remote branch is missing") }
+  put("],\"nextSteps\":[")
+  if (count) { quoted("Inspect git status before syncing.") }
+  else if (remote_state == 3) { quoted("Review both histories before pulling or pushing.") }
+  else if (remote_state == 2) { quoted("Review local commits before pushing.") }
+  put("],\"commands\":[]")
+}
+github(release: i32) -> i32 = {
+  let n: i32 = ic_git_branch(branch_buf)
+  let branch: str = ic_str_view(branch_buf,n)
+  let remote: str = opt("--remote","origin")
+  let url: str = ic_str_view(remote_buf,ic_git_url(remote,remote_buf))
+  let slug: str = opt("--repo",github_slug(url))
+  let count: i32 = ic_changed_count(release)
+  let root_buf: u8[4096] = {0}
+  let root_size_local: i32 = ic_absolute(repo(),root_buf)
+  if (root_size_local < 1) { return 18 }
+  let root: str = ic_str_view(root_buf,root_size_local)
+  if (count < 0 || safe_name(branch) == 0) { return 18 }
+  let matched: i32 = n && same(branch,opt("--branch",branch))
+  let online: i32 = has("--no-network") == 0 && has("--dry-run") == 0 && has("--notes-file") == 0 && has("--no-push") == 0
+  if (online) {
+    let slash: i32 = ic_str_indexof(slug,"/")
+    if (matched == 0 || git_name(branch,1) == 0 || slash < 1 || slash != ic_byte_index(slug,47,1) || slash+1 >= ic_str_len(slug) || same(slug,github_slug(url)) == 0) { return 18 }
+    if (ic_str_len(environment("GH_TOKEN")) == 0 && ic_str_len(environment("GITHUB_TOKEN")) == 0) { return 20 }
+  }
+  if (release == 0) {
+    let remote_state: i32 = 0
+    let push: i32 = online && has("--no-push-check") == 0
+    if (online) {
+      if (has("--no-gh-check") == 0 && github_check(slug,0)) { return 20 }
+      remote_state = ic_remote(slug,branch,"",head_oid(),push,remote_oid)
+      if (remote_state < 0) { return 20 }
+    }
+    put("{\"headCommit\":"); quoted(head_oid()); put(",\"branch\":"); quoted(branch)
+    sync_details(root,remote,branch,slug,count,online,remote_state)
+    put(",\"branchMatches\":"); boolean(matched); put(",\"clean\":"); boolean(count == 0)
+    put(",\"remoteConfigured\":"); boolean(ic_str_len(url)); put(",\"repository\":"); quoted(slug)
+    put(",\"network\":"); quoted(online ? "checked" : "skipped")
+    put(",\"remoteHead\":"); if (remote_state) { quoted(ic_str_view(remote_oid,40)) } else { put("null") }
+    put(",\"inSync\":"); boolean(remote_state == 1)
+    put(",\"pushAccess\":"); quoted(push ? ((remote_state == 3) ? "diverged" : "advertised") : "unverified")
+    put("}\n")
+    return 0
+  }
+  let latest_mode: str = opt("--latest","auto")
+  if (same(latest_mode,"auto") == 0 && same(latest_mode,"true") == 0 && same(latest_mode,"false") == 0) { return 1 }
+  if ((has("--push") && has("--no-push")) || (has("--github-release") && has("--no-github-release"))) { return 1 }
+  let preview: i32 = has("--dry-run") || has("--notes-file")
+  let off_main: i32 = same(branch,"main") == 0 && has("--allow-non-main") == 0
+  if (preview == 0 && (matched == 0 || count || off_main)) { return 18 }
+  if (preview == 0 && has("--no-push") && has("--no-github-release") == 0) { return 1 }
+  if ((n && git_name(branch,1) == 0) || git_name(remote,0) == 0 || (ic_str_len(slug) && git_name(slug,1) == 0)) { return 1 }
+  let p: i32 = full_path("package.json")
+  let size: i32 = ic_read_local(ic_str_view(absolute_path,p),request,65536)
+  let pkg: i32 = 0
+  if (size > 0 && size < 65536) { pkg = document(ic_str_view(request,size)) }
+  let project: str = strip(prop(pkg,"name"))
+  if (begins(project,"@")) { project = part(project,basename_at(project),ic_str_len(project)) }
+  if (ic_str_len(project) == 0) { project = part(root,basename_at(root),ic_str_len(root)) }
+  if (has("--project-name")) { project = strip(opt("--project-name","")) }
+  if (ic_str_len(project) == 0 || ic_str_len(project) >= 4096 || safe_name(project) == 0) { return 1 }
+  let project_buf: u8[4096] = {0}
+  project = ic_str_view(project_buf,ic_str_copy(project,project_buf,4096))
+  let slug_buf: u8[81] = {0}
+  let project_slug: str = release_slug(project,slug_buf)
+  let tag: str = opt("--tag","")
+  if (has("--tag") == 0) {
+    let version: str = strip(prop(pkg,"version"))
+    if (ic_str_len(version)) { tag = leaf_name("v",version) }
+    else {
+      let stamp: u8[17] = {0}
+      if (ic_release_time(stamp) != 16) { return 18 }
+      put(project_slug); put("-release-"); put(ic_str_view(stamp,16)); put("-"); put(part(head_oid(),0,7))
+      tag = output()
+    }
+  }
+  if (git_name(tag,0) == 0 || ic_str_len(tag) >= 200) { return 1 }
+  let tag_buf: u8[201] = {0}
+  tag = ic_str_view(tag_buf,ic_str_copy(tag,tag_buf,201))
+  reset_output()
+  if (has("--title")) { put(opt("--title","")) }
+  else { if (ic_str_len(project)) { put(project); put(" ") }; put(tag) }
+  let title_buf: u8[4096] = {0}
+  if (written[0] >= 4096 || safe_name(output()) == 0) { return 1 }
+  let title: str = ic_str_view(title_buf,ic_str_copy(output(),title_buf,4096))
+  reset_output()
+  put("refs/tags/"); put(tag)
+  let exists: i32 = ic_git_ref(output(),ref_buf) == 0
+  if ((exists && same(ic_str_view(ref_buf,40),head_oid()) == 0) || (preview == 0 && exists == 0 && has("--no-create-tag"))) { return 18 }
+  let publish: i32 = online && has("--no-github-release") == 0
+  if (online) {
+    if (publish && github_check(slug,1)) { return 20 }
+    let status: i32 = ic_remote(slug,branch,tag,head_oid(),1,remote_oid)
+    if (status != 1 && status != 2) { return 20 }
+  }
+  reset_output()
+  put("# "); put(title); put("\n\nCommit "); put(head_oid()); put("\n\nContinue\n    git switch "); put(branch)
+  put("\n    git pull --ff-only "); put(remote); put(" "); put(branch)
+  put("\n\nRevert this commit\n    git revert "); put(head_oid()); put("\n")
+  if (has("--notes-file")) {
+    if (ic_write_new(opt("--notes-file",""),output())) { return 15 }
+  } else if (preview == 0 && exists == 0) {
+    if (ic_changed_count(1) != 0) { return 18 }
+    if (ic_tag_head(tag,title,head_oid())) { return 18 }
+  }
+  if (online) {
+    if (ic_remote(slug,branch,tag,head_oid(),2,remote_oid)) { return 23 }
+    if (publish && github_publish(slug,tag,title,latest_mode)) { return 24 }
+  }
+  if (has("--json")) {
+    reset_output(); put("{\"tag\":"); quoted(tag); put(",\"title\":"); quoted(title)
+    put(",\"repoRoot\":"); quoted(root); put(",\"localHead\":"); quoted(head_oid())
+    put(",\"projectName\":"); quoted(project); put(",\"projectSlug\":"); quoted(project_slug)
+    put(",\"branch\":"); if (n) { quoted(branch) } else { put("null") }
+    put(",\"githubRepo\":"); if (ic_str_len(slug)) { quoted(slug) } else { put("null") }
+    put(",\"releaseUrl\":")
+    if (ic_str_len(slug)) { put("\"https://github.com/"); put(slug); put("/releases/tag/"); put(tag); put("\"") }
+    else { put("null") }
+    put(",\"dirtyFileCount\":"); num(count); put(",\"dryRun\":"); boolean(has("--dry-run"))
+    put(",\"notesFile\":"); if (has("--notes-file")) { quoted(opt("--notes-file","")) } else { put("null") }
+    put(",\"warnings\":[")
+    let warnings: i32 = 0
+    if (count && has("--allow-dirty") == 0) { warnings = warning_item(warnings,"Commit or stash local changes before release.") }
+    if (off_main) { warnings = warning_item(warnings,"Release from main or specify --allow-non-main.") }
+    if (matched == 0) { warnings = warning_item(warnings,"Check out the requested branch before release.") }
+    if (ic_str_len(slug) == 0 && (has("--no-push") == 0 || has("--no-github-release") == 0)) { warnings = warning_item(warnings,"Configure a GitHub remote before publishing.") }
+    if (exists == 0 && has("--no-create-tag")) { warning_item(warnings,"The tag is missing and creation was disabled.") }
+    put("],\"actions\":[")
+    if (exists) { quoted("Use existing tag") }
+    else if (has("--no-create-tag")) { quoted("Skip tag creation") }
+    else { quoted(preview ? "Would create annotated tag" : "Created annotated tag") }
+    if (has("--notes-file")) { put(","); quoted("Wrote release notes only") }
+    else {
+      if (has("--no-push") == 0) { put(","); quoted(preview ? "Would push branch and tag" : "Pushed branch and tag") }
+      if (has("--no-github-release") == 0) { put(","); quoted(preview ? "Would create or update release" : "Published release") }
+    }
+    put("]")
+    put(",\"preview\":"); boolean(preview); put(",\"tagCreated\":"); boolean(preview == 0 && exists == 0)
+    put(",\"wouldPush\":"); boolean(has("--no-push") == 0 && has("--notes-file") == 0)
+    put(",\"wouldPublish\":"); boolean(has("--no-github-release") == 0 && has("--notes-file") == 0)
+    put(",\"latest\":"); quoted(latest_mode)
+    put(",\"pushed\":"); boolean(online); put(",\"published\":"); boolean(publish); put("}\n")
+  } else if (online) { reset_output(); put(publish ? "Published " : "Pushed "); put(tag); put("\n") }
+  else {
+    if (preview && count) { put("Warning: commit or stash local changes before release.\\n") }
+    if (preview && off_main) { put("Warning: use main or --allow-non-main.\\n") }
+    put(preview ? "Preview only. No tag or release created.\n" : "Local tag only.\n") }
+  0
+}
+@static let merge_commit: u8[41] = {0}
+portable_plan(base: str,path: str,expected: str) -> i32 = {
+  if (begins(path,"/")) {
+    let size: i32 = ic_absolute(repo(),resolved)
+    if (size < 1 || begins(path,ic_str_view(resolved,size)) == 0 || byte_at(path,size) != 47) { return 4 }
+    path = part(path,size+1,ic_str_len(path))
+  }
+  let n: i32 = ic_read_beneath(repo(),path,request,65536)
+  if (n <= 0 || n >= 65536) { return 4 }
+  let doc: i32 = document(ic_str_view(request,n))
+  let baseline: i32 = field(doc,"dirtyBaseline")
+  let targets: i32 = field(doc,"plannedFiles")
+  if (ic_str_len(expected) && same(expected,prop(doc,"taskId")) == 0) { return 19 }
+  for i in 0..file_count[0] { in_scope[i] = 0 }
+  if (same(raw[field(doc,"schemaVersion")],"1") == 0 || ic_str_len(prop(doc,"taskId")) == 0 || kind_of[targets] != 91) { return 17 }
+  if (kind_of[field(doc,"createdAt")] != 34 || kind_of[field(doc,"changeType")] != 34 || kind_of[field(doc,"input")] != 123 || kind_of[field(doc,"snapshotFreshness")] != 123) { return 17 }
+  if (kind_of[field(doc,"plannedEditTargets")] != 91 || kind_of[field(doc,"focusFiles")] != 91 || kind_of[field(doc,"plannedTests")] != 91 || kind_of[field(doc,"requiredWorkflowChecks")] != 91 || kind_of[field(doc,"requiredDependencyChecks")] != 91 || kind_of[field(doc,"recipes")] != 91 || kind_of[field(doc,"gaps")] != 91 || kind_of[field(doc,"warnings")] != 91) { return 17 }
+  if (kind_of[field(baseline,"dirtyFiles")] != 91 || kind_of[field(baseline,"dirtyFileHashes")] != 123 || kind_of[field(baseline,"changedEntries")] != 91 || kind_of[field(baseline,"indexedAt")] != 34) { return 17 }
+  if (same(prop(baseline,"headCommit"),base) == 0) { return 19 }
+  for i in (targets+1)..after[targets] {
+    if (kind_of[i] != 34 || safe_name(value[i]) == 0) { return 17 }
+    let id: i32 = file_id(value[i])
+    if (id < 0) { return 4 }
+    in_scope[id] = 1
+  }
+  0
+}
+
+@static let remote_oid: u8[41] = {0}
+github_check(slug: str,push: i32) -> i32 = {
+  reset_output(); put("/repos/"); put(slug)
+  let n: i32 = ic_https(3,output(),"",packet,65536,10000)
+  reset_output()
+  if (n < 1) { return 20 }
+  let doc: i32 = document(ic_str_view(packet,n))
+  if (same(prop(doc,"full_name"),slug) == 0) { return 20 }
+  if (push && same(raw[field(field(doc,"permissions"),"push")],"true") == 0) { return 20 }
+  0
+}
+github_publish(slug: str,tag: str,title: str,latest: str) -> i32 = {
+  let notes: u8[16384] = {0}
+  if (written[0] >= 16384) { return 1 }
+  let body: str = ic_str_view(notes,ic_str_copy(output(),notes,16384))
+  reset_output(); put("/repos/"); put(slug); put("/releases/tags/"); put(tag)
+  let n: i32 = ic_https(3,output(),"",packet,65536,10000)
+  reset_output(); put("/repos/"); put(slug); put("/releases")
+  if (n > 0) {
+    let doc: i32 = document(ic_str_view(packet,n))
+    let id: str = raw[field(doc,"id")]
+    if (same(prop(doc,"tag_name"),tag) == 0 || ic_str_len(id) == 0 || ic_str_len(id) > 20) { return 1 }
+    for i in 0..ic_str_len(id) { if (byte_at(id,i) < 48 || byte_at(id,i) > 57) { return 1 } }
+    put("/"); put(id)
+  } else if (ic_status_code() != 404) { return 1 }
+  let route: u8[4096] = {0}
+  if (written[0] >= 4096) { return 1 }
+  let path: str = ic_str_view(route,ic_str_copy(output(),route,4096))
+  reset_output(); put("{\"tag_name\":"); quoted(tag); put(",\"name\":"); quoted(title)
+  put(",\"body\":"); quoted(body)
+  if (same(latest,"auto") == 0 && (n <= 0 || same(latest,"true"))) { put(",\"make_latest\":"); quoted(latest) }
+  put("}")
+  n = ic_https(n > 0 ? 4 : 3,path,output(),packet,65536,20000)
+  if (n <= 0) { return 1 }
+  let doc: i32 = document(ic_str_view(packet,n))
+  same(prop(doc,"tag_name"),tag) == 0 || same(prop(doc,"name"),title) == 0 || kind_of[field(doc,"id")] != 48
+}

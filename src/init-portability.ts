@@ -1,3 +1,4 @@
+import { standalonePath } from "./instacalc.js";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Stats } from "node:fs";
@@ -126,7 +127,7 @@ export function isRecognizedCodexaLauncher(command: string, args: string[], serv
   // `init` no longer emits a bare PATH launcher. Accepting one here would let
   // strict startup attest an executable whose package identity/version cannot
   // be proven without running untrusted configuration.
-  if (serveIndex === 0) return false;
+  if (serveIndex === 0) return Boolean(standalonePath && command === standalonePath);
   if (command === "npx" || command === "npx.cmd") {
     return serveIndex === 2 && args[0] === "-y" && launcherToken === `@mirnoorata/codexa@${CODEXA_VERSION}`;
   }
@@ -383,7 +384,7 @@ function detectClaudeMcpToolProfile(entry: unknown): InitToolProfile | undefined
 export function isCodexaLauncherToken(token: string | undefined): boolean {
   if (!token) return false;
   return (
-    token === "codexa" ||
+    token === "codexa" || token === standalonePath ||
     /^@mirnoorata\/codexa(?:@[^\s]*)?$/u.test(token) ||
     isCodexaCliPath(token)
   );

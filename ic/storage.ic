@@ -1,0 +1,108 @@
+// Store each string descriptor in its array slot. This avoids the 0.1.1
+// ring overwrite and bounds allocation across long-running 0.1.2 servers.
+// Accept only the known static table, address, load and store forms.
+// This pass runs on our private compilation unit, never the installed SDK.
+@static let unit_bytes: u8[50331648] = {0}
+@static let lowered: u8[25165824] = {0}
+@static let emitted, table_n, pending_slots, rewritten: i32[1] = {0}
+@static let tables: str[160] = {""}
+@static let slots: i32[8192] = {0}
+slice(s: str,a: i32,b: i32) -> str = { ic_str_substr(s,a,b-a) }
+tail(s: str,a: i32) -> str = { ic_str_substr(s,a,ic_str_len(s)-a) }
+starts(s: str,v: str) -> i32 = { ic_str_eq(slice(s,0,ic_str_len(v)),v) }
+emit(s: str) -> void = {
+  if (ic_str_len(s)+emitted[0] >= 25165824) { invalid[0] = 1; return }
+  ic_buf_str(lowered,emitted,25165824,s)
+}
+table_ref(s: str) -> i32 = {
+  let i: i32 = ic_str_indexof(s,"(uint8_t *)")
+  if (i < 0) { return 0 }
+  let name: str = tail(s,i+11)
+  for j in 0..table_n[0] {
+    if (starts(name,tables[j])) {
+      let c: i32 = ic_str_byte(name,ic_str_len(tables[j]))
+      if (c == ')' || c == ';') { return 1 }
+    }
+  }
+  0
+}
+reg(s: str) -> i32 = {
+  if (starts(s,"R_") == 0) { return 0 }
+  let k: i32 = 0
+  for i in 2..ic_str_len(s) {
+    let d: i32 = ic_str_byte(s,i)-48
+    if (d < 0 || d > 9) { break }
+    k = 10*k+d
+    if (k >= 8191) { return 0 }
+  }
+  k+1
+}
+lower_line(s: str) -> i32 = {
+  if (starts(s,"static IcStr Lg") && ic_str_indexof(s,"= {\"\"") < 0) { return 1 }
+  if (starts(s,"static void *")) {
+    let end: i32 = ic_str_indexof(s,"] __attribute__((unused)) = {&Lg")
+    let start: i32 = ic_str_indexof(s,"[")
+    if (start <= 13 || end < start || table_n[0] >= 160) { return 1 }
+    tables[table_n[0]] = slice(s,13,start); table_n[0] += 1
+    emit("static IcStr "); emit(slice(s,13,end+1)); emit(";")
+    return 0
+  }
+  if (starts(s,"  R_") && table_ref(s)) {
+    let r: i32 = reg(tail(s,2))
+    if (r == 0 || slots[r]) { return 1 }
+    slots[r] = 1; pending_slots[0] += 1
+    let pos: i32 = ic_str_indexof(s,") + ")
+    if (pos >= 0) {
+      emit(slice(s,0,pos+4)); emit("sizeof(IcStr)/sizeof(void*) * "); emit(tail(s,pos+4))
+    } else { emit(s) }
+    return 0
+  }
+  let load: i32 = starts(s,"  LD_(")
+  if ((load || starts(s,"  ST_(")) && ic_str_indexof(s,", uint64_t)") > 0) {
+    let body: str = tail(s,6)
+    let comma: i32 = ic_str_indexof(body,", ")
+    let end: i32 = ic_str_indexof(body,", uint64_t)")
+    if (comma < 1 || end < comma+2) { return 1 }
+    let a: str = slice(body,0,comma)
+    let b: str = slice(body,comma+2,end)
+    let ptr: str = load ? b : a
+    let r: i32 = reg(ptr)
+    if (slots[r] || table_ref(ptr)) {
+      if (r) { slots[r] = 0; pending_slots[0] -= 1 }
+      if (load) {
+        emit("  "); emit(a); emit(" = (int64_t)(intptr_t)"); emit(b); emit(";")
+      } else {
+        if (starts(b,"_ic_str_box(")) {
+          b = slice(b,12,ic_str_indexof(b,","))
+          rewritten[0] += 1
+        }
+        if (reg(b) == 0) { return 1 }
+        emit("  memmove("); emit(a); emit(", (const void *)(intptr_t)"); emit(b); emit(", sizeof(IcStr));")
+      }
+      return 0
+    }
+    if (ic_str_indexof(s,"_ic_str_box(") >= 0) { return 1 }
+  }
+  if (pending_slots[0] && ic_str_eq(s,"}")) { return 1 }
+  emit(s)
+  0
+}
+stabilize(unit: str) -> i32 = {
+  let path: u8[4096] = {0}
+  let len: i32 = ic_str_copy(unit,path,4096)
+  let n: i32 = ic_read_file(path,len,unit_bytes,50331648)
+  if (n < 1 || n >= 50331648) { ic_eprint_s("Expected a nonempty IC translation unit below 48 MiB.\n"); return 1 }
+  let text: str = ic_str_view(unit_bytes,n)
+  if (ic_str_indexof(text,"static IC_TLS _S b[4096]") < 0 && ic_str_indexof(text,"static IC_TLS _S b0[4096]") < 0) {
+    ic_eprint_s("Unrecognized ic2 string storage. Check the SDK version before building.\n")
+    return 1
+  }
+  let a: i32 = 0
+  for i in 0..n {
+    if (unit_bytes[i] != 10) { continue }
+    if (lower_line(slice(text,a,i))) { ic_eprint_s("Codexa storage pass requires supported static string tables with empty initializers. Check string array declarations and stores.\n"); return 1 }
+    emit("\n"); a = i+1
+  }
+  if (invalid[0] || a != n || pending_slots[0] || rewritten[0] == 0) { return 1 }
+  ic_write_file(path,len,lowered,emitted[0]) != emitted[0]
+}

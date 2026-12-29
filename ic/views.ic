@@ -1,0 +1,541 @@
+// Optional, owner-scoped observation journal. Extract only paths selected by
+// Task topics need separate consent. Snippets and client assertions are excluded.
+@static let view_name: u8[65] = {0}
+@static let view_task_size, view_size, view_revision, view_saved, view_count: i32[1] = {0}
+@static let view_task, view_proof, view_identity: u8[65] = {0}
+@static let view_files: str[16] = {""}
+@static let view_pending: u8[196608] = {0}
+@static let view_pending_size, view_pending_count: i32[1] = {0}
+@static let view_pending_start, view_pending_length: i32[4] = {0}
+@static let view_pending_ids: u8[64] = {0}
+@static let view_pending_proofs: u8[256] = {0}
+@static let view_pending_labels, view_pending_kinds: str[4] = {""}
+@static let view_message: u8[4096] = {0}
+@static let view_message_size: i32[1] = {0}
+view_pending_id(i: i32) -> str = { part(ic_str_view(view_pending_ids,64),i*16,i*16+16) }
+view_session() -> str = { ic_str_view(view_name,view_size[0]) }
+// A stdio connection may keep observations in RAM without selecting a
+// persistent journal. Both backends use the same validation and deduplication.
+@static let connection_task: u8[65] = {0}
+@static let connection_task_size: i32[1] = {0}
+@static let transient_views: u8[1048576] = {0}
+@static let transient_size: i32[1] = {0}
+view_start() -> void = {
+  if (allow_memory[0] == 0 || view_size[0]) { return }
+  let stamp: u8[32] = {0}
+  let n: i32[1] = {0}
+  ic_buf_i64(stamp,n,32,ic_clock_ns())
+  ic_copy_at(view_name,0,"stdio-")
+  ic_copy_at(view_name,6,part(digest(ic_str_view(stamp,n[0])),0,24))
+  view_size[0] = 30
+  transient_size[0] = -1
+}
+view_read() -> i32 = {
+  if (transient_size[0] > 0) { ic_copy_at(journal,0,ic_str_view(transient_views,transient_size[0])) }
+  transient_size[0]
+}
+report_view(name: str) -> i32 = { same(name,"placeholder_report") || same(name,"test_plan") }
+view_tool(name: str) -> i32 = {
+  same(name,"search") == 0 && same(name,"freshness") == 0 && same(name,"diff_impact") == 0 && same(name,"change_review") == 0 && same(name,"session_memory") == 0
+}
+view_add(path: str) -> void = {
+  let n: i32 = view_count[0]
+  if (n == 16 || ic_str_len(path) > 500 || file_id(path) < 0) { return }
+  let j: i32 = 0
+  while (j < n && compare_path(view_files[j],path) < 0) { j += 1 }
+  if (j < n && same(view_files[j],path)) { return }
+  let i: i32 = n
+  while (i > j) { view_files[i] = view_files[i-1]; i -= 1 }
+  view_files[j] = path; view_count[0] += 1
+}
+view_list(arr: i32) -> void = {
+  if (kind_of[arr] != 91) { return }
+  let i: i32 = arr+1
+  while (i < after[arr] && view_count[0] < 16) {
+    if (kind_of[i] == 34) { view_add(value[i]) }
+    else {
+      view_add(prop(i,"path"))
+      view_add(prop(field(i,"file"),"path"))
+    }
+    i = after[i]
+  }
+}
+view_traces(arr: i32) -> void = {
+  if (kind_of[arr] != 91) { return }
+  let i: i32 = arr+1
+  while (i < after[arr] && view_count[0] < 16) {
+    view_list(field(i,"path")); i = after[i]
+  }
+}
+// Retry identity excludes the new call ID and timestamps. Refresh an
+// existing observation when the evidence or the displayed decision moves.
+view_fingerprint(doc: i32,digest: u8[]) -> void = {
+  ic_hash_begin()
+  ic_hash_add(raw[field(doc,"key")]); ic_hash_add(raw[field(doc,"taskId")])
+  ic_hash_add(raw[field(doc,"summary")]); ic_hash_add(raw[field(doc,"details")])
+  ic_hash_add(raw[field(doc,"scope")]); ic_hash_add(raw[field(doc,"snapshotId")])
+  let evidence: i32 = field(doc,"evidence")
+  if (evidence && after[evidence] > evidence+1) {
+    ic_hash_add(raw[field(evidence+1,"toolName")]); ic_hash_add(raw[field(evidence+1,"headCommit")])
+    ic_hash_add(raw[field(evidence+1,"note")])
+  }
+  ic_hash_end(digest)
+}
+view_row(tool: str,task: str,kind: str,summary: str) -> i32 = {
+  let pending: i32 = view_pending_count[0]
+  if (pending >= 4 || view_pending_size[0] >= 196608) { return 5 }
+  let timestamp: u8[32] = {0}
+  if (ic_timestamp(timestamp) != 20) { return 15 }
+  let stamp: str = ic_str_view(timestamp,20)
+  let session: str = view_session()
+  let label: str = view_key(tool,task,kind)
+  let key: str = ic_str_view(view_identity,16)
+  written[0] = 0
+  put("{\"id\":"); quoted(key)
+  put(",\"type\":\"SessionMemoryEntry\",\"source\":\"instacalc\",\"kind\":"); quoted(kind)
+  put(",\"confidence\":\"derived\",\"provenance\":\"codexa-derived\",\"evidenceTier\":\"derived\",\"status\":\"active\",\"sessionId\":")
+  quoted(session); put(",\"key\":"); quoted(label)
+  if (ic_str_len(task)) { put(",\"taskId\":"); quoted(task) }
+  put(",\"summary\":"); quoted(summary)
+  if (view_extra(tool,kind)) { view_details(kind) }
+  if (same(tool,"test_plan") && same(kind,"verification")) { view_test_details(view_doc[0]) }
+  put(",\"createdAt\":"); quoted(stamp); put(",\"updatedAt\":"); quoted(stamp)
+  view_snapshot(stamp)
+  put(",\"digest\":"); quoted(state())
+  put(",\"supersedes\":[],\"staleBecause\":[]")
+  view_evidence(tool,task,stamp)
+  put(",\"scope\":")
+  view_scope(tool,task,kind)
+  if (overflow[0] || written[0] > 65449) { return 5 }
+  put("}")
+  let n: i32 = written[0]
+  if (n > 65536 || view_pending_size[0]+n > 196608) { return 5 }
+  view_pending_start[pending] = view_pending_size[0]
+  view_pending_length[pending] = n
+  ic_copy_at(view_pending,view_pending_size[0],output())
+  ic_copy_at(view_pending_ids,pending*16,key)
+  view_pending_kinds[pending] = kind
+  view_pending_size[0] += n; view_pending_count[0] += 1
+  0
+}
+view_array_count(arr: i32) -> i32 = {
+  if (kind_of[arr] != 91) { return 0 }
+  let count: i32 = 0
+  let i: i32 = arr+1
+  while (i < after[arr]) { count += 1; i = after[i] }
+  count
+}
+view_covered(arr: i32) -> i32 = {
+  if (kind_of[arr] != 91) { return 0 }
+  let count: i32 = 0
+  let i: i32 = arr+1
+  while (i < after[arr]) {
+    if (same(prop(i,"status"),"covered")) { count += 1 }
+    i = after[i]
+  }
+  count
+}
+view_note(tool: str,verb: str,suffix: str) -> str = {
+  let p: i32[1] = {0}
+  ic_buf_str(view_message,p,4096,tool); ic_buf_str(view_message,p,4096,verb)
+  ic_buf_i64(view_message,p,4096,view_count[0]); ic_buf_str(view_message,p,4096,suffix)
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_viewed(tool: str) -> str = {
+  let p: i32[1] = {0}
+  ic_buf_str(view_message,p,4096,tool); ic_buf_str(view_message,p,4096," returned ")
+  ic_buf_i64(view_message,p,4096,view_count[0]+view_symbols[0]); ic_buf_str(view_message,p,4096," ref(s); ")
+  ic_buf_i64(view_message,p,4096,view_count[0]); ic_buf_str(view_message,p,4096," file(s)")
+  if (view_symbols[0]) {
+    ic_buf_str(view_message,p,4096,"; "); ic_buf_i64(view_message,p,4096,view_symbols[0])
+    ic_buf_str(view_message,p,4096," symbol(s)")
+  }
+  if (view_tests[0]) {
+    ic_buf_str(view_message,p,4096,"; "); ic_buf_i64(view_message,p,4096,view_tests[0])
+    ic_buf_str(view_message,p,4096," test(s)")
+  }
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_next_read(doc: i32) -> str = {
+  let p: i32[1] = {0}
+  let targets: i32 = field(doc,"plannedEditTargets")
+  let count: i32 = view_array_count(targets)
+  ic_buf_str(view_message,p,4096,"Read planned edit target(s): ")
+  if (count) {
+    let i: i32 = targets+1
+    let comma: i32 = 0
+    while (i < after[targets]) {
+      if (comma) { ic_buf_str(view_message,p,4096,", ") }
+      ic_buf_str(view_message,p,4096,value[i]); comma = 1; i = after[i]
+    }
+  } else {
+    for i in 0..view_count[0] {
+      if (i) { ic_buf_str(view_message,p,4096,", ") }
+      ic_buf_str(view_message,p,4096,view_files[i])
+    }
+  }
+  ic_buf_str(view_message,p,4096,".")
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_plan_decision(doc: i32,task: str) -> str = {
+  let p: i32[1] = {0}
+  ic_buf_str(view_message,p,4096,"change_plan prepared ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"plannedEditTargets")))
+  ic_buf_str(view_message,p,4096," planned edit target(s)")
+  if (ic_str_len(task)) { ic_buf_str(view_message,p,4096," for "); ic_buf_str(view_message,p,4096,task) }
+  ic_buf_str(view_message,p,4096,".")
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_plan_verification(doc: i32) -> str = {
+  let p: i32[1] = {0}
+  ic_buf_str(view_message,p,4096,"change_plan queued ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"tests"))); ic_buf_str(view_message,p,4096," test target(s), ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"requiredWorkflowChecks"))); ic_buf_str(view_message,p,4096," workflow check(s), and ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"requiredDependencyChecks"))); ic_buf_str(view_message,p,4096," dependency check(s).")
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_proof_verification(doc: i32) -> str = {
+  let reported: i32 = field(field(doc,"verification"),"reported")
+  let ledger: i32 = field(reported,"ledger")
+  let artifacts: i32 = field(field(field(doc,"verification"),"artifacts"),"accepted")
+  let p: i32[1] = {0}
+  ic_buf_str(view_message,p,4096,"proof_card recorded ")
+  ic_buf_i64(view_message,p,4096,view_covered(ledger)); ic_buf_str(view_message,p,4096,"/")
+  ic_buf_i64(view_message,p,4096,view_array_count(ledger)); ic_buf_str(view_message,p,4096," covered ledger item(s), ")
+  ic_buf_i64(view_message,p,4096,view_array_count(artifacts)); ic_buf_str(view_message,p,4096," verification artifact(s), and ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"gaps"))); ic_buf_str(view_message,p,4096," gap(s).")
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_post_decision(doc: i32) -> str = {
+  let p: i32[1] = {0}
+  let verdict: str = prop(doc,"verdict")
+  if (ic_str_len(verdict) == 0) { verdict = "inspect" }
+  ic_buf_str(view_message,p,4096,"post_edit_review recommended ")
+  ic_buf_str(view_message,p,4096,verdict); ic_buf_str(view_message,p,4096,".")
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+view_post_verification(doc: i32) -> str = {
+  let ledger: i32 = field(doc,"verificationLedger")
+  let p: i32[1] = {0}
+  let verdict: str = prop(doc,"verdict")
+  if (ic_str_len(verdict) == 0) { verdict = "inspect" }
+  ic_buf_str(view_message,p,4096,"post_edit_review verdict ")
+  ic_buf_str(view_message,p,4096,verdict); ic_buf_str(view_message,p,4096,"; ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"driftReasons"))); ic_buf_str(view_message,p,4096," drift reason(s); ")
+  ic_buf_i64(view_message,p,4096,view_array_count(field(doc,"testsNotRun"))); ic_buf_str(view_message,p,4096," test(s) still unaccounted for; ledger ")
+  ic_buf_i64(view_message,p,4096,view_covered(ledger)); ic_buf_str(view_message,p,4096,"/")
+  ic_buf_i64(view_message,p,4096,view_array_count(ledger)); ic_buf_str(view_message,p,4096," covered.")
+  view_message_size[0] = p[0]
+  ic_str_view(view_message,p[0])
+}
+// A context packet can refer to earlier observations in the same task.
+// Return only validated, Codexa-created rows that overlap selected source
+// paths, and keep at most six. User assertions and foreign rows never qualify.
+@static let view_previous, view_matches, view_context, view_contextual_found: i32[1] = {0}
+@static let view_prior: u8[96] = {0}
+@static let view_summaries: u8[24576] = {0}
+@static let view_lengths: i32[6] = {0}
+@static let view_related_rows: u8[49152] = {0}
+@static let view_related_lengths: i32[6] = {0}
+@static let view_overlap: i32[6] = {0}
+@static let view_selected: i32[16] = {0}
+// replay_render gives imports a non-hex digest. Explicit writes have no
+// producer metadata. Neither is eligible for automatic contextual recall.
+view_local(doc: i32) -> i32 = {
+  if (begins(prop(doc,"digest"),"-") || same(prop(doc,"type"),"SessionMemoryEntry") == 0 || store_assertion(doc) == 0) { return 0 }
+  if (same(prop(doc,"provenance"),"codexa-derived") == 0 || same(prop(doc,"confidence"),"derived") == 0 || same(prop(doc,"evidenceTier"),"derived") == 0) { return 0 }
+  let ev: i32 = field(doc,"evidence")
+  let row: i32 = ev+1
+  if (kind_of[ev] != 91 || row >= after[ev] || after[row] != after[ev] || same(prop(row,"source"),"mcp_tool") == 0 || same(prop(row,"provenance"),"codexa-derived") == 0) { return 0 }
+  if (manifest_keys(row,"id provenance source sourceRef toolName callId taskId evidenceTier confidence indexedAt snapshotId headCommit note") == 0) { return 0 }
+  let scope: i32 = field(doc,"scope")
+  if (manifest_keys(scope,"files symbols refs tests topics workflows") == 0) { return 0 }
+  let refs: i32 = field(scope,"refs")
+  let j: i32 = refs+1
+  while (j < after[refs]) {
+    if (manifest_keys(j,"kind confidence evidenceTier id path") == 0) { return 0 }
+    j = after[j]
+  }
+  manifest_keys(doc,"id type source kind confidence provenance evidenceTier status sessionId key taskId summary details createdAt updatedAt indexedAt snapshotId digest supersedes staleBecause evidence scope")
+}
+view_related(doc: i32) -> void = {
+  let kind: str = prop(doc,"kind")
+  let key_name: str = prop(doc,"key")
+  let contextual: i32 = begins(key_name,"viewed:session_context:") || begins(key_name,"viewed:task_brief:") || begins(key_name,"viewed:context_pack:") || begins(key_name,"viewed:focus_brief:")
+  let eligible: i32 = (view_context[0] == 2) ? (same(kind,"decision") && begins(key_name,"decision:change_plan:")) : same(kind,"viewed")
+  if (eligible == 0 || same(prop(doc,"status"),"active") == 0 || same(prop(doc,"source"),"instacalc") == 0 || same(prop(doc,"sessionId"),view_session()) == 0 || same(prop(doc,"digest"),state()) == 0 || same(prop(doc,"taskId"),ic_str_view(view_task,view_task_size[0])) == 0) { return }
+  if (view_local(doc) == 0 || (view_context[0] == 3 && contextual == 0)) { return }
+  if (allow_topics[0] == 0 && (field(field(doc,"evidence")+1,"note") || view_array_count(field(field(doc,"scope"),"topics")))) { return }
+  let key: str = prop(doc,"id")
+  if (ic_str_len(key) != 16 || valid_id(key) == 0) { return }
+  let files: i32 = field(field(doc,"scope"),"files")
+  if (kind_of[files] != 91 || after[files]-files > 17) { return }
+  let shared: i32 = 0
+  for i in (files+1)..after[files] {
+    if (kind_of[i] != 34) { return }
+    let found: i32 = 0
+    for j in 0..view_count[0] {
+      if (same(value[i],paths[view_selected[j]])) { shared = shared | (1 << j); found = 1; break }
+    }
+    if (found == 0) { return }
+  }
+  if (shared) {
+    let summary: str = prop(doc,"summary")
+    written[0] = 0
+    store_emit(doc,view_session(),"",0)
+    let row: str = output()
+    if (ic_str_len(summary) > 4096 || ic_str_len(row) > 8192) { return }
+    if (view_context[0] == 1) {
+      if (contextual && view_contextual_found[0] == 0) { view_matches[0] = 0; view_contextual_found[0] = 1 }
+      if (contextual == 0 && view_contextual_found[0]) { return }
+    }
+    let slot: i32 = view_matches[0]%6
+    view_lengths[slot] = ic_str_len(summary)
+    ic_copy_at(view_summaries,slot*4096,summary)
+    view_related_lengths[slot] = ic_str_len(row)
+    ic_copy_at(view_related_rows,slot*8192,row)
+    ic_copy_at(view_prior,slot*16,key)
+    view_overlap[slot] = shared; view_matches[0] += 1
+  }
+}
+view_history() -> void = {
+  put("\"sessionId\":"); quoted(view_session())
+  put(",\"revision\":"); num(view_previous[0])
+  put(",\"entries\":[")
+  let count: i32 = view_matches[0] > 6 ? 6 : view_matches[0]
+  for i in 0..count {
+    if (i) { put(",") }
+    let slot: i32 = (view_matches[0]-i-1)%6
+    put(part(ic_str_view(view_related_rows,49152),slot*8192,slot*8192+view_related_lengths[slot]))
+  }
+  put("],\"warnings\":[")
+  if (view_matches[0] > count) { quoted("Only the six most recent matching observations are shown.") }
+  put("]")
+}
+view_kind_order(kind: str) -> i32 = {
+  if (same(kind,"viewed")) { return 4 }
+  if (same(kind,"verification")) { return 3 }
+  if (same(kind,"next_read")) { return 2 }
+  1
+}
+view_append() -> i32 = {
+  // Parse the bounded batch only after every row has consumed the tool doc.
+  for i in 0..view_pending_count[0] {
+    let row: str = part(ic_str_view(view_pending,view_pending_size[0]),view_pending_start[i],view_pending_start[i]+view_pending_length[i])
+    let doc: i32 = document(row)
+    if (doc == 0) { return 17 }
+    view_pending_labels[i] = raw[field(doc,"key")]
+    view_fingerprint(doc,view_proof)
+    ic_copy_at(view_pending_proofs,i*64,ic_str_view(view_proof,64))
+  }
+  let present: i32 = 0
+  let leaf: str = leaf_name("@memory.",view_session())
+  let n: i32 = transient_size[0] ? view_read() : ic_area_read(repo(),0,leaf,journal,1048577)
+  if (n == -2 || n == 0 || n > 1048576) { return 15 }
+  let count: i32 = 0
+  let head: str = ""
+  let seen: i32 = 0
+  let revision: i32 = 0
+  cursor_pos[0] = 0
+  while (cursor_pos[0] < n) {
+    let first: i32 = cursor_pos[0] == 0
+    let line: str = take_field(ic_str_view(journal,n),10)
+    let doc: i32 = document(line)
+    if (doc == 0) { return 17 }
+    if (first) {
+      revision = integer(raw[field(doc,"revision")])
+      if (kind_of[field(doc,"revision")] != 48 || revision < 0 || field(doc,"kind")) { return 17 }
+      // Preserve compaction state and unknown header fields verbatim.
+      let rev: i32 = field(doc,"revision")
+      if (rev != 3 || begins(line,"{\"revision\":") == 0) { return 17 }
+      head = part(line,12+ic_str_len(raw[rev]),ic_str_len(line))
+    } else {
+      if (memory_kind(prop(doc,"kind")) == 0 || ic_str_len(prop(doc,"summary")) == 0 || ic_str_len(prop(doc,"digest")) != 64) { return 17 }
+      if (view_context[0]) { view_related(doc) }
+      let pending_index: i32 = -1
+      for p in 0..view_pending_count[0] {
+        if (same(prop(doc,"id"),view_pending_id(p))) { pending_index = p; break }
+      }
+      if (pending_index >= 0) {
+        if ((present & (1 << pending_index)) || same(prop(doc,"kind"),view_pending_kinds[pending_index]) == 0 || same(prop(doc,"sessionId"),view_session()) == 0 || same(prop(doc,"source"),"instacalc") == 0 || same(prop(doc,"status"),"active") == 0) { return 17 }
+        if (same(raw[field(doc,"key")],view_pending_labels[pending_index]) == 0 || same(prop(doc,"taskId"),ic_str_view(view_task,view_task_size[0])) == 0 || view_local(doc) == 0) { return 17 }
+        present = present | (1 << pending_index)
+        let proof: u8[65] = {0}
+        view_fingerprint(doc,proof)
+        if (same(ic_str_view(proof,64),part(ic_str_view(view_pending_proofs,256),pending_index*64,pending_index*64+64)) == 0) { continue }
+        if (same(prop(doc,"digest"),state())) { seen = seen | (1 << pending_index) }
+      } else {
+        if (count >= 4095) { return 5 }
+        entry_rows[count] = line; count += 1
+      }
+    }
+  }
+  if (count+view_pending_count[0] > 4096) { return 5 }
+  view_previous[0] = revision
+  if (seen == (1 << view_pending_count[0])-1) { view_revision[0] = revision; return 0 }
+  if (revision >= 999999999) { return 5 }
+  view_revision[0] = revision+1
+  written[0] = 0
+  put("{\"revision\":"); num(view_revision[0]); put(n < 0 ? "}" : head); put("\n")
+  for i in 0..count { put(entry_rows[i]); put("\n") }
+  // Receipts sort by ID separately. The journal is reversed
+  // on read, so append each batch in reverse kind order to match the stable
+  // updatedAt-descending/kind-ascending public ordering.
+  let rank: i32 = 4
+  while (rank) {
+    for i in 0..view_pending_count[0] {
+      if (view_kind_order(view_pending_kinds[i]) == rank) {
+        put(part(ic_str_view(view_pending,view_pending_size[0]),view_pending_start[i],view_pending_start[i]+view_pending_length[i])); put("\n")
+      }
+    }
+    rank -= 1
+  }
+  if (overflow[0] || written[0] > 1048576) { return 5 }
+  if (transient_size[0]) {
+    ic_copy_at(transient_views,0,output())
+    transient_size[0] = written[0]
+    return 0
+  }
+  publish(leaf)
+}
+view_record(tool: str,doc: i32) -> i32 = {
+  if (doc == 0) { return -1 }
+  if (rpc_scanned[0] == 0 || skipped[0]) { return 0 }
+  view_count[0] = 0; view_pending_count[0] = 0; view_pending_size[0] = 0
+  // Only the displayed rows and file summaries are report evidence.
+  // Never journal raw snippets, filtered files, or the legacy marker list.
+  if (same(tool,"placeholder_report")) {
+    view_list(field(doc,"rankedFindings"))
+    view_list(field(doc,"topFiles"))
+  } else if (same(tool,"test_plan")) {
+    // Keep the reason for a plan even when recommendations fill the cap.
+    view_list(field(doc,"targetFiles"))
+    let tests: i32 = field(doc,"tests")
+    view_list(tests)
+    // Include the reported import link, never unrelated impact rows.
+    let row: i32 = tests+1
+    while (row < after[tests] && view_count[0] < 16) {
+      view_add(prop(row,"via")); row = after[row]
+    }
+  }
+  view_add(prop(doc,"target"))
+  view_add(prop(doc,"targetPath"))
+  view_add(prop(field(doc,"target"),"path"))
+  view_list(field(field(doc,"scope"),"files"))
+  view_list(field(doc,"readFirstFiles"))
+  view_add(prop(field(doc,"file"),"path"))
+  view_add(prop(field(field(doc,"target"),"file"),"path"))
+  let relation: i32 = same(tool,"callers") || same(tool,"callees")
+  if (relation == 0) {
+    view_list(field(doc,"focusFiles")); view_list(field(doc,"files"))
+    view_list(field(doc,"selectedFiles")); view_list(field(doc,"readFirst"))
+    if (report_view(tool) == 0) { view_list(field(doc,"results")) }
+  }
+  if (same(tool,"workflow_path")) { view_traces(field(doc,"traces")) }
+  if (view_count[0] == 0) { return 0 }
+  view_context[0] = same(tool,"post_edit_review") ? 2 : same(tool,"session_context") ? 3 : (same(tool,"task_brief") || same(tool,"context_pack") || same(tool,"focus_brief"))
+  view_matches[0] = 0; view_contextual_found[0] = 0
+  if (view_context[0]) {
+    for i in 0..view_count[0] {
+      view_selected[i] = file_id(view_files[i])
+      if (view_selected[i] < 0) { return -1 }
+    }
+  }
+  view_capture(tool,doc)
+  let task: str = opt("--task-id",prop(doc,"taskId"))
+  if (ic_str_len(task) && valid_id(task) == 0) { return -1 }
+  if (http_mode[0] == 0) {
+    // Follow only a plan explicitly saved on this connection. Never infer
+    // the active task from unrelated clients or a checkout-global pointer.
+    if (same(tool,"change_plan") && same(raw[field(doc,"snapshotSaved")],"true")) {
+      connection_task_size[0] = ic_str_copy(task,connection_task,65)
+    } else if (ic_str_len(task) == 0 && same(tool,"change_plan") == 0) {
+      task = ic_str_view(connection_task,connection_task_size[0])
+    }
+  }
+  view_task_size[0] = ic_str_copy(task,view_task,65)
+  if (same(tool,"change_plan")) {
+    if (view_row(tool,task,"next_read",view_next_read(doc))) { return -1 }
+    if (view_row(tool,task,"decision",view_plan_decision(doc,task))) { return -1 }
+    if (view_row(tool,task,"viewed",view_viewed(tool))) { return -1 }
+    if (view_row(tool,task,"verification",view_plan_verification(doc))) { return -1 }
+  } else if (same(tool,"test_plan")) {
+    if (view_array_count(field(doc,"tests")) && view_row(tool,task,"verification",view_test_summary(doc))) { return -1 }
+    if (view_row(tool,task,"viewed",view_viewed(tool))) { return -1 }
+  } else if (same(tool,"proof_card")) {
+    if (view_row(tool,task,"verification",view_proof_verification(doc))) { return -1 }
+    if (view_row(tool,task,"viewed",view_viewed(tool))) { return -1 }
+  } else if (same(tool,"post_edit_review")) {
+    if (view_row(tool,task,"decision",view_post_decision(doc))) { return -1 }
+    if (view_row(tool,task,"viewed",view_viewed(tool))) { return -1 }
+    if (view_row(tool,task,"verification",view_post_verification(doc))) { return -1 }
+  } else if (view_row(tool,task,"viewed",view_viewed(tool))) { return -1 }
+  if (transient_size[0]) { return view_append() ? -1 : 1 }
+  let lock: i32 = ic_lock_area(repo(),0)
+  if (lock < 0) { return -1 }
+  let rc: i32 = view_append()
+  ic_unlock_area(lock)
+  rc ? -1 : 1
+}
+view_receipt(tool: str,compact_reply: i32) -> void = {
+  let post: i32 = same(tool,"post_edit_review")
+  if (post && compact_reply == 0) {
+    put("\"priorSessionMemory\":{")
+    if (view_saved[0] == 1) { view_history() }
+    else { put("\"entries\":[],\"warnings\":[\"Use session_memory to select an explicit session.\"]") }
+    put("},")
+  }
+  put("\"sessionMemory\":{\"autoRecorded\":"); boolean(view_saved[0] == 1)
+  if (view_saved[0] == 1) {
+    if (post && compact_reply == 0) {
+      put(",\"sessionId\":"); quoted(view_session())
+      put(",\"revision\":"); num(view_previous[0])
+      // stableId("session-memory-summary", summaries.join("\n"))
+      let buffer: u8[24608] = {0}
+      let size: i32 = ic_str_copy("session-memory-summary",buffer,24608)+1
+      let hash: u8[41] = {0}
+      put(",\"entryIds\":[")
+      let count: i32 = view_matches[0] > 6 ? 6 : view_matches[0]
+      for i in 0..count {
+        if (i) { put(",") }
+        let slot: i32 = (view_matches[0]-i-1)%6
+        if (i) { buffer[size] = 10; size += 1 }
+        ic_copy_at(buffer,size,part(ic_str_view(view_summaries,24576),slot*4096,slot*4096+view_lengths[slot]))
+        size += view_lengths[slot]
+        quoted(part(ic_str_view(view_prior,96),slot*16,slot*16+16))
+      }
+      put("]")
+      ic_sha1_text(ic_str_view(buffer,size),hash)
+      put(",\"summaryHash\":"); quoted(ic_str_view(hash,16))
+    } else if (view_context[0] && (view_context[0] != 3 || view_matches[0]) && compact_reply == 0) { put(","); view_history() }
+    put(",\"writes\":{\"sessionId\":"); quoted(view_session())
+    if (view_task_size[0]) { put(",\"taskId\":"); quoted(ic_str_view(view_task,view_task_size[0])) }
+    put(",\"revision\":"); num(view_revision[0])
+    put(",\"recordedEntryIds\":[")
+    // The public contract sorts the set of recorded IDs, independently
+    // of the presentation order of the corresponding observations.
+    let ids: i32[4] = {0}
+    for i in 0..view_pending_count[0] {
+      let key: str = view_pending_id(i)
+      let j: i32 = i
+      while (j && compare_path(key,view_pending_id(ids[j-1])) < 0) { ids[j] = ids[j-1]; j -= 1 }
+      ids[j] = i
+    }
+    for i in 0..view_pending_count[0] {
+      if (i) { put(",") }
+      quoted(view_pending_id(ids[i]))
+    }
+    put("],\"compacted\":false,\"path\":\"")
+    put(transient_size[0] ? "memory://" : ".codex/cache/codexa-ic/@memory.")
+    put(view_session()); put("\",\"persistent\":"); boolean(transient_size[0] == 0); put("}")
+  }
+  if (view_saved[0] < 0) { put(",\"warning\":\"Could not safely record the session view.\"") }
+  put("},")
+}

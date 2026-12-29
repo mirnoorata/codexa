@@ -1,0 +1,164 @@
+@use "ic/build_tools.ic"
+@use "ic/storage.ic"
+verify(path: str,archive: str,hash: str) -> i32 = {
+  let buf: u8[4096] = {0}
+  let line: u8[8192] = {0}
+  if (ic_str_len(path) >= 4096 || ic_str_len(archive) >= 4096 || ic_str_indexof(archive,"\n") >= 0) { return 1 }
+  let text: str = join(join(hash,"  "),join(archive,"\n"))
+  let n: i32 = ic_str_copy(text,line,8192)
+  if (ic_write_file(buf,ic_str_copy(path,buf,4096),line,n) != n) { return 1 }
+  add("sha256sum"); add("--strict"); add("-c"); add(path)
+  run()
+}
+dependency(git: i32,work: str,out: str) -> i32 = {
+  let lib: str = join(out,git ? "/lib/libgit2.a" : "/lib/libcurl.a")
+  let header: str = join(out,git ? "/include/git2.h" : "/include/curl/curl.h")
+  if (exists(lib) && exists(header)) { return 0 }
+  let vendor: str = git ? "ic/vendor/libgit2-1.9.2.tar.gz" : "ic/vendor/curl-8.21.0.tar.xz"
+  let archive: str = env(git ? "IC_GIT_ARCHIVE" : "IC_CURL_ARCHIVE",vendor)
+  add("mkdir"); add(work)
+  if (run()) { return 1 }
+  if (exists(archive) == 0) {
+    if (ic_str_eq(archive,vendor) == 0) { return 1 }
+    archive = join(work,"/download")
+    add("curl"); add("-fsSL"); add("--proto"); add("=https"); add("--proto-redir"); add("=https")
+    add("--max-time"); add("120")
+    add(git ? "https://codeload.github.com/libgit2/libgit2/tar.gz/refs/tags/v1.9.2" : "https://curl.se/download/curl-8.21.0.tar.xz")
+    add("-o"); add(archive)
+    if (run()) { return 1 }
+  }
+  let hash: str = git ? "6f097c82fc06ece4f40539fb17e9d41baf1a5a2fc26b1b8562d21b89bc355fe6" : "aa1b66a70eace83dc624508745646c08ae561de512ab403adffb93ac87fc72e6"
+  if (verify(join(work,"/checksum"),archive,hash)) { return 1 }
+  add("tar"); add(git ? "xzf" : "xJf"); add(archive); add("-C"); add(work)
+  if (run()) { return 1 }
+  let src: str = join(work,git ? "/libgit2-1.9.2" : "/curl-8.21.0")
+  let build: str = join(work,"/cmake")
+  let install: str = join(work,"/install")
+  add("cmake"); add("-S"); add(src); add("-B"); add(build); add("-DCMAKE_BUILD_TYPE=Release")
+  add(join("-DCMAKE_C_FLAGS=-ffile-prefix-map=",join(git ? src : work,git ? "=libgit2" : "=curl")))
+  add(join("-DCMAKE_INSTALL_PREFIX=",install)); add("-DCMAKE_INSTALL_LIBDIR=lib")
+  add("-DBUILD_SHARED_LIBS=OFF"); add("-DBUILD_EXAMPLES=OFF")
+  if (git) {
+    add("-DBUILD_TESTS=OFF"); add("-DBUILD_CLI=OFF"); add("-DUSE_SSH=OFF")
+    add("-DUSE_HTTPS=OpenSSL"); add("-DUSE_SHA256=OpenSSL"); add("-DUSE_NTLMCLIENT=OFF")
+    add("-DUSE_GSSAPI=OFF"); add("-DREGEX_BACKEND=builtin"); add("-DUSE_HTTP_PARSER=builtin")
+  } else {
+    add("-DBUILD_CURL_EXE=OFF"); add("-DBUILD_TESTING=OFF"); add("-DBUILD_LIBCURL_DOCS=OFF")
+    add("-DBUILD_MISC_DOCS=OFF"); add("-DHTTP_ONLY=ON"); add("-DCURL_USE_OPENSSL=ON")
+    add("-DCURL_USE_LIBPSL=OFF"); add("-DCURL_USE_LIBSSH2=OFF"); add("-DUSE_LIBIDN2=OFF")
+    add("-DUSE_NGHTTP2=OFF"); add("-DCURL_BROTLI=OFF"); add("-DCURL_ZSTD=OFF")
+    add("-DCURL_DISABLE_LDAP=ON"); add("-DCURL_DISABLE_LDAPS=ON"); add("-DCURL_DISABLE_SMB=ON")
+  }
+  if (run()) { return 1 }
+  add("cmake"); add("--build"); add(build); add("--parallel"); add("4"); add("--target"); add("install")
+  if (run()) { return 1 }
+  add("cp"); add(join(src,"/COPYING"))
+  if (git) { add(join(src,"/AUTHORS")); add(join(src,"/src/util/hash/rfc6234/sha.h")) }
+  add(install)
+  if (run()) { return 1 }
+  add("mv"); add("-T"); add(install); add(out)
+  if (run() && (exists(lib) == 0 || exists(header) == 0)) { return 1 }
+  0
+}
+// ic2 requires --ext declarations. Pass only function signatures since its
+// header reader also interprets local C declarations inside function bodies.
+@static let prototypes: u8[16384] = {0}
+@static let proto_n: i32[1] = {0}
+host_api(path: str) -> i32 = {
+  let name: u8[128] = {0}
+  let header: u8[65536] = {0}
+  let n: i32 = ic_read_file(name,ic_str_copy(path,name,128),header,65536)
+  if (n <= 0 || n >= 65536) { return 1 }
+  let text: str = ic_str_view(header,n)
+  let pos: i32 = 0
+  while (pos < n) {
+    let line: str = ic_str_substr(text,pos,n-pos)
+    let end: i32 = ic_str_indexof(line,"\n")
+    if (end < 0) { end = n-pos }
+    let prefix: str = ic_str_substr(line,0,end)
+    if (ic_str_indexof(prefix,"static ") == 0 && ic_str_indexof(prefix," ic_") > 0) {
+      let brace: i32 = ic_str_indexof(line,"{")
+      if (brace < 1 || brace > 512 || proto_n[0]+brace+2 >= 16384) { return 1 }
+      ic_buf_str(prototypes,proto_n,16384,ic_str_substr(line,0,brace))
+      ic_buf_str(prototypes,proto_n,16384,";\n")
+    }
+    pos += end+1
+  }
+  0
+}
+compile_ic(work: str,sdk: str,unit: str) -> i32 = {
+  let path: u8[4096] = {0}
+  let api: str = join(work,"/host.h")
+  let src: str = join(work,"/expanded.ic")
+  if (ic_str_len(api) >= 4096 || ic_str_len(src) >= 4096) { return 1 }
+  if (host_api("ic/posix.h") || host_api("ic/git.h") || host_api("ic/socket.h") || host_api("ic/process.h") || host_api("ic/duplex.h") || host_api("ic/https.h") || host_api("ic/remote.h")) { return 1 }
+  if (ic_write_file(path,ic_str_copy(api,path,4096),prototypes,proto_n[0]) != proto_n[0]) { return 1 }
+  add(join(sdk,"/libexec/syntax")); add("ic/codexa.ic")
+  if (invalid[0] || ic_spawn_to_file(args,length[0],count[0],path,ic_str_copy(src,path,4096))) { return 1 }
+  count[0] = 0; length[0] = 0
+  add(join(sdk,"/libexec/c99")); add("--emit-c"); add(src); add("--ext"); add(api); add("-o"); add(unit)
+  run()
+}
+link_native(sdk: str,git: str,http: str,unit: str,exe: str) -> i32 = {
+  add(env("IC_CC","cc")); add("-static"); add("-Wl,--wrap=git_openssl_stream_global_init")
+  add("-D_GNU_SOURCE"); add("-ffp-contract=off"); add("-Werror=int-conversion")
+  add("-include"); add(join(sdk,"/include/exe_shim.h")); add("-include"); add("ic/posix.h")
+  add(join("-I",join(sdk,"/include"))); add(unit); add("-lm"); add("-o"); add(exe); add("-s")
+  add("-ffunction-sections"); add("-fdata-sections"); add("-Wl,--gc-sections")
+  add("-O3"); add("-falign-loops=32"); add("-fno-align-jumps"); add(join("-I",join(git,"/include"))); add(join(git,"/lib/libgit2.a"))
+  add(join("-I",join(http,"/include"))); add(join(http,"/lib/libcurl.a"))
+  add("-lssl"); add("-lcrypto"); add("-ldl"); add("-lz"); add("-pthread")
+  run()
+}
+// Package only explicitly selected files. Build the archive beside the
+// candidate binary so a missing notice never replaces a working package.
+copy_notice(dir: str,name: str,source: str) -> i32 = {
+  add("cp"); add("--"); add(source); add(join(dir,name))
+  run()
+}
+archive_native(work: str,git: str,http: str) -> i32 = {
+  let dir: str = join(work,"/notices/")
+  add("mkdir"); add(dir)
+  if (run()) { return 1 }
+  if (copy_notice(dir,"AUTHORS",join(git,"/AUTHORS")) ||
+      copy_notice(dir,"COPYING",join(git,"/COPYING")) ||
+      copy_notice(dir,"rfc6234.h",join(git,"/sha.h")) ||
+      copy_notice(dir,"curl",join(http,"/COPYING")) ||
+      copy_notice(dir,"glibc",env("IC_GLIBC_NOTICE","/usr/share/doc/libc6/copyright")) ||
+      copy_notice(dir,"LGPL-2.1",env("IC_LGPL_NOTICE","/usr/share/common-licenses/LGPL-2.1")) ||
+      copy_notice(dir,"Apache-2.0",env("IC_APACHE_NOTICE","/usr/share/common-licenses/Apache-2.0")) ||
+      copy_notice(dir,"OpenSSL",env("IC_OPENSSL_NOTICE","/usr/share/doc/libssl-dev/copyright")) ||
+      copy_notice(dir,"zlib",env("IC_ZLIB_NOTICE","/usr/share/doc/zlib1g-dev/copyright"))) {
+    ic_eprint_s("Missing dependency notice. Check the build roots or rebuild dependencies in a fresh directory.\n")
+    return 1
+  }
+  add("tar"); add("--sort=name"); add("--owner=0"); add("--group=0"); add("--mtime=@0"); add("--mode=u+rwX,go+rX,go-w")
+  add("-czf"); add(join(work,"/bundle.tar.gz")); add("LICENSE"); add("docs/instacalc.md")
+  add("-C"); add(work); add("codexa-ic"); add("notices")
+  run()
+}
+build_native(work: str,sdk: str,git: str,http: str) -> i32 = {
+  if (ic_str_eq(git,"ic/build/git2-https") && dependency(1,join(work,"/git"),git)) { return 1 }
+  if (ic_str_eq(http,"ic/build/http") && dependency(0,join(work,"/http"),http)) { return 1 }
+  let exe: str = join(work,"/codexa-ic")
+  let unit: str = join(work,"/codexa.c")
+  if (compile_ic(work,sdk,unit) || stabilize(unit) || link_native(sdk,git,http,unit,exe)) { return 1 }
+  add(exe); add("--version")
+  if (run()) { return 1 }
+  if (ic_argc() == 3) {
+    if (archive_native(work,git,http)) { return 1 }
+    add("mv"); add("-T"); add(join(work,"/bundle.tar.gz")); add("ic/build/codexa-ic-linux-x64.tar.gz")
+    if (run()) { return 1 }
+  }
+  add("mv"); add("-T"); add(exe); add("ic/build/codexa-ic")
+  run()
+}
+main() -> i32 = {
+  let sdk: str = env("IC_SDK_ROOT",join(env("HOME",""),"/.instacalc/sdk"))
+  let git: str = env("IC_GIT_ROOT","ic/build/git2-https")
+  let http: str = env("IC_HTTP_ROOT","ic/build/http")
+  if (ic_argc() != 2 && (ic_argc() != 3 || ic_argv_eq(2,"package") == 0)) { return 1 }
+  if (invalid[0] || begin_work()) { return 1 }
+  let work: str = join(join(arg(1),"/"),scratch[0])
+  end_work(build_native(work,sdk,git,http))
+}

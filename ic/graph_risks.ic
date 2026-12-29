@@ -1,0 +1,255 @@
+// Match the source-level rules in src/rules.ts, including comments and
+// strings. Graph IDs use UTF-16 offsets, even when a file contains emoji.
+graph_risk(id: i32,signal: str,score: str,reason: str,start: i32,end: i32,line: i32,last: i32) -> void = {
+  if (risk_collect[0]) {
+    let cents: i32 = (byte_at(score,0)-48)*100
+    if (ic_str_len(score) == 3) { cents += (byte_at(score,2)-48)*10 }
+    context_risk(signal,cents,reason,start,end,line,last,0)
+    return
+  }
+  write_risk(id,graph_id("risk",paths[id],signal,line ? "" : reason,"",start),signal,score,reason,start,end,line,last,"heuristic","heuristic")
+}
+write_risk(id: i32,risk: str,signal: str,score: str,reason: str,start: i32,end: i32,line: i32,last: i32,origin: str,confidence: str) -> void = {
+  if (graph_unique(risk) == 0) { return }
+  risk = graph_ids[graph_rows[0]-1]
+  put("{\"type\":\"RiskSignal\",\"id\":"); quoted(risk); put(",\"path\":"); quoted(paths[id])
+  put(",\"signal\":"); quoted(signal); put(",\"score\":"); put(score)
+  put(",\"source\":"); quoted(origin); put(",\"confidence\":"); quoted(confidence)
+  put(",\"reason\":"); quoted(reason)
+  if (line) {
+    put(",\"range\":{\"startLine\":"); num(line); put(",\"endLine\":"); num(last)
+    put(",\"startByte\":"); num(start); put(",\"endByte\":"); num(end); put("}")
+  }
+  graph_end()
+  let weight: str = begins(score,"0.") && byte_at(score,2) < 53 ? "0.5" : score
+  graph_edge("RISK",id,id,0,risk,graph_phrase(signal,": ",reason,""),weight,0,0,origin,confidence)
+}
+graph_path_risks(id: i32) -> void = {
+  let path: str = paths[id]
+  let adapter: i32 = ic_str_indexof(path,"/adapters/") >= 0
+  let package_path: i32 = ic_str_indexof(path,"/packages/") >= 0
+  let service: i32 = ends(path,".service") || same(path,"scripts/release-control.sh") || same(path,"scripts/preview-control.sh") || same(path,"scripts/service-control.sh")
+  let name: str = part(path,basename_at(path),ic_str_len(path))
+  if (adapter || package_path || service || (sem_public(path) && ic_byte_index(name,'.',0) == ic_byte_index(name,'.',1))) {
+    graph_risk(id,"public-surface","2","entrypoint, API, adapter, package, or index file",0,0,0,0)
+  }
+  if (adapter) { graph_risk(id,"adapter-runtime","2","adapter runtime boundary",0,0,0,0) }
+  if (package_path) { graph_risk(id,"package-manifest","1.5","package or node manifest",0,0,0,0) }
+  if (service) { graph_risk(id,"operator-runtime","2","service or release control surface",0,0,0,0) }
+  if (ic_str_indexof(path,"migration") >= 0 || ic_str_indexof(path,"config") >= 0 || ends(path,".service")) {
+    graph_risk(id,"config-or-migration","1.5","configuration or migration-like path",0,0,0,0)
+  }
+  if (graph_document(path) == 0 && is_test(path)) { graph_risk(id,"test-file","0.5","test file",0,0,0,0) }
+}
+
+@kw_map_s risk_word(buf, s, e, 0) -> i32
+  | "execFileSync" => 1
+  | "execFile" => 1
+  | "spawn" => 1
+  | "spawnSync" => 1
+  | "execSync" => 1
+  | "writeFile" => 2
+  | "appendFile" => 2
+  | "rename" => 2
+  | "rm" => 2
+  | "unlink" => 2
+  | "mkdir" => 2
+  | "open" => 2
+  | "registerTool" => 3
+  | "dangerouslySetInnerHTML" => 4
+  | "execute" => 5
+  | "executemany" => 5
+  | "executescript" => 5
+  | "raw" => 5
+  | "APIRouter" => 6
+  | "FastAPI" => 6
+  | "Depends" => 6
+  | "include_router" => 6
+  | "BaseModel" => 7
+  | "Field" => 7
+  | "model_validate" => 7
+  | "model_dump" => 7
+  | "SQLAlchemy" => 8
+  | "declarative_base" => 8
+  | "relationship" => 8
+  | "mapped_column" => 8
+  | "Session" => 8
+  | "select" => 8
+  | "celery" => 9
+  | "Celery" => 9
+  | "shared_task" => 9
+  | "task" => 9
+  | "job" => 9
+  | "rq" => 9
+  | "enqueue" => 9
+  | "useRunPolling" => 13
+  | "pollInterval" => 13
+  | "setInterval" => 13
+  | "refetch" => 13
+  | "queue" => 13
+  | "runStatus" => 13
+  | "last_error" => 13
+  | "silent" => 13
+  | "release" => 14
+  | "promote" => 14
+  | "rollback" => 14
+  | "systemctl" => 14
+  | "app" => 14
+  | "RUN_COORDINATOR_ENABLED" => 14
+  | "BACKGROUND_INGEST_ENABLED" => 14
+  | "subprocess" => 15
+  | "fs" => 16
+
+@kw_map_s risk_folded(buf, s, e, 0) -> i32
+  | "run_id" => 10
+  | "queue" => 10
+  | "polling" => 10
+  | "queued" => 10
+  | "running" => 10
+  | "completed" => 10
+  | "failed" => 10
+  | "cancelled" => 10
+  | "recover" => 10
+  | "terminal" => 10
+  | "generator" => 11
+  | "runtime_identity" => 11
+  | "managed_output" => 11
+  | "prompt_builder" => 11
+  | "run_status" => 11
+  | "type_id" => 12
+  | "adapter_key" => 12
+  | "inputs" => 12
+  | "outputs" => 12
+  | "node_type" => 12
+
+@static let risk_hits, risk_last: i32[15] = {0}
+pattern_risk(id: i32,rule: i32,start: i32,end: i32,line: i32,last: i32) -> void = {
+  if (risk_hits[rule] >= 5) { return }
+  risk_hits[rule] += 1
+  if (risk_last[rule] == line) { return }
+  risk_last[rule] = line
+  if (rule == 1) { graph_risk(id,"shell-execution-boundary","2.5","exec/spawn/subprocess call crosses a shell or process boundary",start,end,line,last) }
+  if (rule == 2) { graph_risk(id,"filesystem-write-boundary","2","file write/remove/rename operation can change generated or source artifacts",start,end,line,last) }
+  if (rule == 3) { graph_risk(id,"mcp-tool-surface","2","MCP tool registration changes agent-visible behavior and annotations",start,end,line,last) }
+  if (rule == 4) { graph_risk(id,"dangerous-html-sink","2","raw HTML sink requires source and escaping review",start,end,line,last) }
+  if (rule == 5) { graph_risk(id,"sql-execution-boundary","2","SQL execution boundary requires parameterization and migration review",start,end,line,last) }
+  if (rule == 6) { graph_risk(id,"fastapi-dependency-boundary","1.5","FastAPI dependency injection or router registration can hide runtime wiring from direct calls",start,end,line,last) }
+  if (rule == 7) { graph_risk(id,"pydantic-model-boundary","1.5","Pydantic model schema changes can affect API serialization and validation",start,end,line,last) }
+  if (rule == 8) { graph_risk(id,"sqlalchemy-model-boundary","1.5","SQLAlchemy model/session changes can affect persistence, migrations, and query behavior",start,end,line,last) }
+  if (rule == 9) { graph_risk(id,"celery-job-boundary","1.5","Celery/RQ/task registration can affect background execution paths",start,end,line,last) }
+  if (rule == 10) { graph_risk(id,"queue-lifecycle-boundary","2","Queue/run lifecycle changes must preserve polling, recovery, cancellation, and terminal-state semantics",start,end,line,last) }
+  if (rule == 11) { graph_risk(id,"generator-node-invariant","2","Generator nodes should preserve shared template, run/lock, prompt-builder, and runtime identity behavior",start,end,line,last) }
+  if (rule == 12) { graph_risk(id,"manifest-adapter-contract","2","Manifest adapter keys must stay aligned with runtime adapter registration and tests",start,end,line,last) }
+  if (rule == 13) { graph_risk(id,"frontend-polling-boundary","1.8","Frontend polling changes can affect queue visibility, silent error surfacing, and run state hydration",start,end,line,last) }
+  if (rule == 14) { graph_risk(id,"release-service-boundary","2","Release/service control changes can affect live symlinks, staged releases, service managers, or off-port verification",start,end,line,last) }
+}
+risk_dir(path: str,dir: str) -> i32 = {
+  begins(path,part(dir,1,ic_str_len(dir))) || ic_str_indexof(path,dir) >= 0
+}
+risk_suffix(text: str,i: i32,suffix: str) -> i32 = {
+  let end: i32 = i+ic_str_len(suffix)
+  end <= ic_str_len(text) && same(part(text,i,end),suffix) && (end == ic_str_len(text) || ident(byte_at(text,end)) == 0)
+}
+graph_pattern_risks(id: i32,buf: u8[],base: i32) -> void = {
+  let path: str = paths[id]
+  let lang: str = source_language(path)
+  let py: i32 = same(lang,"python")
+  let js: i32 = same(lang,"typescript") || same(lang,"javascript")
+  let code: i32 = js || py
+  if (code == 0) { return }
+  let src: i32 = risk_dir(path,"/src/")
+  let server: i32 = src || risk_dir(path,"/api/") || risk_dir(path,"/backend/") || risk_dir(path,"/server/") || risk_dir(path,"/service/")
+  let generator: i32 = src || risk_dir(path,"/package/") || risk_dir(path,"/packages/") || risk_dir(path,"/manifest/") || risk_dir(path,"/manifests/")
+  let adapter: i32 = generator || risk_dir(path,"/adapter/") || risk_dir(path,"/adapters/")
+  let queue: i32 = code && (server || risk_dir(path,"/tests/"))
+  let web: i32 = js && risk_dir(path,"/web/src/")
+  let release: i32 = code && (server || risk_dir(path,"/scripts/"))
+  let name: str = part(path,basename_at(path),ic_str_len(path))
+  let mcp: i32 = js && begins(name,"mcp.") && ic_byte_index(name,'.',1) == 3 && ends(name,"x") == 0
+  let n: i32 = sizes[id]
+  let text: str = part(ic_str_view(buf,base+n),base,base+n)
+  let folded: u8[32] = {0}
+  let pos: i32 = 0
+  let line: i32 = 1
+  let extra: i32 = 0
+  for j in 0..15 { risk_hits[j] = 0; risk_last[j] = 0 }
+  while (pos < n) {
+    let ch: i32 = byte_at(text,pos)
+    if (ident(ch) == 0) {
+      if (ch == 47 && pos && risk_collect[0] == 0) { graph_endpoint(id,text,pos-1,line,pos-1-extra,py) }
+      if (ch == 10) { line += 1 }
+      if (ch >= 128 && ch < 192) { extra += 1 }
+      if (ch >= 240) { extra -= 1 }
+      pos += 1; continue
+    }
+    let start: i32 = pos
+    while (pos < n && ident(byte_at(text,pos))) { pos += 1 }
+    let len: i32 = pos-start
+    if (len < 2 || len > 31) { continue }
+    let a: i32 = start-extra
+    let b: i32 = pos-extra
+    // All case-insensitive rules have 5 to 16 letters. Avoid copying
+    // the short identifiers that dominate this pass.
+    if (len >= 5 && len <= 16 && (queue || generator || adapter)) {
+      for j in 0..len {
+        let c: i32 = byte_at(text,start+j)
+        folded[j] = c >= 65 && c <= 90 ? c+32 : c
+      }
+      let flag: i32 = risk_folded(folded,0,len)
+      if (flag == 11 && adapter && len == 14 && same(ic_str_view(folded,len),"managed_output")) { pattern_risk(id,12,a,b,line,line) }
+      if ((flag == 10 && queue) || (flag == 11 && generator && py == 0) || (flag == 12 && adapter)) {
+        pattern_risk(id,flag,a,b,line,line)
+      }
+    }
+    let rule: i32 = risk_word(buf,base+start,base+pos)
+    if (rule == 0) { continue }
+    let token: str = part(text,start,pos)
+    let end: i32 = pos
+    let last: i32 = line
+    if (rule == 16 || rule == 15) {
+      if (pos >= n || byte_at(text,pos) != 46) { continue }
+      end += 1
+      while (end < n && ident(byte_at(text,end))) { end += 1 }
+      let prop: str = part(text,pos+1,end)
+      if (rule == 16) {
+        if (risk_word(buf,base+pos+1,base+end) != 2 || same(prop,"open")) { continue }
+        pattern_risk(id,2,a,end-extra,line,line)
+        pos = end; continue
+      }
+      if (same(prop,"run") == 0 && same(prop,"Popen") == 0 && same(prop,"call") == 0 && same(prop,"check_call") == 0 && same(prop,"check_output") == 0) { continue }
+      rule = 1
+    }
+    if (rule <= 3 || rule == 5) {
+      if (rule == 3 && mcp == 0) { continue }
+      if (rule == 5) {
+        if (start == 0 || byte_at(text,start-1) != 46) { continue }
+        a -= 1
+      }
+      while (end < n && byte_at(text,end) <= 32) {
+        if (byte_at(text,end) == 10) { last += 1 }
+        end += 1
+      }
+      if (end == n || byte_at(text,end) != 40) { continue }
+      end += 1
+    } else if (rule == 4 && js == 0) { continue }
+    else if (rule >= 6 && rule <= 9) {
+      if (py == 0) { continue }
+      if (same(token,"task") || same(token,"job")) {
+        if (start < 2 || byte_at(text,start-1) != 64 || ident(byte_at(text,start-2)) == 0) { continue }
+        a -= 1
+      }
+      if (same(token,"rq")) {
+        if (pos+1 >= n || byte_at(text,pos) != 46 || ident(byte_at(text,pos+1)) == 0) { continue }
+        end += 1
+      }
+    } else if (rule == 13 && web == 0) { continue }
+    else if (rule == 14) {
+      if (release == 0) { continue }
+      if (same(token,"app")) {
+        if (risk_suffix(text,pos,".service") == 0) { continue }
+        end += 8
+      }
+    }
+    pattern_risk(id,rule,a,end-extra,line,last)
+  }
+}

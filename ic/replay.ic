@@ -1,0 +1,303 @@
+// Bounded reconstruction of a v1 checkpoint and its later events. Keep
+// stable copies because each document() replaces all decoded token views.
+// Nothing is published until the complete stream and final journal validate.
+@static let replay_pool: u8[8388608] = {0}
+@static let replay_pos, replay_count, replay_error: i32[1] = {0}
+@static let replay_ids, replay_times, replay_kinds, replay_keys, replay_batch: str[4096] = {""}
+@static let event_keys, event_hashes: str[4096] = {""}
+@static let replay_order: i32[4096] = {0}
+@static let checkpoint: str[4] = {""}
+replay_copy(s: str) -> str = {
+  let pos: i32 = replay_pos[0]
+  if (ic_str_len(s) > 8388608-pos) { replay_error[0] = 5; return "" }
+  ic_copy_at(replay_pool,pos,s)
+  replay_pos[0] += ic_str_len(s)
+  part(ic_str_view(replay_pool,replay_pos[0]),pos,replay_pos[0])
+}
+replay_output() -> str = {
+  if (overflow[0] || written[0] >= 65536) { replay_error[0] = 5; return "" }
+  replay_copy(output())
+}
+replay_field(doc: i32,key: str) -> str = {
+  let k: i32 = field(doc,key)
+  if (k == 0) { return "" }
+  reset_output(); canonical(k)
+  replay_output()
+}
+replay_find(id: str) -> i32 = {
+  for i in 0..replay_count[0] { if (same(id,replay_ids[i])) { return i } }
+  -1
+}
+replay_save(slot: i32,doc: i32,row: str) -> i32 = {
+  if (slot < 0 || slot >= 4096 || ic_str_len(row) > 65450 || after[doc]-doc > 4093) { return 5 }
+  let id: str = prop(doc,"id")
+  if (ic_str_len(id) == 0) { return 17 }
+  replay_ids[slot] = replay_copy(id)
+  replay_times[slot] = replay_copy(prop(doc,"updatedAt"))
+  replay_keys[slot] = replay_copy(prop(doc,"key"))
+  replay_kinds[slot] = replay_copy(prop(doc,"kind"))
+  entry_rows[slot] = row
+  if (slot == replay_count[0]) { replay_count[0] += 1 }
+  replay_error[0]
+}
+replay_before(a: i32,b: i32) -> i32 = {
+  let cmp: i32 = compare_path(replay_times[a],replay_times[b])
+  if (cmp) { return cmp > 0 }
+  cmp = compare_path(replay_kinds[a],replay_kinds[b])
+  if (cmp == 0) { cmp = compare_path(replay_keys[a],replay_keys[b]) }
+  if (cmp == 0) { cmp = compare_path(replay_ids[a],replay_ids[b]) }
+  cmp < 0
+}
+replay_sort() -> void = {
+  for i in 0..replay_count[0] {
+    let j: i32 = i
+    while (j && replay_before(i,replay_order[j-1])) {
+      replay_order[j] = replay_order[j-1]; j -= 1
+    }
+    replay_order[j] = i
+  }
+}
+replay_pair(slot: i32,row: str) -> i32 = {
+  reset_output()
+  put("["); put(entry_rows[slot]); put(","); put(row); put("]")
+  if (overflow[0] || written[0] > 131072) { return 0 }
+  ic_copy_at(journal,0,output())
+  if (store_doc(ic_str_view(journal,written[0])) == 0) { return 0 }
+  reset_output()
+  2
+}
+replay_rank(s: str) -> i32 = {
+  same(s,"authoritative") ? 0 : same(s,"derived") ? 1 : same(s,"heuristic") ? 2 : 3
+}
+replay_ref(a: i32,b: i32) -> i32 = {
+  same(prop(a,"kind"),prop(b,"kind")) && same(prop(a,"id"),prop(b,"id")) && same(prop(a,"path"),prop(b,"path")) && same(prop(a,"edgeKind"),prop(b,"edgeKind")) && same(prop(a,"fromId"),prop(b,"fromId")) && same(prop(a,"toId"),prop(b,"toId"))
+}
+// Refuse a merge beyond the interchange budget instead of dropping evidence.
+replay_union(a: i32,b: i32,key: str) -> void = {
+  let rows: i32[161] = {0}
+  let count: i32 = 0
+  let refs: i32 = same(key,"refs")
+  let evidence: i32 = same(key,"evidence")
+  let cap: i32 = evidence ? 24 : same(key,"topics") ? 40 : same(key,"supersedes") ? 160 : 80
+  for side in 0..2 {
+    let arr: i32 = field(side ? b : a,key)
+    let i: i32 = arr+1
+    while (i < after[arr]) {
+      let pos: i32 = count
+      for j in 0..count {
+        let prev: i32 = rows[j]
+        if (refs ? replay_ref(prev,i) : evidence ? same(prop(prev,"id"),prop(i,"id")) : same(value[prev],value[i])) { pos = j; break }
+      }
+      if (pos == count) {
+        if (count >= cap) { replay_error[0] = 5; return }
+        count += 1
+        if (refs == 0 && evidence == 0) {
+          while (pos && compare_path(value[i],value[rows[pos-1]]) < 0) { rows[pos] = rows[pos-1]; pos -= 1 }
+        }
+      }
+      rows[pos] = i; i = after[i]
+    }
+  }
+  put("[")
+  for j in 0..count { if (j) { put(",") }; put(raw[rows[j]]) }
+  put("]")
+}
+replay_merge(slot: i32,row: str,replace: i32) -> i32 = {
+  let old: i32 = replay_pair(slot,row)
+  if (old == 0) { return 17 }
+  let next: i32 = after[old]
+  if (replace == 0 && (same(prop(old,"kind"),prop(next,"kind")) == 0 || same(prop(old,"key"),prop(next,"key")) == 0)) { return 17 }
+  put("{")
+  let i: i32 = old+1
+  while (i < after[old]) {
+    let key: str = value[i]
+    let a: i32 = i+1
+    let b: i32 = field(next,key)
+    if (i > old+1) { put(",") }
+    quoted(key); put(":")
+    if (same(key,"updatedAt")) { put(raw[b]) }
+    else if (replace) {
+      if (same(key,"status")) { quoted("superseded") }
+      else if (same(key,"supersededBy")) { quoted(prop(next,"id")) }
+      else { put(raw[a]) }
+    } else if (same(key,"scope")) {
+      put("{\"files\":"); replay_union(a,b,"files")
+      put(",\"symbols\":"); replay_union(a,b,"symbols")
+      put(",\"tests\":"); replay_union(a,b,"tests")
+      put(",\"workflows\":"); replay_union(a,b,"workflows")
+      put(",\"topics\":"); replay_union(a,b,"topics")
+      put(",\"refs\":"); replay_union(a,b,"refs"); put("}")
+    } else if (same(key,"evidence") || same(key,"supersedes")) { replay_union(old,next,key) }
+    else if (same(key,"staleBecause")) { put("[]") }
+    else if (same(key,"confidence") || same(key,"evidenceTier")) { put(replay_rank(value[a]) <= replay_rank(value[b]) ? raw[a] : raw[b]) }
+    else if (same(key,"status")) {
+      let closed: i32 = same(value[a],"resolved") || same(value[a],"rejected") || same(value[a],"superseded")
+      put(closed && same(value[b],"active") ? raw[a] : raw[b])
+    } else if (b && (same(key,"source") || same(key,"snapshotId") || same(key,"indexedAt") || same(key,"details") || (same(key,"summary") && same(prop(next,"kind"),"viewed") == 0))) { put(raw[b]) }
+    else { put(raw[a]) }
+    i = after[a]
+  }
+  if (replace && field(old,"supersededBy") == 0) { put(",\"supersededBy\":"); quoted(prop(next,"id")) }
+  if (replace == 0 && field(old,"details") == 0 && field(next,"details")) { put(",\"details\":"); put(raw[field(next,"details")]) }
+  put("}")
+  let merged: str = replay_output()
+  if (replay_error[0]) { return replay_error[0] }
+  let doc: i32 = document(merged)
+  if (doc == 0) { return 17 }
+  replay_save(slot,doc,merged)
+}
+replay_upsert(row: str) -> i32 = {
+  let next: i32 = document(row)
+  if (next == 0) { return 17 }
+  let slot: i32 = replay_find(prop(next,"id"))
+  let list: i32 = field(next,"supersedes")
+  let targets: i32[4096] = {0}
+  let count: i32 = 0
+  for i in (list+1)..after[list] {
+    let id: i32 = replay_find(value[i])
+    if (id >= 0) {
+      if (id == slot) { return 17 }
+      targets[count] = id; count += 1
+    }
+  }
+  if (slot < 0) {
+    let rc: i32 = replay_save(replay_count[0],next,row)
+    if (rc) { return rc }
+  }
+  for i in 0..count {
+    let rc: i32 = replay_merge(targets[i],row,1)
+    if (rc) { return rc }
+  }
+  if (slot >= 0) { return replay_merge(slot,row,0) }
+  0
+}
+replay_entries(entries: i32,session: str,replace: i32) -> i32 = {
+  if (kind_of[entries] != 91) { return 17 }
+  if (replace) { replay_count[0] = 0 }
+  let n: i32 = 0
+  let j: i32 = entries+1
+  while (j < after[entries]) {
+    if (n >= 4096 || after[j]-j > 4093 || store_entry(j,session) == 0) { return 17 }
+    reset_output(); canonical(j)
+    let row: str = replay_output()
+    if (replay_error[0]) { return replay_error[0] }
+    if (replace) {
+      if (replay_find(prop(j,"id")) >= 0) { return 17 }
+      let rc: i32 = replay_save(n,j,row)
+      if (rc) { return rc }
+    } else { replay_batch[n] = row }
+    n += 1; j = after[j]
+  }
+  if (replace == 0) {
+    for i in 0..n {
+      let rc: i32 = replay_upsert(replay_batch[i])
+      if (rc) { return rc }
+    }
+  }
+  0
+}
+replay_render(revision: i32,initial: i32) -> i32 = {
+  let count: i32 = replay_count[0]
+  if (revision > initial) { replay_sort() }
+  reset_output()
+  put("{\"revision\":"); num(revision)
+  put(",\"createdAt\":"); put(checkpoint[0]); put(",\"updatedAt\":"); put(checkpoint[1])
+  if (ic_str_len(checkpoint[2])) { put(",\"activeTaskId\":"); put(checkpoint[2]) }
+  put(",\"compaction\":"); put(checkpoint[3]); put("}\n")
+  if (written[0] >= 65536 || document(output()) == 0) { return 5 }
+  for i in 0..count {
+    let row: str = entry_rows[revision > initial ? replay_order[i] : i]
+    put(part(row,0,ic_str_len(row)-1))
+    put(",\"digest\":\"----------------------------------------------------------------\"}\n")
+    if (overflow[0] || written[0] > 1048576) { return 5 }
+  }
+  0
+}
+// Sync advances a previous import only if the checkpoint and events
+// reproduce every byte at the requested revision. Native edits, truncation
+// and divergent history are conflicts, even if the counter still matches.
+replay_matches(revision: i32,initial: i32,prior: str) -> i32 = {
+  if (replay_render(revision,initial)) { return 0 }
+  same(digest(output()),prior)
+}
+replay_import(doc: i32,session: str,name: str,initial: i32,expected: i32,prior: str) -> i32 = {
+  replay_pos[0] = 0; replay_error[0] = 0
+  let rc: i32 = 0
+  if (doc) {
+    checkpoint[0] = replay_field(doc,"createdAt")
+    checkpoint[1] = replay_field(doc,"updatedAt")
+    checkpoint[2] = replay_field(doc,"activeTaskId")
+    checkpoint[3] = replay_field(doc,"compaction")
+    rc = replay_entries(field(doc,"entries"),session,1)
+    if (rc) { return rc }
+  } else {
+    replay_count[0] = 0
+    checkpoint[0] = ""; checkpoint[1] = ""; checkpoint[2] = ""
+    checkpoint[3] = "{\"sourceEventCount\":0,\"droppedEntryCount\":0,\"retainedEntryCount\":0}"
+  }
+  let n: i32 = store_read(session,"/events.ndjson")
+  if (n > 1048576) { return 5 }
+  let revision: i32 = initial
+  let matched: i32 = 0
+  if (doc && initial == expected) { matched = replay_matches(initial,initial,prior) }
+  let seen: i32 = 0
+  let gap: i32 = 0
+  let start: i32 = 0
+  while (start < n) {
+    let line: str = part(ic_str_view(store_input,n),start,n)
+    let len: i32 = ic_byte_index(line,10,0)
+    if (len < 0) { len = n-start }
+    start += len+1
+    if (len == 0) { continue }
+    let event: i32 = store_doc(part(line,0,len))
+    let rev: i32 = integer(raw[field(event,"revision")])
+    if (rev < 1 || same(prop(event,"sessionId"),session) == 0 || same(raw[field(event,"schemaVersion")],"1") == 0) { return 17 }
+    let key: str = prop(event,"eventId")
+    let compact: i32 = same(prop(event,"event"),"compact")
+    if (ic_str_len(key) == 0 || ic_str_len(key) > 240 || ic_str_len(prop(event,"createdAt")) == 0 || (compact == 0 && same(prop(event,"event"),"record") == 0)) { return 17 }
+    if (field(event,"taskId") && kind_of[field(event,"taskId")] != 34) { return 17 }
+    let checksum: str = digest(raw[event])
+    let duplicate: i32 = 0
+    for i in 0..seen {
+      if (same(key,event_keys[i])) {
+        if (same(checksum,event_hashes[i]) == 0) { return 25 }
+        duplicate = 1; break
+      }
+    }
+    if (duplicate) { continue }
+    if (seen == 4096) { return 5 }
+    event_keys[seen] = replay_copy(key); event_hashes[seen] = replay_copy(checksum); seen += 1
+    if (rev <= initial) { continue }
+    if (rev <= revision) { return 25 }
+    if (compact == 0 && (gap || rev != revision+1)) { if (rev > gap) { gap = rev }; continue }
+    if (compact && rev < gap) { return 25 }
+    gap = 0
+    checkpoint[1] = replay_field(event,"createdAt")
+    if (revision == 0) { checkpoint[0] = checkpoint[1] }
+    if (compact || field(event,"taskId")) { checkpoint[2] = replay_field(event,"taskId") }
+    rc = replay_entries(field(event,"entries"),session,compact)
+    if (rc) { return rc }
+    if (compact) {
+      reset_output(); put("{\"compactedAt\":"); put(checkpoint[1])
+      put(",\"sourceEventCount\":1,\"droppedEntryCount\":0,\"retainedEntryCount\":"); num(replay_count[0]); put("}")
+      checkpoint[3] = replay_output()
+    }
+    revision = rev
+    if (rev == expected) { matched = replay_matches(rev,initial,prior) }
+  }
+  if (gap || (doc == 0 && revision == 0)) { return 25 }
+  if (replay_error[0]) { return replay_error[0] }
+  if (expected >= 0 && matched == 0) { return 25 }
+  let count: i32 = replay_count[0]
+  rc = replay_render(revision,initial)
+  if (rc) { return rc }
+  // No destination means a read-through request. Leave the validated
+  // journal in memory for the standard filtering and budget checks.
+  if (ic_str_len(name) == 0) { return 0 }
+  if (revision != expected && ic_area_publish(repo(),0,name,result,written[0],expected >= 0)) { return 15 }
+  reset_output()
+  put("{\"sessionId\":"); quoted(session); put(",\"action\":"); quoted(expected >= 0 ? "sync" : "import")
+  put(",\"revision\":"); num(revision)
+  put(",\"total\":"); num(count); put(",\"stale\":"); num(count); put("}\n")
+  0
+}

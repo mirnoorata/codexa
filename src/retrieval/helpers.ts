@@ -1,3 +1,4 @@
+import { instacalc } from "../instacalc.js";
 import type { RetrievalLane, RetrievalMatch } from "../retrieval.js";
 import { uniqueSorted } from "../util.js";
 import { STOP_WORDS } from "./constants.js";
@@ -7,7 +8,16 @@ export function activeRetrievalLanes(lanes: RetrievalMatch["lanes"]): RetrievalL
   return order.filter((lane) => (lanes[lane] ?? 0) > 0);
 }
 
+// Preserve Unicode case mappings that produce ASCII, including Kelvin signs.
+export function foldForIc(value: string): string {
+  return /[^\x00-\x7f]/u.test(value) ? value.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").toLowerCase() : value;
+}
+
 export function tokenizeRetrievalText(value: string): string[] {
+  if (instacalc) {
+    const words = instacalc.normalize(foldForIc(value)).split(" ");
+    return uniqueSorted(words.filter((word) => word.length >= 2 && !STOP_WORDS.has(word)));
+  }
   const expandedCamel = value.replace(/([a-z0-9])([A-Z])/gu, "$1 $2");
   return uniqueSorted(
     expandedCamel

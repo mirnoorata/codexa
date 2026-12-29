@@ -1,0 +1,563 @@
+// The response and the cached tool body share a decision. Never carry
+// authority, a refresh result or a workspace digest across requests.
+@static let rpc_action, cached_action: str[1] = {""}
+@static let rpc_quality, cached_quality: i32[2] = {0}
+@static let rpc_readiness: i32[2] = {0}
+@static let rpc_changes, rpc_scanned: i32[1] = {0}
+@static let rpc_root: u8[4096] = {0}
+@static let rpc_root_len: i32[1] = {0}
+@static let rpc_text, cached_text: u8[524288] = {0}
+@static let rpc_text_n, cached_text_n: i32[1] = {0}
+// Render the CLI preview from the same traversal as structuredContent.
+capture_text(mark: i32) -> void = {
+  let size: i32 = written[0]-mark
+  if (size <= 524288-rpc_text_n[0]) {
+    ic_copy_at(rpc_text,rpc_text_n[0],part(output(),mark,written[0]))
+    rpc_text_n[0] += size
+  } else { rpc_text_n[0] = 0 }
+  written[0] = mark
+}
+// One monotonic deadline for optional helpers across a whole MCP call.
+// Local indexing and CLI commands keep their existing behavior.
+@static let rpc_deadline: i64[1] = {0}
+helper_timeout(ms: i32) -> i32 = {
+  if (serving[0] == 0 || rpc_deadline[0] == 0) { return ms }
+  let remaining: i64 = (rpc_deadline[0]-ic_clock_ns())/1000000
+  if (remaining <= 0) { return 0 }
+  remaining < i64(ms) ? i32(remaining) : ms
+}
+@static let rpc_git_digest: str[1] = {""}
+rpc_begin() -> void = {
+  check_total[0] = 0; packet_book_total[0] = 0; rpc_changes[0] = 0; focus_seed[0] = -1
+  rpc_git_digest[0] = ""
+  rpc_deadline[0] = ic_clock_ns()+i64(10000)*1000000
+  facts_live[0] = 0; symbol_stamp_n[0] = 0
+  rank_ready[0] = 0; lane_active[0] = 0
+  rpc_text_n[0] = 0
+  rpc_action[0] = ""
+  rpc_readiness[0] = 0; rpc_readiness[1] = 0
+  rpc_quality[0] = 0; rpc_quality[1] = 0
+  checkout_delta[0] = -2
+  refreshed[0] = 0; rpc_scanned[0] = 0
+  nargs[0] = 0; rpc_pos[0] = 0
+}
+rpc_phase(name: str) -> str = {
+  if (same(name,"change_plan")) { return "plan" }
+  if (same(name,"post_edit_review")) { return "review" }
+  if (same(name,"task_brief") || same(name,"context_pack")) { return "brief" }
+  if (same(name,"session_context") || same(name,"focus_brief")) { return "orientation" }
+  if (same(name,"test_plan") || same(name,"proof_card")) { return "verify" }
+  "inspect"
+}
+rpc_authority(name: str) -> str = {
+  if (ic_str_len(rpc_action[0])) { return rpc_action[0] }
+  if (same(rpc_phase(name),"verify")) { return "verify" }
+  if (same(name,"post_edit_review")) { return "review" }
+  "orientation"
+}
+rpc_checkout() -> str = {
+  if (rpc_root_len[0] < 1) { return repo() }
+  ic_str_view(rpc_root,rpc_root_len[0])
+}
+rpc_identity(status: str,kernel: i32) -> void = {
+  put("\"repoRoot\":"); quoted(rpc_checkout())
+  put(",\"reason\":"); quoted(status)
+  if (rpc_scanned[0]) {
+    put(",\"missing\":"); boolean(same(status,"missing"))
+    put(",\"stale\":"); boolean(same(status,"fresh") == 0)
+    if (kernel == 0) {
+      put(",\"workspaceStateDigest\":")
+      if (ic_str_len(rpc_git_digest[0])) {
+        quoted(rpc_git_digest[0])
+        put(",\"nativeInventoryDigest\":"); quoted(state())
+      } else { quoted(state()) }
+    }
+    if (same(status,"fresh")) {
+      put(",\"snapshotId\":")
+      if (facts_live[0] && graph_source[0] == 1) { put(fact_snapshot[0]) }
+      else { quoted(part(state(),0,16)) }
+    }
+  }
+}
+rpc_freshness(status: str) -> void = { rpc_identity(status,0) }
+rpc_provenance(status: str,git: i32,full: i32) -> void = {
+  let imported: i32 = facts_live[0] && graph_source[0] == 1
+  if (same(status,"fresh") && (imported || symbol_stamp_n[0])) {
+    put("[\"index:")
+    if (imported) { put(part(fact_stamp[0],1,ic_str_len(fact_stamp[0])-1)) }
+    else { put_escaped(ic_str_view(symbol_stamp,symbol_stamp_n[0])) }
+    put("\",\"freshness:fresh\"")
+    if (git) { put(",\"git:"); put_escaped(head_oid()); put("\"") }
+  } else {
+    put("[\"instacalc:local\",\"freshness:"); put_escaped(status); put("\"")
+  }
+  // IC reads Git directly. Only report observations that actually ran.
+  if (full && rpc_changes[0] && checkout_delta[0] >= 0) {
+    put(",\"changed-files:"); num(checkout_delta[0]); put("\"")
+    if (checkout_delta[0] == 0) { put(",\"changed-symbols:0\"") }
+  }
+  if (full == 1 && facts_live[0] && imported == 0) { put(",\"instacalc:graph\"") }
+  put("]")
+}
+rpc_envelope(name: str,body: str,status: str,compact_reply: i32) -> void = {
+  let phase: str = rpc_phase(name)
+  let primary: i32 = core_tool(name) || same(name,"session_context") || same(name,"task_brief") || same(name,"post_edit_review") || same(phase,"verify")
+  let memory: i32 = (same(name,"session_memory") && allow_memory[0]) || (view_size[0] && view_tool(name))
+  let snapshot: i32 = (same(name,"change_plan") || same(name,"post_edit_review")) && allow_snapshots[0]
+  put(",\"actionability\":"); quoted(compact_reply ? "orientation" : rpc_authority(name))
+  if (rpc_quality[1] > rpc_quality[0] && rpc_quality[1] <= ic_str_len(body)) {
+    put(part(body,rpc_quality[0],rpc_quality[1]))
+  }
+  put(",\"freshness\":{\"schemaVersion\":1,"); rpc_freshness(status)
+  put("},\"refresh\":{\"refreshed\":"); boolean(refreshed[0])
+  put("},\"lifecycle\":{\"phase\":"); quoted(phase)
+  put(",\"preconditions\":[],\"blockingReasons\":[")
+  if (compact_reply) { quoted("Read the detailed resource before acting.") }
+  put("],\"nextTools\":[]},\"toolPolicy\":{\"name\":"); quoted(name)
+  put(",\"tier\":"); quoted(primary ? "primary" : "advanced")
+  put(",\"phase\":"); quoted(phase)
+  put(",\"readOnly\":"); boolean(memory == 0 && snapshot == 0 && refresh_calls[0] == 0)
+  put(",\"writeEffects\":"); quoted(memory ? "session-memory" : snapshot ? "task-snapshot-cache" : refresh_calls[0] ? "index-refresh" : "none")
+  put("},\"nextTools\":[],\"relatedResources\":[]")
+  if (compact_reply) { put(",\"systemMessage\":\"Read the linked detailed result before acting.\"") }
+  else if (same(rpc_authority(name),"raw_search_sufficient")) { put(",\"systemMessage\":\"Stop Codexa discovery and read the exact source hits.\"") }
+}
+// Attach live metadata after the cache lookup. Never reuse a prior request's
+// checkout, permissions, inventory freshness or quality offsets.
+@static let byte_mark, delivery_offset: i32[1] = {0}
+rpc_checkout_fact(status: str,git: i32) -> void = {
+  put("\"repoRoot\":"); quoted(rpc_checkout())
+  put(",\"routingSource\":\"configured-root\",\"indexLoaded\":"); boolean(rpc_scanned[0] && same(status,"fresh"))
+  if (git) { put(",\"gitHead\":"); quoted(head_oid()) }
+  if (rpc_scanned[0]) { put(",\"stale\":"); boolean(same(status,"fresh") == 0) }
+}
+rpc_kernel(name: str,status: str,size: i32,compact_reply: i32,action: str,git: i32) -> void = {
+  put("\"decisionKernel\":{\"schemaVersion\":1,\"mode\":"); quoted(name)
+  put(",\"authority\":{\"actionability\":"); quoted(action)
+  if (compact_reply == 0 && same(name,"change_plan") && rpc_readiness[1] > rpc_readiness[0] && rpc_readiness[1] <= size) {
+    put(part(ic_str_view(reply_body,size),rpc_readiness[0],rpc_readiness[1]))
+  }
+  if (compact_reply == 0 && rpc_quality[1] > rpc_quality[0]) {
+    if (same(name,"search") || same(name,"task_brief") || same(name,"context_pack") || same(name,"session_context") || same(name,"focus_brief")) {
+      put(",\"packetVerdict\":\"orientation-only\"")
+    }
+  }
+  let doc: i32 = compact_reply ? 0 : kernel_doc[0]
+  if (doc && kind_of[field(doc,"verdict")] == 34) { decision_keys(doc,"verdict completionAuthority inspectMode inspectReasons") }
+  put("},\"identity\":{\"checkout\":{"); rpc_checkout_fact(status,git)
+  put("},\"freshness\":{"); rpc_identity(status,1)
+  if (same(name,"post_edit_review") && rpc_scanned[0]) { put(",\"repoMatchesCheckout\":"); boolean(same(repo(),rpc_checkout())) }
+  if (git && rpc_scanned[0]) { put(",\"gitRoot\":"); quoted(rpc_checkout()) }
+  if (facts_live[0] && graph_source[0] == 1 && same(status,"fresh")) {
+    put(",\"indexedAt\":"); put(fact_stamp[0])
+    put(",\"parserErrorCount\":"); num(fact_parse_errors[0])
+  } else if (same(status,"fresh") && symbol_stamp_n[0]) {
+    put(",\"indexedAt\":"); quoted(ic_str_view(symbol_stamp,symbol_stamp_n[0]))
+    if (indexed_errors[0] >= 0) { put(",\"parserErrorCount\":"); num(indexed_errors[0]) }
+  }
+  if (git) { put(",\"headCommit\":"); quoted(head_oid()) }
+  put("}")
+  if (doc) {
+    decision_field(doc,"task","task")
+    if (same(name,"find_context") == 0) { decision_field(doc,"query","query") }
+    if (same(name,"session_context") == 0) { decision_field(doc,"taskId","taskId") }
+    if (same(name,"post_edit_review")) {
+      decision_identity(doc,"snapshot","path reason planRevision")
+      decision_identity(doc,"snapshotLoad","path missingReason error recoveredLatest ambiguousLatest ambiguityReason")
+    } else {
+      decision_object(doc,"snapshot","taskId path status reason createdAt planRevision headCommit")
+      decision_object(doc,"snapshotLoad","taskId path missingReason error recoveredLatest ambiguousLatest ambiguityReason")
+    }
+    decision_object(doc,"snapshotBlock","taskId path status reason")
+  }
+  put("}")
+  if (compact_reply == 0 && rpc_quality[1] > rpc_quality[0] && rpc_quality[1] <= size && same(name,"symbol_context") == 0 && same(name,"find_context") == 0) {
+    if (doc) { decision_object(doc,"quality","level score confidence warnings reasons") }
+    else { put(part(ic_str_view(reply_body,size),rpc_quality[0],rpc_quality[1])) }
+  }
+  if (compact_reply == 0 && kernel_doc[0]) {
+    decision_worktree(kernel_doc[0],git,status)
+    decision_group(name,kernel_doc[0])
+  }
+  decision_gaps(doc,status)
+  put("}")
+}
+rpc_metadata(name: str,status: str,size: i32,compact_reply: i32,text_bytes: i32,linked_text: i32) -> void = {
+  let action: str = compact_reply ? "orientation" : rpc_authority(name)
+  let git: i32 = response_format[0] == 2 && ((rank_ready[0] && rank_git[0]) || open_history() == 0)
+  if (compact_reply || ic_str_len(rpc_action[0]) == 0) {
+    put("\"actionability\":"); quoted(action); put(",")
+  }
+  // A status check for runtime metadata is distinct from loading a
+  // changed-file set for the query itself.
+  let changes_loaded: i32 = rpc_changes[0]
+  if (git && checkout_delta[0] == -2) { checkout_delta[0] = dirty() }
+  rpc_kernel(name,status,size,compact_reply,action,git)
+  if (same(name,"freshness")) {
+    put(",\"runtime\":{\"repoRoot\":"); quoted(rpc_checkout()); put(",\"routingSource\":\"configured-root\"")
+  } else {
+    put(",\"runtime\":{"); rpc_checkout_fact(status,git)
+    put(",\"freshness\":"); quoted(status)
+    put(",\"changedFilesLoaded\":"); boolean(changes_loaded && checkout_delta[0] >= 0)
+    if (checkout_delta[0] >= 0) { put(",\"dirtyFileCount\":"); num(checkout_delta[0]) }
+    put(",\"commandBudgetMs\":10000,\"maxResults\":50,\"toolLimit\":"); num(rpc_limit(name))
+    put(",\"maxResultBytes\":65536,\"resultBytes\":"); num(text_bytes)
+    if (linked_text) { put(",\"resultTruncated\":true") }
+    put(",\"warnings\":[")
+    if (rpc_scanned[0] == 0) { quoted("No inventory freshness check for this call.") }
+    put("],\"provenance\":"); rpc_provenance(status,git,1)
+  }
+  put("},\"mcp\":{\"mode\":"); quoted(name)
+  if (compact_reply == 0 && kernel_doc[0]) { decision_field(kernel_doc[0],"verificationProvenance","verificationProvenance") }
+  // A bounded kernel projection counts as compaction in both formats.
+  // delivery.detailRequired separately reports whether detail was omitted.
+  put(",\"compacted\":"); boolean(compact_reply || kernel_doc[0] != 0)
+  put(",\"stringTruncations\":0,\"originalBytes\":"); num(size)
+  put(",\"targetBytes\":512000,\"returnedBytes\":")
+  byte_mark[0] = written[0]
+  put("0},")
+  if (view_tool(name) && (report_view(name) == 0 || view_saved[0])) { view_receipt(name,compact_reply) }
+}
+// Account for the decimal width of returnedBytes itself. Only the short
+// delivery suffix follows the marker, regardless of the tool result size.
+finish_metrics() -> void = {
+  if (overflow[0] || written[0]+10 >= 8388608) { overflow[0] = 1; return }
+  let length: i32 = written[0]-delivery_offset[0]-2
+  let bound: i32 = 10
+  let shift: i32 = 0
+  while (length >= bound) { length += 1; shift += 1; bound *= 10 }
+  let pos: i32 = written[0]
+  while (pos > byte_mark[0]+1) { pos -= 1; result[pos+shift] = result[pos] }
+  let end: i32 = written[0]+shift
+  let digits: u8[16] = {0}
+  let size: i32[1] = {0}
+  ic_buf_i64(digits,size,16,length)
+  for i in 0..size[0] { result[byte_mark[0]+i] = digits[i] }
+  written[0] = end
+}
+rpc_target(id: i32) -> void = {
+  put("{\"file\":"); mcp_file(id)
+  put(",\"paths\":{},\"label\":\"file "); put_escaped(paths[id]); put("\"}")
+}
+rpc_link(from: i32,to: i32) -> void = {
+  put("{\"schemaVersion\":1,\"edgeKind\":\"IMPORTS\",\"fromPath\":"); quoted(paths[from])
+  put(",\"toPath\":"); quoted(paths[to])
+  put(",\"source\":\"instacalc\",\"confidence\":\"derived\"}")
+}
+// Reserve the first places for the target and its tests. Select from the
+// whole traversal before applying the response limit. Keep the breadth-first
+// order for short lists. When collapsing consumers, prefer nearby files
+// that have importers of their own.
+@static let priority_count: i32[1] = {0}
+impact_priority(found: i32,limit: i32) -> i32 = {
+  let change: str = opt("--change-type","unknown")
+  let style: i32 = same(change,"style")
+  let broad: i32 = same(change,"api") || same(change,"delete") || same(change,"rename")
+  let breadth: i32 = style ? 7 : broad ? 23 : 13
+  if (limit < breadth) { breadth = limit }
+  let tests: i32 = 0
+  let chosen: u8[65536] = {0}
+  for j in 1..found {
+    if (tests >= breadth || tests >= (style ? 3 : 6)) { break }
+    let id: i32 = queue[j]
+    if (is_test(paths[id])) { ranked[tests] = id; tests += 1 }
+  }
+  let count: i32 = tests
+  if (tests < breadth) {
+    for j in 1..found {
+      let id: i32 = queue[j]
+      if (is_test(paths[id])) { continue }
+      let pos: i32 = count
+      if (breadth == limit && count == breadth) { break }
+      while (breadth < limit && pos > tests) {
+        let prev: i32 = ranked[pos-1]
+        if (visited[prev] < visited[id] || (visited[prev] == visited[id] && degree[prev] >= degree[id])) { break }
+        if (pos < breadth) { ranked[pos] = ranked[pos-1] }
+        pos -= 1
+      }
+      if (pos < breadth) {
+        ranked[pos] = id
+        if (count < breadth) { count += 1 }
+      }
+    }
+  }
+  priority_count[0] = count
+  for i in 0..count { chosen[ranked[i]] = 1 }
+  for j in 1..found {
+    if (count >= limit) { break }
+    if (chosen[queue[j]] == 0) { ranked[count] = queue[j]; count += 1 }
+  }
+  count
+}
+rpc_impact(origin: i32,count: i32) -> void = {
+  let saved: i32 = used[0]
+  if (facts_live[0]) { ic_copy_at(saved_strings,0,ic_str_view(decoded,saved)); impact_slice() }
+  let offsets: i32[1002] = {0}
+  let tiers: i32[1001] = {0}
+  if (count > 1000) { overflow[0] = 1; return }
+  // Serialize each file once, then reuse
+  // slices of the completed array for the tiers and reading order.
+  put(",\"affectedFiles\":[")
+  let start: i32 = written[0]
+  let split: i32 = start
+  for j in 0..count+1 {
+    let id: i32 = origin
+    if (j) { id = ranked[j-1]; put(",") }
+    offsets[j] = written[0]
+    put("{\"file\":"); if (response_format[0] == 2) { compact_file(id,0) } else { mcp_file(id) }
+    put(",\"depth\":"); num(visited[id])
+    put(",\"reasons\":[")
+    if (j == 0) { quoted("target") }
+    else if (facts_live[0]) { tiers[j] = impact_reasons(id,-1) }
+    else { tiers[j] = 1; quoted("import path to target") }
+    put("],\"confidence\":"); quoted(tiers[j] == 0 ? "authoritative" : tiers[j] == 1 ? "derived" : "heuristic")
+    if (facts_live[0]) { impact_ids(id) }
+    put("}")
+    if (j == priority_count[0]) { split = written[0] }
+  }
+  if (facts_live[0]) { ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved }
+  if (overflow[0]) { return }
+  let end: i32 = written[0]
+  offsets[count+1] = end+1
+  let rows: str = output()
+  put("],\"evidenceTiers\":{")
+  for tier in 0..3 {
+    if (tier) { put(",") }
+    quoted(tier == 0 ? "authoritative" : tier == 1 ? "derived" : "heuristic"); put(":[")
+    let prev: i32 = 0
+    for j in 0..count+1 {
+      if (tiers[j] != tier) { continue }
+      if (prev) { put(",") }
+      put(part(rows,offsets[j],offsets[j+1]-1)); prev = 1
+    }
+    put("]")
+  }
+  put("},\"fanout\":{\"summary\":\"")
+  if (facts_live[0] && count == match_count[0] && (graph_source[0] == 1 || same(opt("--change-type","unknown"),"unknown"))) {
+    let change: str = opt("--change-type","unknown")
+    put("Fanout: "); num(count+1); put(" affected files. ")
+    if (same(change,"style")) { put("Style-mode collapses repeated consumers. Inspect public API consumers when styling changes the component contract.") }
+    else if (same(change,"api") || same(change,"rename") || same(change,"delete")) {
+      put(change); put("-mode keeps broader importer/test coverage because public contracts may break.")
+    } else { put("Balanced mode shows target, tests, high-risk consumers, and collapses lower-risk repetition.") }
+  } else {
+    num(match_count[0]+1); put(" affected files. Read "); num(priority_count[0]+1); put(" first.")
+    if (count < match_count[0]) { put(" "); num(match_count[0]-count); put(" omitted by limit.") }
+  }
+  put("\",\"readFirst\":["); put(part(rows,start,split))
+  put("],\"collapsed\":[")
+  if (split < end) { put(part(rows,split+1,end)) }
+  put("]},\"edgeEvidence\":[")
+  if (facts_live[0]) { fact_edges(8,origin,"",120,1); put("]"); return }
+  for j in 0..count {
+    if (j) { put(",") }
+    let id: i32 = ranked[j]
+    rpc_link(id,parent[id])
+  }
+  put("]")
+}
+rpc_graph(mode: i32,origin: i32,goal: i32,count: i32,depth: i32) -> void = {
+  if (mode == 10) {
+    put(",\"from\":"); rpc_target(origin); put(",\"to\":"); rpc_target(goal)
+    put(",\"path\":[")
+    for j in 1..count {
+      if (j > 1) { put(",") }
+      if (facts_live[0] == 0 || fact_link(ranked[j-1],ranked[j]) == 0) { rpc_link(ranked[j-1],ranked[j]) }
+    }
+    put("]")
+  }
+  if (mode == 11) {
+    // Radius and evidence must describe the same semantic neighborhood.
+    let touched: u8[65536] = {0}
+    let total: i32 = 0
+    if (ic_str_len(decl_kind[0])) { touched[origin] = 1; total = 1 }
+    for k in 1..ev_n[0]+1 {
+      if (touched[ev_from[k]] == 0) { touched[ev_from[k]] = 1; total += 1 }
+      if (touched[ev_to[k]] == 0) { touched[ev_to[k]] = 1; total += 1 }
+    }
+    put(",\"impactRadius\":{\"depth\":"); num(depth)
+    put(",\"fileCount\":"); num(total)
+    put(",\"files\":[")
+    let emitted: i32 = 0
+    for i in 0..file_count[0] {
+      if (emitted == 60) { break }
+      if (touched[i]) {
+        if (emitted) { put(",") }
+        quoted(paths[i]); emitted += 1
+      }
+    }
+    put("],\"edgeCount\":"); num(neighborhood_count[0]); put("}")
+  }
+  if (mode == 8) { rpc_impact(origin,count) }
+}
+// Retrieval exposes a sorted, deduplicated vocabulary. Literal source
+// matching still uses the unmodified request and includes stop words.
+retrieval_term(term: str) -> i32 = {
+  let n: i32 = ic_str_len(term)
+  if (n < 2) { return 0 }
+  if (n > 7) { return 1 }
+  let buf: u8[10] = {0}
+  buf[0] = 124; ic_copy_at(buf,1,term); buf[n+1] = 124
+  ic_str_indexof("|about|all|an|and|any|are|as|at|be|by|can|code|codex|codexa|does|for|from|get|how|in|into|is|it|make|of|on|or|project|safe|safely|should|system|that|the|this|to|update|use|what|when|where|why|with|work|works|",ic_str_view(buf,n+2)) < 0
+}
+retrieval_terms() -> void = {
+  let order: i32[16] = {0}
+  let n: i32 = 0
+  for i in 0..word_count[0] {
+    if (retrieval_term(word[i]) == 0 || n >= 16) { continue }
+    let j: i32 = 0
+    while (j < n && compare_path(word[order[j]],word[i]) < 0) { j += 1 }
+    if (j < n && same(word[order[j]],word[i])) { continue }
+    let k: i32 = n
+    while (k > j) { order[k] = order[k-1]; k -= 1 }
+    order[j] = i; n += 1
+  }
+  for i in 0..n { if (i) { put(",") }; quoted(word[order[i]]) }
+}
+rpc_retrieval(q: str,count: i32,flags: i32,reuse: i32,focused: i32) -> void = {
+  let tool: str = ic_str_view(tool_bytes,tool_length[0])
+  let fused: i32 = lane_active[0]
+  let compact: i32 = fused && same(tool,"workflow_path") == 0 && same(tool,"search") == 0 && same(tool,"find_context") == 0
+  if (compact) { put(",\"retrieval\":{\"broad\":"); boolean(broad_task()) }
+  else { put(",\"retrieval\":{\"query\":"); quoted(q) }
+  emit_intents(flags)
+  if (compact == 0) { put(",\"terms\":["); retrieval_terms(); put("]") }
+  put(",\"matches\":[")
+  let detail: i32 = response_format[0] == 2
+  let start: i32 = written[0]
+  let decls: i32 = 0
+  let rich: i32 = 0
+  if (fused) {
+    lane_matches(lane_size[0],compact)
+    rich = lane_size[0]
+    for i in 0..count { if (definition[ranked[i]] || task_decl[ranked[i]]) { decls += 1 } }
+  }
+  let fallback: i32 = fused ? 0 : count
+  for j in 0..fallback {
+    if (j) { put(",") }
+    let k: i32 = ranked[j]
+    put("{\"path\":"); quoted(paths[k])
+    put(",\"occurrences\":"); num(hits[k])
+    if (detail && written[0]-start < 49152) {
+      let decl: i32 = definition[k] || task_decl[k]
+      let literal: i32 = hits[k] || anchor_match[k] == 1
+      if (decl) { decls += 1 }
+      put(",\"file\":"); mcp_file(k)
+      if (focused == 0) { put(",\"score\":"); num(i64(points[k])) }
+      put(",\"reasons\":[")
+      quoted(focused ? "explicit focus" : decl ? "declaration found" : literal ? "literal match" : "ranked candidate")
+      put("],\"matchedTerms\":[")
+      let matches: i32 = 0
+      if (focused == 0) {
+        for i in 0..word_count[0] {
+          if (retrieval_term(word[i]) == 0) { continue }
+          if (freq[16*k+i] <= 0 && ic_str_indexof(paths[k],word[i]) < 0) { continue }
+          if (matches) { put(",") }
+          quoted(word[i]); matches += 1
+        }
+      }
+      put("],\"lanes\":{")
+      if (focused) { put("\"focus\":1") }
+      else {
+        put("\"literal\":"); num(hits[k]); put(",\"lexical\":"); num(matches)
+        if (decl) { put(",\"symbol\":1") }
+        if (semantic[0] && affinity[k] > 0.0) { put(",\"semantic\":1") }
+      }
+      put("}")
+      rich += 1
+    }
+    put("}")
+  }
+  put("]")
+  if (compact || fused == 0) { put(",\"matchCount\":"); num(fused ? lane_size[0] : match_count[0]) }
+  if (compact) {
+    put(",\"diagnostics\":[],\"workflows\":[],\"modules\":"); lane_modules(lane_size[0])
+    put(",\"intentConfidence\":")
+    if (reuse) { put(part(output(),anchor_span[2],anchor_span[3])) }
+    else { intent_evidence(flags,count,0,decls) }
+    put("}"); return
+  }
+  put(",\"broad\":"); boolean(broad_task())
+  if (detail && overflow[0] == 0) {
+    put(",\"workflows\":[],\"processGroups\":[],\"modules\":")
+    let group_start: i32 = written[0]
+    if (fused) { lane_modules(rich) } else { packet_groups(rich) }
+    let group_end: i32 = written[0]
+    put(",\"clusterGroups\":")
+    if (fused && reuse == 0) { lane_clusters(rich) }
+    else if (fused) { put(part(output(),cluster_span[0],cluster_span[1])) } else { put(part(output(),group_start,group_end)) }
+    put(",\"anchors\":")
+    if (reuse) { put(part(output(),anchor_span[0],anchor_span[1])) }
+    else if (fused) { lane_path_anchors(rich) }
+    else {
+      put("[")
+      for i in 0..rich {
+        if (i) { put(",") }
+        put("{\"kind\":\"file\",\"path\":"); quoted(paths[ranked[i]])
+        put(",\"label\":"); quoted(paths[ranked[i]]); put("}")
+      }
+      put("]")
+    }
+    put(",\"intentConfidence\":")
+    if (reuse) { put(part(output(),anchor_span[2],anchor_span[3])) }
+    else { intent_evidence(flags,count,skipped[0] || count < match_count[0],decls) }
+    put(",\"diagnostics\":[")
+    if (rich < count) { quoted("Detailed matches exceeded the retrieval budget.") }
+    put("]")
+    if (semantic[0] == 0) { put(",\"semantic\":{\"enabled\":false,\"status\":\"disabled\",\"diagnostics\":[]}") }
+    put(",\"typesafe\":{\"enabled\":false,\"status\":\"disabled\",\"requestAttempted\":false,\"orderChanged\":false}")
+  }
+  put("}")
+}
+
+rpc_worktree(changes: i32) -> void = {
+  checkout_delta[0] = changes
+  rpc_changes[0] = changes >= 0
+  put(",\"worktree\":{\"knownClean\":"); boolean(changes == 0)
+  put(",\"degraded\":"); boolean(changes < 0)
+  if (changes >= 0) { put(",\"dirtyFileCount\":"); num(changes) }
+  let name: str = ic_str_view(tool_bytes,tool_length[0])
+  if (same(name,"proof_card")) {
+    put(",\"unknown\":"); boolean(changes < 0)
+    if (changes == 0) { put(",\"changedFiles\":[]") }
+  } else if (changes == 0) { put(",\"symbolCount\":0") }
+  put(",\"degradedReasons\":[")
+  if (changes < 0) { quoted(changes == -2 ? "Request detailed format for Git status" : "Git status unavailable") }
+  put("]}")
+}
+rpc_focus_files(count: i32,snippets: i32,q: str) -> void = {
+  let tool: str = ic_str_view(tool_bytes,tool_length[0])
+  let ranked_brief: i32 = response_format[0] == 2 && (same(tool,"task_brief") || same(tool,"context_pack") || (same(tool,"change_plan") && focus_seed[0] >= 0))
+  put(",\"focusFiles\":[")
+  for i in 0..count {
+    if (i) { put(",") }
+    let id: i32 = ranked[i]
+    if (ranked_brief) {
+      put("{\"file\":"); compact_file(id,0)
+      if (focus_seed[0] >= 0) { focus_match(i,id,q); continue }
+      put(",\"reasons\":["); quoted(role[id] == 1 ? "natural task target" : definition[id] ? "declaration found" : hits[id] ? "literal match" : "graph impact")
+      if (ic_str_len(q)) { put(","); quoted("matched requested context") }
+      put("],\"rank\":"); rank_number(points[id]); put(",\"tier\":")
+      quoted((role[id] == 1 || definition[id] || hits[id]) ? "authoritative" : "derived"); put("}")
+    } else if (response_format[0] == 2 && ic_str_len(q) == 0) { compact_file(id,0) }
+    else { mcp_file(id) }
+  }
+  put("],\"nextReads\":"); mcp_paths(-1,count)
+  put(",\"snippets\":[")
+  let emitted: i32 = 0
+  if (snippets) {
+    let detailed: i32 = response_format[0] == 2
+    for pass in 0..2 {
+      if (pass && detailed == 0) { break }
+      for i in 0..count {
+        let id: i32 = ranked[i]
+        if (line_no[id] == 0 || (detailed && (definition[id] != 0) != pass)) { continue }
+        if (detailed && (emitted >= 10 || written[0] > 400000)) { break }
+        if (emitted) { put(",") }
+        if (detailed) { brief_window(id,q) } else { quoted(snippet[id]) }
+        emitted += 1
+      }
+    }
+  }
+  put("]")
+}
