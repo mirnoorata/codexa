@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.1](https://github.com/mirnoorata/codexa/compare/v0.21.0...v0.21.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ic:** distinguish saved references and ambiguous method signatures ([#151](https://github.com/mirnoorata/codexa/issues/151)) ([59301e1](https://github.com/mirnoorata/codexa/commit/59301e1982786baeebdc931400ecb37946e628fe))
+
 ## [0.21.0](https://github.com/mirnoorata/codexa/compare/v0.20.2...v0.21.0) (2026-12-29)
 
 
