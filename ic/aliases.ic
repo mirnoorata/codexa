@@ -129,7 +129,7 @@ alias_values(id: i32,n: i32,origin: i32,focus: str) -> void = {
 
 // Only a single literal property key can select a namespace export.
 // Resolve const keys through the same lexical binding table as calls.
-@static let literal_key: str[8193] = {""}
+@static let literal_key: str[65537] = {""}
 literal_member(s: str) -> str = {
   let n: i32 = ic_str_len(s)
   if (n < 3 || n > 1026 || (byte_at(s,0) != 34 && byte_at(s,0) != 39) || byte_at(s,n-1) != byte_at(s,0)) { return "" }

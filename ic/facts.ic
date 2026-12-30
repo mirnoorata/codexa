@@ -166,9 +166,9 @@ facts_load() -> i32 = {
   ic_copy_at(facts_digest,0,state()); ic_copy_at(facts_head,0,head_oid())
   let n: i32 = ic_read_beneath(repo(),".codex/codebase/facts.ndjson",facts_bytes,134217729)
   graph_source[0] = 1
-  facts_decode(n)
+  facts_decode(n,0)
 }
-facts_decode(n: i32) -> i32 = {
+facts_decode(n: i32,calls_only: i32) -> i32 = {
   if (n <= 0 || n > 134217728 || facts_bytes[n-1] != 10) { return 1 }
   let body: str = ic_str_view(facts_bytes,n)
   let snapshot: str = ""
@@ -177,6 +177,13 @@ facts_decode(n: i32) -> i32 = {
   while (pos < n) {
     let end: i32 = pos+ic_byte_index(part(body,pos,n),10,0)
     if (end <= pos || end-pos >= 65536 || ic_byte_index(part(body,pos,end),13,0) >= 0) { return 1 }
+    // A one-shot CLI query has already verified the entire native checksum.
+    // Skip redundant usage rows and non-call edges before JSON decoding.
+    // Keep every file and symbol for identity and ambiguity checks.
+    if (calls_only && pos && (ic_starts_lit(facts_bytes,pos,end,"{\"type\":\"UsageSite\",") ||
+        (ic_starts_lit(facts_bytes,pos,end,"{\"type\":\"GraphEdge\",") && ic_str_indexof(part(body,pos,end),"\"edgeKind\":\"CALLS\"") < 0))) {
+      pos = end+1; continue
+    }
     let doc: i32 = store_doc(part(body,pos,end))
     if (doc == 0) { return 1 }
     if (pos == 0) {

@@ -358,14 +358,21 @@ function skip(){const inc2 = (n) => n+2; return forward(...values,inc2)}
         self.query("index", "--graph")
         graph = self.root / ".codex/cache/codexa-ic/@graph.ndjson"
         original = graph.read_bytes()
-        self.add_file("big.ic", "".join(f"b{i}(a: i32) -> i32 = b{max(i-1, 0)}(a)+{i}\n"
-                                        for i in range(28000)))
-        proc = subprocess.run([self.binary, "index", ".", "--graph"], cwd=self.root,
-                              env=self.env, text=True, capture_output=True, timeout=5)
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("big.ic", proc.stderr)
-        self.assertIn("65536 tokens", proc.stderr)
-        self.assertEqual(graph.read_bytes(), original)
+        for name, content, reason in [
+            ("big.ic", ";" * 524288 + " /* trailing comment */ ;", "524288 tokens"),
+            ("big.ts", ";" * 65537, "65536 tokens"),
+            ("big.ic", " " * 4194305, "4 MiB"),
+            ("big.ic", "foo\0bar", "NUL"),
+        ]:
+            with self.subTest(name=name, reason=reason):
+                self.add_file(name, content)
+                proc = subprocess.run([self.binary, "index", ".", "--graph"], cwd=self.root,
+                                      env=self.env, text=True, capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(name, proc.stderr)
+                self.assertIn(reason, proc.stderr)
+                self.assertEqual(graph.read_bytes(), original)
+                (self.root / name).unlink()
 
     def test_semantic_graph(self):
         self.add_file("src/main.ts", '''import { getToken as read } from "./token";
@@ -1770,6 +1777,8 @@ for row in reversed(batch):
         self.git("init", "-q")
         self.add_file(".gitignore", "*\n")
         self.git("add", "-f", ".gitignore", "src/token.ts")
+        self.git("config", "core.ignorecase", "true")
+        self.add_file("src/TOKEN.ts", "export const getToken = 0")
         self.assertEqual(self.query("index")["files"], 1)
         self.assertEqual(self.paths("search", "--query", "getToken"), ["src/token.ts"])
         # Descend into src only for tracked files, even if the ignore

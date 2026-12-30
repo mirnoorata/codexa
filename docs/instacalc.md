@@ -402,6 +402,11 @@ and pattern offsets count UTF-16 units. Lines are one-based.
 
 One call can also be a reference. Use `callers` and `callees` with `--json`
 to see typed edges alongside file traversal. File traversal follows imports.
+With `--symbol`, both commands report calls within a single file, including
+distinct calls on the same line. JSON ranges distinguish those sites. A
+result limit gives calls priority over supporting references. The CLI
+checks the workspace digest and graph checksum before using saved call
+sites. MCP can pin this graph with `--use-graph`. Rebuild it after edits.
 With a symbol target, callers can also follow named and star re-exports.
 For JavaScript and TypeScript, this includes default exports, multiple
 export names, immutable aliases and simple namespace destructuring.
@@ -424,8 +429,10 @@ Edges are derived from tokens. Public entry point risk is heuristic.
 For compatibility with the original JavaScript index, the symbol range
 fields startByte and endByte count UTF-16 code units. The end is exclusive.
 Line numbers start at one. Search byteColumn still counts UTF-8 bytes.
-The analysis pass keeps up to 65,536 tokens per file, 8,192 bindings,
-128 related file visits and 512 evidence rows. Check semanticAnalysis.truncated
+For call analysis and graph indexing, each IC file can have up to 524,288
+tokens and 65,536 bindings. Other languages retain the per-file limits of
+65,536 tokens and 8,192 bindings. Queries can visit 128 related files and
+keep 512 evidence rows. Check semanticAnalysis.truncated
 before relying on a negative result. A complete scan can still miss computed
 members, custom loaders, cyclic re-exports and type-dependent calls.
 Compiler information takes precedence for indexed SCIP targets.
@@ -1032,13 +1039,16 @@ For a method with several possible owners, use its qualified name.
 For example, in a checkout containing a class named Client, run
 
     codexa-ic explain . --symbol Client.send --json
+    codexa-ic callers . --symbol Client.send
+    codexa-ic callees . --symbol Client.send
 
 The equivalent MCP request uses `symbol_context` with `symbol` set to
 `Client.send` and `responseFormat` set to `detailed`. Check `callers` and
-`references` before changing a signature. A qualified CLI lookup builds
-the graph in memory. For repeated queries on a large checkout, use the
-pinned MCP graph. Rebuild older IC graphs with `index . --graph` before
-starting the server. The current graph format is version 2.
+`references` before changing a signature. Qualified CLI lookups can
+build the graph in memory. For repeated calls, run `index . --graph`
+first. On a large checkout, pin the graph with MCP to reuse it between
+requests. Rebuild older IC graphs before starting the server. The current
+graph format is version 2.
 
 The resolver tracks nested declarations, parameter types, constructor calls,
 explicit factory return types, and selected object, collection and callback
@@ -1141,7 +1151,9 @@ can build an in-memory graph for up to 128 files totaling 2 MiB.
 Keep graph inputs within the retained source limit of 32 MiB. The writer
 accepts up to 65,536 declarations, 262,144 records and 128 MiB of output.
 The name and ID pool holds 8 MiB. A rejected scan or parse leaves the
-previous graph in place.
+previous graph in place. Check stderr for the source path and the limit
+that stopped publication. The ordinary index counts skipped reads separately
+from graph analysis limits.
 
 To consult a trusted original Codexa graph in a clean Git checkout, run
 
@@ -1332,7 +1344,10 @@ file. It never relies on file length or modification time alone.
 The walker skips symlinks, most dot files, generated directories and common
 dependency directories. Nested ignore files support literal components,
 `*`, `?`, `**` directory segments, negation, anchored paths and directory
-suffixes. Tracking state and full Git ignore syntax can differ from Git.
+suffixes. At a Git checkout root, an exact path in the Git index overrides
+these ignore patterns. Inside an ignored directory the walker follows only
+tracked paths. The symlink, generated file and dependency exclusions still
+apply. The walker supports a subset of Git ignore syntax.
 Inspect the inventory before giving a client access.
 
 The 40 original command names and 23 tool names cover local workflows.

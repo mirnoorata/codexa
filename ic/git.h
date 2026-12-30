@@ -37,6 +37,10 @@ static int32_t ic_source_index(IcStr root) {
   source_index=NULL;
   if (ic_open_git(root)) return 0;
   if (git_repository_index(&source_index,local_repo)) return -1;
+  // A case-folded lookup can accept a different ignored sibling on disk.
+  int caps=git_index_caps(source_index);
+  if ((caps & GIT_INDEX_CAPABILITY_IGNORE_CASE) &&
+      git_index_set_caps(source_index,caps & ~GIT_INDEX_CAPABILITY_IGNORE_CASE)) return -1;
   return 1;
 }
 static int32_t ic_tracked_path(IcStr path,int32_t directory) {

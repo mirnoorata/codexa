@@ -1,10 +1,12 @@
 // Request-local token and binding tables. Slices count bytes. Public ranges use UTF-16 indices like the original parser. Names
 // in the tables borrow source, so only copy evidence that survives this file.
-@static let sx: str[65552] = {""}
-@static let sa, sb, sl, interpolation, unit_start, unit_end, pair_at, outer_scope, caller_at, ignore_at, param_number: i32[65552] = {0}
-@static let binding_head: i32[4096] = {0}
-@static let binding_next, binding_to, binding_start, binding_end, function_args: i32[8193] = {0}
-@static let bound_as, bound_name: str[8193] = {""}
+@static let sx: str[524304] = {""}
+@static let sa, sb, sl, interpolation, unit_start, unit_end, pair_at, outer_scope, caller_at, ignore_at, param_number: i32[524304] = {0}
+@static let binding_used: i32[65537] = {0}
+@static let binding_head: i32[65536] = {0}
+@static let binding_limit: i32[1] = {8192}
+@static let binding_next, binding_to, binding_start, binding_end, function_args: i32[65537] = {0}
+@static let bound_as, bound_name: str[65537] = {""}
 @static let bind_n, incomplete, sem_steps, self_edges, ev_n, names_used, overloads: i32[1] = {0}
 @static let seen_usage, resolved_until: i32[65536] = {0}
 @static let ev_from, ev_to, ev_lo, ev_hi, ev_line, ev_last: i32[513] = {0}
@@ -42,10 +44,11 @@ sem_record(id: i32,to: i32,kind: str,lo: i32,hi: i32,line: i32,last: i32,caller:
   ev_lo[k] = lo; ev_hi[k] = hi; ev_line[k] = line; ev_last[k] = last
   ev_caller[k] = sem_copy(caller); ev_target[k] = sem_copy(name)
 }
-sem_tokens(n: i32,py: i32) -> i32 = { sem_lex(n,py,0) }
+sem_tokens(n: i32,py: i32) -> i32 = { sem_lex(n,py,0,0) }
 // Inventory checks share the full lexer's literal and delimiter rules.
 // They need only the stack of unmatched openers and the token budget.
-sem_lex(n: i32,py: i32,check: i32) -> i32 = {
+sem_lex(n: i32,py: i32,check: i32,ic: i32) -> i32 = {
+  let limit: i32 = ic ? 524288 : 65536
   let text: str = ic_str_view(source,n)
   let i: i32 = 0
   let k: i32 = 4
@@ -107,9 +110,9 @@ sem_lex(n: i32,py: i32,check: i32) -> i32 = {
     }
     // Slots 0..3 are lookbehind guards. Count only emitted tokens,
     // so trailing whitespace and comments do not trip the limit.
-    if (k >= 65540) {
+    if (k >= limit+4) {
       incomplete[0] = 1
-      if (graph_phase[0]) { graph_fail("exceeded the limit of 65536 tokens per file") }
+      if (graph_phase[0]) { graph_fail(ic ? "exceeded the limit of 524288 tokens per IC file" : "exceeded the limit of 65536 tokens per file") }
       break
     }
     let opener: i32 = c == '(' || c == '{' || c == '['
@@ -117,7 +120,8 @@ sem_lex(n: i32,py: i32,check: i32) -> i32 = {
       unit_end[k] = i-extra
       sa[k] = start; sb[k] = i; sx[k] = fragment ? "`" : part(text,start,i)
       if (graph_phase[0]) { callback_at[k] = 0; member_owner[k] = 0; member_class[k] = 0; member_receiver[k] = 0; member_caller[k] = 0; heritage[k] = 0 }
-      initializer[k] = 0; alias_slot[k] = 0; outer_scope[k] = scope; pair_at[k] = 0; ignore_at[k] = 0; caller_at[k] = 0; param_number[k] = 0
+      if (ic == 0) { initializer[k] = 0; alias_slot[k] = 0 }
+      outer_scope[k] = scope; pair_at[k] = 0; ignore_at[k] = 0; caller_at[k] = 0; param_number[k] = 0
     }
     if (opener) {
       sa[k] = start; interpolation[k] = expression; outer_scope[k] = scope; scope = k
@@ -172,7 +176,9 @@ sem_arrow_end(body: i32,n: i32) -> i32 = {
   let j: i32 = body
   while (j < n && sem_steps[0] < 1000000) {
     if (same(sx[j],";") || same(sx[j],",") || (pair_at[j] && pair_at[j] < j)) { break }
-    if (j > body && sl[j] > sl[j-1] && sem_word(sx[j]) && sem_word(sx[j-1])) { break }
+    // A fresh statement after a complete call cannot belong to this
+    // expression. Keep operator continuations such as "in" and "as".
+    if (j > body && sl[j] > sl[j-1] && alias_end(j,n) && (sem_word(sx[j-1]) || pair_at[j-1])) { break }
     if (pair_at[j] > j) { j = pair_at[j] }
     j += 1; sem_steps[0] += 1
   }
@@ -201,19 +207,26 @@ sem_word(s: str) -> i32 = {
   let c: i32 = byte_at(s,0)
   c == '$' || (ident(c) && (c < '0' || c > '9'))
 }
-sem_slot(s: str) -> i32 = {
+sem_slot(s: str) -> i32 = { sem_hash(s)%4096 }
+sem_hash(s: str) -> i32 = {
   let h: i32 = 0
-  for i in 0..ic_str_len(s) { h = (h*31+byte_at(s,i))%4096 }
+  for i in 0..ic_str_len(s) { h = (h*31+byte_at(s,i))%65536 }
   h
 }
+reset_bindings(ic: i32) -> void = {
+  // Clear only buckets touched by the last file, even across languages.
+  for i in 1..bind_n[0]+1 { binding_head[binding_used[i]] = 0 }
+  bind_n[0] = 0
+  binding_limit[0] = ic ? 65536 : 8192
+}
 sem_bind(local: str,name: str,to: i32,start: i32,end: i32) -> void = {
-  if (bind_n[0] >= 8192) {
+  if (bind_n[0] >= binding_limit[0]) {
     incomplete[0] = 1
-    if (graph_phase[0]) { graph_fail("exceeded the limit of 8192 bindings per file") }
+    if (graph_phase[0]) { graph_fail(binding_limit[0] == 65536 ? "exceeded the limit of 65536 bindings per IC file" : "exceeded the limit of 8192 bindings per file") }
     return
   }
   if (sem_word(local) == 0) { return }
-  let h: i32 = sem_slot(local)
+  let h: i32 = sem_hash(local)
   bind_n[0] += 1
   let b: i32 = bind_n[0]
   property_type[b] = 0; callback_symbol[b] = 0; callback_token[b] = 0; callback_pattern[b] = 0; callback_object[b] = 0
@@ -221,12 +234,13 @@ sem_bind(local: str,name: str,to: i32,start: i32,end: i32) -> void = {
   literal_key[b] = ""; graph_type_binding[b] = 0
   boxed_type[b] = 0; boxed_ref[b] = 0
   react_current[b] = 0; receiver_result[b] = 0; reassigned[b] = 0; receiver_object[b] = 0
+  binding_used[b] = h
   binding_next[b] = binding_head[h]; binding_head[h] = b
   bound_as[b] = local; bound_name[b] = name; binding_to[b] = to
   binding_start[b] = start; binding_end[b] = end; function_args[b] = 0
 }
 sem_lookup(i: i32) -> i32 = {
-  let b: i32 = binding_head[sem_slot(sx[i])]
+  let b: i32 = binding_head[sem_hash(sx[i])]
   // The nearest lexical scope wins even when an outer declaration or
   // namespace destructuring was processed later in the binding pass.
   let best: i32 = 0
@@ -484,18 +498,17 @@ sem_declarations(id: i32,n: i32,py: i32,ic: i32,focus: str) -> void = {
       }
       if (obj && same(prev,"const") && pair_at[obj] && alias_end(pair_at[obj]+1,n)) { callback_object[bind_n[0]] = obj }
     }
-    if (same(prev,"const") && bind_n[0] < 8192) { alias_slot[i] = bind_n[0] }
+    if (ic == 0 && same(prev,"const") && bind_n[0] < 8192) { alias_slot[i] = bind_n[0] }
     if (arrow) {
       caller_at[arrow] = i
       // A default initializer runs on invocation, in the arrow's scope.
       if (graph_phase[0] == 2 && same(sx[arrow-3],")") && pair_at[arrow-3] > i) { caller_at[pair_at[arrow-3]] = i }
+      let end: i32 = sem_arrow_end(arrow,n)
       if (same(sx[arrow],"{") == 0) {
-        let stop: i32 = sem_arrow_end(arrow,n)
-        for j in arrow..stop+1 { caller_at[j] = i }
+        for j in arrow..end+1 { caller_at[j] = i }
       }
-      if (risk_collect[0] && scope == 0) { ecma_risk(id,i,i,sem_arrow_end(arrow,n)) }
+      if (risk_collect[0] && scope == 0) { ecma_risk(id,i,i,end) }
       if (graph_phase[0] == 1 || (packet_map[0] == 2 && scope == 0) || same(sx[i],focus)) {
-        let end: i32 = sem_arrow_end(arrow,n)
         ev_lo[0] = unit_start[i]; ev_hi[0] = unit_end[end]; ev_line[0] = sl[i]; ev_last[0] = sl[end]
         decl_kind[0] = "function"; default_call[0] = 0; direct_declaration[0] = 0
         exported_decl[0] = same(sx[i-2],"export")
@@ -617,9 +630,15 @@ sem_declarations(id: i32,n: i32,py: i32,ic: i32,focus: str) -> void = {
         }
         if (same(sx[j],",")) { ordinal += 1; continue }
         if (j == open+1 || same(sx[j-1],",")) {
-          param_number[j] = ordinal
           ignore_at[j] = 1
-          sem_bind(sx[j],"",-1,j,last+1)
+          if (ic_fn) {
+            // IC parameters shadow names only in their own function. Link
+            // them locally so repeated names never form a file-wide chain.
+            param_number[j] = param_number[i]; param_number[i] = j
+          } else {
+            param_number[j] = ordinal
+            sem_bind(sx[j],"",-1,j,last+1)
+          }
         }
       }
     }
@@ -786,7 +805,7 @@ sem_ic_modules(id: i32) -> void = {
     if (ends(paths[dest],".ic") == 0) { continue }
     let len: i32 = sem_read(dest)
     if (len < 0) { continue }
-    let n: i32 = sem_tokens(len,0)
+    let n: i32 = sem_lex(len,0,0,1)
     for j in 4..n {
       if (outer_scope[j] || same(sx[j+1],"(") == 0 || sem_word(sx[j]) == 0) { continue }
       let end: i32 = pair_at[j+1]
@@ -794,7 +813,7 @@ sem_ic_modules(id: i32) -> void = {
         let existing: i32 = sem_lookup(j)
         let name: str = sem_copy(sx[j])
         if (existing && binding_to[existing] != dest) { binding_to[existing] = -1; incomplete[0] = 1 }
-        else { sem_bind(name,name,dest,4,65540) }
+        else { sem_bind(name,name,dest,4,524292) }
       }
     }
   }
@@ -802,8 +821,8 @@ sem_ic_modules(id: i32) -> void = {
 // A graph callback retains its declaration ID across lexical scopes.
 // Conflicting direct arguments invalidate the inferred target.
 // Keep the invocation's local binding distinct from the supplied implementation.
-@static let callback_at: i32[65552] = {0}
-@static let callback_symbol, callback_token, callback_pattern, callback_object: i32[8193] = {0}
+@static let callback_at: i32[524304] = {0}
+@static let callback_symbol, callback_token, callback_pattern, callback_object: i32[65537] = {0}
 callback_target(id: i32,i: i32,n: i32) -> i32 = {
   let b: i32 = sem_lookup(i)
   if (b == 0 || binding_to[b] != id || same(bound_name[b],sx[i]) == 0 || receiver_decl[b] == 0) { return 0 }
@@ -926,13 +945,12 @@ sem_angle_end(start: i32,n: i32,require_call: i32) -> i32 = {
 sem_file(id: i32,origin: i32,focus: str,outgoing: i32) -> void = {
   let py: i32 = ends(paths[id],".py")
   let ic: i32 = ends(paths[id],".ic")
-  bind_n[0] = 0; objects[0] = 0
-  for i in 0..4096 { binding_head[i] = 0 }
+  reset_bindings(ic); objects[0] = 0
   sem_steps[0] = 0
   if (outgoing && ic && graph_phase[0] != 1) { sem_ic_modules(id) }
   let len: i32 = sem_read(id)
   if (len < 0) { return }
-  let n: i32 = sem_tokens(len,py)
+  let n: i32 = sem_lex(len,py,0,ic)
   if (graph_phase[0] && incomplete[0]) { graph_fail("could not parse balanced delimiters"); return }
   if (graph_phase[0] == 1 && graph_decorated[id]) {
     graph_decorated[id] = 0
@@ -1035,6 +1053,15 @@ sem_file(id: i32,origin: i32,focus: str,outgoing: i32) -> void = {
       continue
     }
     if (b == 0 || binding_to[b] < 0 || same(bound_name[b],"type-namespace")) { continue }
+    if (ic && caller_at[i]) {
+      let param: i32 = param_number[caller_at[i]]
+      while (param && same(sx[param],sx[i]) == 0) {
+        sem_steps[0] += 1
+        if (sem_steps[0] >= 1000000) { incomplete[0] = 1; return }
+        param = param_number[param]
+      }
+      if (param) { continue }
+    }
     if (outgoing && ic_str_len(focus) && same(sx[caller_at[i]],focus) == 0) { continue }
     let dest: i32 = binding_to[b]
     let name: str = bound_name[b]
@@ -1074,6 +1101,7 @@ sem_file(id: i32,origin: i32,focus: str,outgoing: i32) -> void = {
     else if (same(sx[i-1],"extends")) { kind = "EXTENDS" }
     else if (same(sx[i-1],"implements")) { kind = "IMPLEMENTS" }
     else if (same(sx[pos+1],":")) { continue }
+    if (py == 0 && ic == 0 && same(kind,"CALLS") && same(sx[first-1],"new")) { kind = "REFERENCES" }
     sem_event(id,dest,kind,same(kind,"CALLS") ? first : i,last,sx[caller_at[i]],name)
     if (same(kind,"CALLS") && (graph_phase[0] == 0 || dest != id) && (outgoing || ic_str_len(focus) == 0)) {
       sem_event(id,dest,"REFERENCES",i,pos,sx[caller_at[i]],name)
@@ -1187,10 +1215,15 @@ sem_neighborhood(origin: i32,limit: i32) -> void = {
   }
   put("]")
 }
-sem_array(calls: i32,limit: i32) -> void = {
+sem_array(calls: i32,limit: i32,symbol: i32) -> void = {
   put("[")
   let count: i32 = 0
-  for k in 1..ev_n[0]+1 {
+  // Keep calls ahead of supporting references when a symbol query is capped.
+  let prioritize: i32 = symbol && (calls == 0 || calls == 4) && ev_n[0] > limit
+  let rows: i32 = ev_n[0]
+  for j in 1..(prioritize ? 2*rows : rows)+1 {
+    let k: i32 = j > rows ? j-rows : j
+    if (prioritize && same(ev_kind[k],"CALLS") != (j <= rows)) { continue }
     if (calls == 1 && same(ev_kind[k],"CALLS") == 0) { continue }
     if (calls == 2 && same(ev_kind[k],"IMPORTS")) { continue }
     if (calls == 3 && same(ev_kind[k],"IMPORTS") == 0) { continue }
@@ -1223,14 +1256,14 @@ sem_emit(mode: i32,origin: i32,focus: str,limit: i32) -> i32 = {
   if (compiler_target[0] >= 0) { compiler_evidence(limit) }
   if (ic_str_len(decl_kind[0])) { put(",\"symbol\":"); sem_symbol_body(origin,focus) }
   if (mode == 11) {
-    put(",\"callers\":"); sem_array(1,limit)
-    put(",\"references\":"); sem_array(2,limit)
-    put(",\"importers\":"); sem_array(3,limit)
-  } else { put(",\"edges\":"); sem_array(0,limit) }
+    put(",\"callers\":"); sem_array(1,limit,0)
+    put(",\"references\":"); sem_array(2,limit,0)
+    put(",\"importers\":"); sem_array(3,limit,0)
+  } else { put(",\"edges\":"); sem_array(0,limit,ic_str_len(focus)) }
   if (serving[0]) {
     put(",\"edgeEvidence\":")
     if (mode == 11 && facts_live[0] && fact_symbol_evidence(origin,focus,limit)) { }
-    else if (mode == 11) { sem_neighborhood(origin,limit) } else { sem_array(4,limit) }
+    else if (mode == 11) { sem_neighborhood(origin,limit) } else { sem_array(4,limit,ic_str_len(focus)) }
   }
   put(",\"semanticAnalysis\":{\"source\":\"instacalc\",\"offsetEncoding\":\"utf-16\",\"truncated\":"); boolean(incomplete[0]); put("}")
   0

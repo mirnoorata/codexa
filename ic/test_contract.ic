@@ -342,6 +342,54 @@ inference_contract() -> i32 = {
   }
   0
 }
+// Keep the large source out of the repository. Repeated parameter names
+// exercise binding cost as well as the token and declaration boundaries.
+@static let large_source: u8[1200000] = {0}
+large_file(path: str,total: i32,prefix: str) -> i32 = {
+  let buf: u8[4096] = {0}
+  let pos: i32[1] = {0}
+  for i in 0..total {
+    ic_buf_str(large_source,pos,1200000,prefix)
+    ic_buf_i64(large_source,pos,1200000,i64(i))
+    ic_buf_str(large_source,pos,1200000,"(a: i32) -> i32 = ")
+    ic_buf_str(large_source,pos,1200000,prefix)
+    ic_buf_i64(large_source,pos,1200000,i64(i ? i-1 : 0))
+    ic_buf_str(large_source,pos,1200000,"(a)+")
+    ic_buf_i64(large_source,pos,1200000,i64(i))
+    ic_buf_str(large_source,pos,1200000,"\n")
+  }
+  ic_write_file(buf,ic_str_copy(path,buf,4096),large_source,pos[0]) != pos[0]
+}
+large_graph_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/large-graph")
+  add("mkdir"); add(checkout[0])
+  if (run() || large_file(join(checkout[0],"/big.ic"),28000,"b") || large_file(join(checkout[0],"/small.ic"),20,"s")) { return 201 }
+  cli("index"); add("--graph"); add("--json")
+  if (invoke() || contains("\"files\":2,\"symbols\":28020,\"edges\":84060") == 0) { return 202 }
+  cli("callers"); add("--symbol"); add("b27998")
+  if (invoke() || contains("big.ic:28000  b27999 -> b27998") == 0) { return 203 }
+  cli("callees"); add("--symbol"); add("s19")
+  if (invoke() || contains("small.ic:20  s19 -> s18") == 0) { return 204 }
+  0
+}
+symbol_call_contract() -> i32 = {
+  checkout[0] = join(scratch[0],"/symbol-calls")
+  add("mkdir"); add(checkout[0])
+  if (run() || write_text(join(checkout[0],"/m.ts"),"class Local { read(){ return 1 } }\nexport function outer(){ const x = new Local(); return x.read() }")) { return 205 }
+  if (write_text(join(checkout[0],"/m.ic"),"target() -> i32 = 1\nblocked(target: i32) -> i32 = target()\nallowed(a: i32) -> i32 = target()")) { return 206 }
+  if (write_text(join(checkout[0],"/arrow.ts"),"function a(){}\nfunction b(){}\nfunction c(){}\nexport const start = () => a() +\n b()\nc()\n")) { return 211 }
+  cli("index"); add("--graph")
+  if (invoke()) { return 207 }
+  cli("callers"); add("--symbol"); add("target")
+  if (invoke() || contains("blocked ->") || contains("allowed -> target") == 0) { return 208 }
+  cli("callers"); add("--symbol"); add("Local.read")
+  if (invoke() || contains("outer -> Local.read") == 0) { return 209 }
+  cli("callees"); add("--symbol"); add("outer"); add("--limit"); add("1"); add("--json")
+  if (invoke() || contains("\"edgeKind\":\"CALLS\"") == 0 || contains("\"toSymbol\":\"Local.read\"") == 0 || contains("\"truncated\":true") == 0) { return 210 }
+  cli("callees"); add("--symbol"); add("start")
+  if (invoke() || contains("start -> a") == 0 || contains("start -> b") == 0 || contains("start -> c")) { return 212 }
+  0
+}
 graph_contract() -> i32 = {
   checkout[0] = join(scratch[0],"/native-graph")
   add("mkdir"); add(checkout[0])
@@ -1257,6 +1305,10 @@ checks() -> i32 = {
   if (edits) { return edits }
   let inference: i32 = inference_contract()
   if (inference) { return inference }
+  let large: i32 = large_graph_contract()
+  if (large) { return large }
+  let calls: i32 = symbol_call_contract()
+  if (calls) { return calls }
   let graph: i32 = graph_contract()
   if (graph) { return graph }
   let fanout: i32 = impact_contract()

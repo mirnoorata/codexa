@@ -89,7 +89,7 @@ receiver_init(decl: i32,n: i32) -> i32 = {
 // An inferred value carries an optional shared identity as well as its
 // class. Each top-level inference starts with a fresh result.
 @static let flow_ref: i32[1] = {0}
-@static let boxed_type, boxed_ref: i32[8193] = {0}
+@static let boxed_type, boxed_ref: i32[65537] = {0}
 // Evaluate complete expressions only. The end is exclusive, or zero for
 // a statement initializer. Bound both recursion and argument scanning.
 infer_value(id: i32,start: i32,end: i32,n: i32,depth: i32) -> i32 = {

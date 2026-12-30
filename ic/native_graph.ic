@@ -3,7 +3,7 @@
 @static let graph_phase, graph_failed, graph_size, graph_mark, graph_symbols, graph_edges, graph_rows: i32[1] = {0}
 @static let graph_file_id: str[65536] = {""}
 @static let graph_name, graph_symbol_id: str[65537] = {""}
-@static let graph_type_binding: i32[8193] = {0}
+@static let graph_type_binding: i32[65537] = {0}
 @static let graph_type, graph_next, graph_owner, graph_public: i32[65537] = {0}
 @static let graph_tested, graph_head, graph_default: i32[65536] = {0}
 @static let graph_pool: u8[8388608] = {0}
@@ -34,7 +34,7 @@ graph_copy(text: str) -> str = {
   part(ic_str_view(graph_pool,a+n),a,a+n)
 }
 graph_key_part(text: str) -> void = {
-  if (graph_key_n[0]+ic_str_len(text)+2 >= 32768) { graph_failed[0] = 1; return }
+  if (graph_key_n[0]+ic_str_len(text)+2 >= 32768) { graph_fail("exceeded the 32 KiB graph key limit"); return }
   if (graph_key_n[0]) { graph_key[graph_key_n[0]] = 0; graph_key_n[0] += 1 }
   ic_buf_str(graph_key,graph_key_n,32768,text)
 }
@@ -46,7 +46,7 @@ graph_id(kind: str,a: str,b: str,c: str,d: str,offset: i32) -> str = {
   let suffix: i32 = same(kind,"usage") || same(kind,"placeholder-risk")
   if (ic_str_len(d) && suffix == 0) { graph_key_part(d) }
   if (offset >= 0) {
-    if (graph_key_n[0] > 32740) { graph_failed[0] = 1; return "" }
+    if (graph_key_n[0] > 32740) { graph_fail("exceeded the 32 KiB graph key limit"); return "" }
     graph_key_part("")
     ic_buf_i64(graph_key,graph_key_n,32768,offset)
   }
@@ -102,7 +102,7 @@ graph_callback(a: i32,caller: i32) -> void = {
   put(",\"startByte\":"); num(factory ? factory_binding_lo[caller] : unit_start[local])
   put(",\"endByte\":"); num(factory ? factory_binding_hi[caller] : unit_end[local]); put("}}")
 }
-graph_bucket(id: i32,name: str) -> i32 = { (id*257+sem_slot(name))%65536 }
+graph_bucket(id: i32,name: str) -> i32 = { (id*257+sem_hash(name))%65536 }
 graph_lookup(id: i32,name: str,external: i32) -> i32 = {
   if (ic_str_len(name) == 0) { return 0 }
   if (external && same(name,"default")) { return graph_default[id] }
@@ -133,7 +133,7 @@ graph_forward(id: i32,to: i32,a: i32,end: i32) -> void = {
     if (sem_word(sx[j]) == 0 && same(sx[j],"*") == 0) { j += 1; continue }
     let name: str = sx[j]
     if (same(sx[j+1],"as") && j+2 < end) { j += 2 }
-    if (forward_n[0] >= 65536) { graph_failed[0] = 1; return }
+    if (forward_n[0] >= 65536) { graph_fail("exceeded 65536 re-exports"); return }
     forward_n[0] += 1
     let k: i32 = forward_n[0]
     forward_next[k] = forward_head[id]; forward_head[id] = k
@@ -220,7 +220,7 @@ graph_edge(kind: str,from: i32,to: i32,caller: i32,target: str,reason: str,weigh
 @static let graph_reason: u8[16384] = {0}
 graph_phrase(a: str,b: str,c: str,d: str) -> str = {
   let p: i32[1] = {0}
-  if (ic_str_len(a)+ic_str_len(b)+ic_str_len(c)+ic_str_len(d) >= 16384) { graph_failed[0] = 1; return "" }
+  if (ic_str_len(a)+ic_str_len(b)+ic_str_len(c)+ic_str_len(d) >= 16384) { graph_fail("exceeded the 16 KiB graph description limit"); return "" }
   ic_buf_str(graph_reason,p,16384,a); ic_buf_str(graph_reason,p,16384,b)
   ic_buf_str(graph_reason,p,16384,c); ic_buf_str(graph_reason,p,16384,d)
   ic_str_view(graph_reason,p[0])
@@ -600,9 +600,9 @@ graph_publish(json: i32) -> i32 = {
 }
 graph_load() -> i32 = {
   if (scan_state()) { return 1 }
-  graph_read()
+  graph_read(0)
 }
-graph_read() -> i32 = {
+graph_read(calls_only: i32) -> i32 = {
   let n: i32 = ic_area_read(repo(),0,"@graph.ndjson",facts_bytes,134217729)
   if (n < 82 || n > 134217728 || facts_bytes[n-1] != 10) { return 1 }
   let end: i32 = n-2
@@ -612,7 +612,7 @@ graph_read() -> i32 = {
   let footer: str = graph_phrase("{\"checksum\":\"",digest(part(body,0,end+1)),"\"}\n","")
   if (same(footer,part(body,end+1,n)) == 0) { return 1 }
   graph_source[0] = 2
-  facts_decode(end+1)
+  facts_decode(end+1,calls_only)
 }
 graph_available() -> i32 = {
   if (rpc_scanned[0] == 0) { return 0 }
@@ -628,7 +628,7 @@ graph_available() -> i32 = {
   let saved: i32 = used[0]
   ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
   let rc: i32 = graph_build()
-  if (rc == 0) { rc = facts_decode(graph_size[0]) }
+  if (rc == 0) { rc = facts_decode(graph_size[0],0) }
   ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
   if (rc) { facts_files[0] = 0 }
   rc == 0
