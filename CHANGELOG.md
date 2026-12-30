@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.2](https://github.com/mirnoorata/codexa/compare/v0.21.1...v0.21.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ic:** include tracked sources, resolve symbol calls and index large IC files ([#156](https://github.com/mirnoorata/codexa/issues/156)) ([effd777](https://github.com/mirnoorata/codexa/commit/effd77762b163af3889e310e6deae1d996f1e0bd)), closes [#153](https://github.com/mirnoorata/codexa/issues/153) [#154](https://github.com/mirnoorata/codexa/issues/154) [#155](https://github.com/mirnoorata/codexa/issues/155)
+
 ## [0.21.1](https://github.com/mirnoorata/codexa/compare/v0.21.0...v0.21.1) (2026-12-30)
 
 
