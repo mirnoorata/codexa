@@ -393,6 +393,12 @@ run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,sn
   }
   if (saved_calls && inventory && scip == 0 && skipped[0] == 0 && same(ic_str_view(saved_hash,64),state())) {
     if (graph_read(1) == 0) { facts_live[0] = 1 }
+    else if (qualified_request[0]) {
+      // A missing or rejected optional snapshot cannot resolve Owner.method
+      // lexically. Discard any partially decoded rows and use current source.
+      graph_source[0] = 0; facts_files[0] = 0
+      facts_live[0] = graph_available()
+    }
   } else if (inventory && mode >= 3 && mode != 4 && mode != 5 && scip == 0 && graph_available()) {
     facts_live[0] = 1
     for j in 0..fact_pairs[0] {

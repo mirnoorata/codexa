@@ -388,6 +388,14 @@ symbol_call_contract() -> i32 = {
   if (invoke() || contains("\"edgeKind\":\"CALLS\"") == 0 || contains("\"toSymbol\":\"Local.read\"") == 0 || contains("\"truncated\":true") == 0) { return 210 }
   cli("callees"); add("--symbol"); add("start")
   if (invoke() || contains("start -> a") == 0 || contains("start -> b") == 0 || contains("start -> c")) { return 212 }
+  // The source inventory still matches. A broken optional graph must
+  // behave like a missing graph for CLI queries, and fail pinned startup.
+  let graph: str = join(checkout[0],"/.codex/cache/codexa-ic/@graph.ndjson")
+  if (write_text(graph,"{}\n")) { return 213 }
+  cli("callers"); add("--symbol"); add("Local.read")
+  if (invoke() || contains("outer -> Local.read") == 0) { return 214 }
+  cli("serve"); add("--use-graph")
+  if (invoke() == 0) { return 215 }
   0
 }
 graph_contract() -> i32 = {
