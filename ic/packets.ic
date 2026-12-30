@@ -203,10 +203,10 @@ packet_symbols(count: i32,q: str,map: i32,snippets: i32) -> void = {
       bytes += size
       ic_copy_at(source,0,part(ic_str_view(retained,end),end-size,end))
       let py: i32 = ends(paths[id],".py")
-      let n: i32 = sem_tokens(size,py)
-      bind_n[0] = 0; sem_steps[0] = 0; names_used[0] = 0; overloads[0] = 0
-      for k in 0..4096 { binding_head[k] = 0 }
-      sem_declarations(id,n,py,ends(paths[id],".ic"),q)
+      let ic: i32 = ends(paths[id],".ic")
+      let n: i32 = sem_lex(size,py,0,ic)
+      reset_bindings(ic); sem_steps[0] = 0; names_used[0] = 0; overloads[0] = 0
+      sem_declarations(id,n,py,ic,q)
       if (map == 0) {
         packet_uses(id,n,q)
         if (lane_active[0] && graph_source[0] != 1 && snippets && incomplete[0] == 0) { enclosing_calls(-2,id,q,n) }

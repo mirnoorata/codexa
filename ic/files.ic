@@ -3,6 +3,7 @@
 @static let root_path, absolute_path: u8[4096] = {0}
 @static let root_size, path_pos, file_count, folder_count, skipped: i32[1] = {0}
 @static let folders, paths, scratch_names: str[65536] = {""}
+@static let tracked_only: i32[65536] = {0}
 @static let listing: u8[4194304] = {0}
 @static let path_data: u8[16777216] = {0}
 @static let source: u8[4194305] = {0}
@@ -309,6 +310,8 @@ list_sources(ordered: i32) -> i32 = {
   file_count[0] = 0
   folder_count[0] = 1
   folders[0] = ""
+  tracked_only[0] = 0
+  let indexed: i32 = -1
   path_pos[0] = 0
   rule_count[0] = 0
   rule_pos[0] = 0
@@ -318,6 +321,7 @@ list_sources(ordered: i32) -> i32 = {
   while (at < folder_count[0]) {
     if (prompt_deadline[0] && ic_clock_ns() > prompt_deadline[0]) { return -1 }
     let base: str = folders[at]
+    let restricted: i32 = tracked_only[at]
     let plen: i32 = full_path(base)
     if (plen < 1 || plen >= 3800) { return -1 }
     let n: i32 = ic_list_entries(ic_str_view(absolute_path,plen),listing,4194304)
@@ -336,7 +340,7 @@ list_sources(ordered: i32) -> i32 = {
     }
     let view: str = ic_str_view(listing,n)
     let k: i32 = 0
-    while (k+11 < n) {
+    while (restricted == 0 && k+11 < n) {
       let offset_dot: i32 = ic_byte_index(part(view,k,n),46,0)
       if (offset_dot < 0) { break }
       k += offset_dot
@@ -381,9 +385,16 @@ list_sources(ordered: i32) -> i32 = {
       }
       ic_buf_str(path_data,path_pos,16777216,name)
       let path: str = part(ic_str_view(path_data,path_pos[0]),start,path_pos[0])
-      if (ignored(path,name,dir)) { path_pos[0] = start; continue }
+      // An ignored directory may contain tracked descendants. Enter only
+      // their prefixes, without admitting ignored siblings or negations.
+      let excluded: i32 = restricted || ignored(path,name,dir)
+      if (excluded) {
+        if (indexed < 0) { indexed = ic_source_index(repo()); if (indexed < 0) { return -1 } }
+        if (indexed == 0 || ic_tracked_path(path,dir) == 0) { path_pos[0] = start; continue }
+      }
       if (dir) {
         if (folder_count[0] == 65536) { return -1 }
+        tracked_only[folder_count[0]] = excluded
         folders[folder_count[0]] = path
         folder_count[0] += 1
       } else {

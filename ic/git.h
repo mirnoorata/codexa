@@ -2,8 +2,10 @@
 // IC-owned buffers before releasing objects. No shell or credential helpers.
 #include <git2.h>
 static git_repository *local_repo;
+static git_index *source_index;
 static int git_started;
 static void close_git(void) {
+  git_index_free(source_index);
   git_repository_free(local_repo);
   git_libgit2_shutdown();
 }
@@ -27,6 +29,27 @@ static int32_t ic_open_git(IcStr path) {
   git_repository_free(local_repo);
   local_repo=NULL;
   return git_repository_open_ext(&local_repo,p,GIT_REPOSITORY_OPEN_NO_SEARCH,NULL);
+}
+// Open once on the first ignored path in each discovery pass. A long-lived
+// server must see staging changes even when no file contents changed.
+static int32_t ic_source_index(IcStr root) {
+  git_index_free(source_index);
+  source_index=NULL;
+  if (ic_open_git(root)) return 0;
+  if (git_repository_index(&source_index,local_repo)) return -1;
+  // A case-folded lookup can accept a different ignored sibling on disk.
+  int caps=git_index_caps(source_index);
+  if ((caps & GIT_INDEX_CAPABILITY_IGNORE_CASE) &&
+      git_index_set_caps(source_index,caps & ~GIT_INDEX_CAPABILITY_IGNORE_CASE)) return -1;
+  return 1;
+}
+static int32_t ic_tracked_path(IcStr path,int32_t directory) {
+  char p[4097];
+  if (!source_index || host_path(path,p,sizeof p-1)) return 0;
+  if (!directory) return git_index_find(NULL,source_index,p)==0;
+  p[path.len]='/';
+  p[path.len+1]=0;
+  return git_index_find_prefix(NULL,source_index,p)==0;
 }
 static int32_t ic_git_ref(IcStr rev,uint8_t *dst) {
   char ref[4096];

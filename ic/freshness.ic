@@ -10,7 +10,7 @@ inventory_parse(id: i32,n: i32) -> void = {
   if (py == 0 && ends(path,".ic") == 0 && (brief_language(path) & 1) == 0) { return }
   let previous: i32 = incomplete[0]
   incomplete[0] = 0
-  sem_lex(n,py,1)
+  sem_lex(n,py,1,ends(path,".ic"))
   parse_files[0] += 1
   if (incomplete[0]) { parse_errors[0] += 1 }
   incomplete[0] = previous

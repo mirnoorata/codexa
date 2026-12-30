@@ -2,7 +2,7 @@
 // ring overwrite and bounds allocation across long-running 0.1.2 servers.
 // Accept only the known static table, address, load and store forms.
 // This pass runs on our private compilation unit, never the installed SDK.
-@static let unit_bytes: u8[50331648] = {0}
+@static let unit_bytes: u8[67108864] = {0}
 @static let lowered: u8[25165824] = {0}
 @static let emitted, table_n, pending_slots, rewritten: i32[1] = {0}
 @static let tables: str[160] = {""}
@@ -90,8 +90,8 @@ lower_line(s: str) -> i32 = {
 stabilize(unit: str) -> i32 = {
   let path: u8[4096] = {0}
   let len: i32 = ic_str_copy(unit,path,4096)
-  let n: i32 = ic_read_file(path,len,unit_bytes,50331648)
-  if (n < 1 || n >= 50331648) { ic_eprint_s("Expected a nonempty IC translation unit below 48 MiB.\n"); return 1 }
+  let n: i32 = ic_read_file(path,len,unit_bytes,67108864)
+  if (n < 1 || n >= 67108864) { ic_eprint_s("Expected a nonempty IC translation unit below 64 MiB.\n"); return 1 }
   let text: str = ic_str_view(unit_bytes,n)
   if (ic_str_indexof(text,"static IC_TLS _S b[4096]") < 0 && ic_str_indexof(text,"static IC_TLS _S b0[4096]") < 0) {
     ic_eprint_s("Unrecognized ic2 string storage. Check the SDK version before building.\n")

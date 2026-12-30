@@ -297,6 +297,83 @@ function skip(){const inc2 = (n) => n+2; return forward(...values,inc2)}
         self.assertEqual([c["fromSymbol"] for c in ctx["callers"]], ["forward"])
         self.assertEqual(self.query("explain", "--symbol", "inc2")["callers"], [])
 
+    def test_symbol_calls_in_one_file(self):
+        self.add_file("m.ts", "export function helperTs(a: number) { return a + 1; }\n"
+                              "export function callerTs(a: number) { return helperTs(a); }\n")
+        self.add_file("one.ic", "helper(a: i32) -> i32 = a+1\n"
+                                "caller(a: i32) -> i32 = helper(a)+helper(2)\n"
+                                "entry() -> i32 = caller(1)\n")
+        self.query("index", "--graph")
+        graph = self.root / ".codex/cache/codexa-ic/@graph.ndjson"
+        records = [json.loads(line) for line in graph.read_text().splitlines()]
+        caller = next(r["id"] for r in records if r.get("type") == "Symbol" and r["name"] == "caller")
+        self.assertEqual(sum(r.get("edgeKind") == "CALLS" and r.get("fromSymbolId") == caller
+                             for r in records), 2)
+        for command, symbol, path, count in [
+            ("callers", "helperTs", "m.ts", 1), ("callees", "callerTs", "m.ts", 1),
+            ("callers", "helper", "one.ic", 2), ("callees", "caller", "one.ic", 2),
+        ]:
+            text = self.run_cli(command, ".", "--symbol", symbol)
+            self.assertNotIn("No matches", text)
+            calls = [line for line in text.splitlines() if line.startswith("CALLS")]
+            self.assertEqual(len(calls), count)
+            self.assertTrue(all(path + ":2" in line for line in calls))
+            edges = self.query(command, "--symbol", symbol)["edges"]
+            self.assertEqual(sum(e["edgeKind"] == "CALLS" for e in edges), count)
+        self.assertEqual(self.run_cli("callers", ".", "--symbol", "helper", "--limit", "1").count("CALLS"), 1)
+        with self.rpc_session("--use-graph") as rpc:
+            for cmd, name in [("callers", "helper"), ("callees", "caller")]:
+                reply = rpc("tools/call", name=cmd, arguments=dict(symbol=name))["result"]
+                text = reply["content"][0]["text"]
+                self.assertNotIn("No matches", text)
+                self.assertEqual(text.count("CALLS"), 2)
+                calls = [e for e in reply["structuredContent"]["data"]["edges"] if e["edgeKind"] == "CALLS"]
+                self.assertEqual([e["range"]["startLine"] for e in calls], [2, 2])
+                self.assertEqual([e["fromSymbol"] for e in calls], ["caller", "caller"])
+
+    def test_saved_symbol_calls_require_a_current_graph(self):
+        self.add_file("method.ts", "class Local { read() { return 42; } }\n"
+                                   "export function outer() { const x = new Local(); return x.read(); }\n")
+        self.query("index", "--graph")
+        args = ("callees", ".", "--symbol", "outer")
+        self.assertIn("Local.read", self.run_cli(*args))
+        with self.rpc_session("--use-graph") as rpc:
+            def targets():
+                response = rpc("tools/call", name="callees", arguments=dict(symbol="outer"))["result"]
+                return [e.get("toSymbol") for e in response["structuredContent"]["data"]["edges"]
+                        if e["edgeKind"] == "CALLS"]
+            self.assertIn("Local.read", targets())
+            self.add_file("method.ts", "export function outer() { return 0; }\n")
+            self.assertEqual(targets(), [])
+            self.assertNotIn("Local.read", self.run_cli(*args))
+
+    def test_live_calls_without_graph(self):
+        self.add_file("inline.ts", "function inc(a: number) { return a + 1; }\n"
+                                   "export const add = () => 1 + inc(1);\n")
+        self.assertIn("add -> inc", self.run_cli("callees", ".", "--symbol", "add"))
+        self.assertIn("add -> inc", self.run_cli("callers", ".", "--symbol", "inc"))
+        self.assertIn("No resolved call sites", self.run_cli("callers", ".", "--symbol", "add"))
+
+    def test_graph_token_limit_preserves_snapshot(self):
+        self.query("index", "--graph")
+        graph = self.root / ".codex/cache/codexa-ic/@graph.ndjson"
+        original = graph.read_bytes()
+        for name, content, reason in [
+            ("big.ic", ";" * 524288 + " /* trailing comment */ ;", "524288 tokens"),
+            ("big.ts", ";" * 65537, "65536 tokens"),
+            ("big.ic", " " * 4194305, "4 MiB"),
+            ("big.ic", "foo\0bar", "NUL"),
+        ]:
+            with self.subTest(name=name, reason=reason):
+                self.add_file(name, content)
+                proc = subprocess.run([self.binary, "index", ".", "--graph"], cwd=self.root,
+                                      env=self.env, text=True, capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(name, proc.stderr)
+                self.assertIn(reason, proc.stderr)
+                self.assertEqual(graph.read_bytes(), original)
+                (self.root / name).unlink()
+
     def test_semantic_graph(self):
         self.add_file("src/main.ts", '''import { getToken as read } from "./token";
 import * as tokens from "./token";
@@ -1695,6 +1772,28 @@ for row in reversed(batch):
             self.assertEqual(data["files"], 8)
             self.assertEqual(data["imports"], 4)
         self.assertFalse((self.root / ".codex").exists())
+
+    def test_tracked_ignored_sources(self):
+        self.git("init", "-q")
+        self.add_file(".gitignore", "*\n")
+        self.git("add", "-f", ".gitignore", "src/token.ts")
+        self.git("config", "core.ignorecase", "true")
+        self.add_file("src/TOKEN.ts", "export const getToken = 0")
+        self.assertEqual(self.query("index")["files"], 1)
+        self.assertEqual(self.paths("search", "--query", "getToken"), ["src/token.ts"])
+        # Descend into src only for tracked files, even if the ignore
+        # pattern applies solely to the directory.
+        self.add_file(".gitignore", "src/\n")
+        with self.rpc_session() as rpc:
+            def matches():
+                result = rpc("tools/call", name="search", arguments=dict(
+                    query="getToken", responseFormat="detailed"))["result"]
+                return [row["path"] for row in result["structuredContent"]["data"]["results"]]
+            self.assertEqual(matches(), ["src/token.ts"])
+            self.git("add", "-f", "src/main.ts")
+            self.assertEqual(set(matches()), {"src/token.ts", "src/main.ts"})
+            self.git("rm", "--cached", "-q", "src/token.ts")
+            self.assertEqual(matches(), ["src/main.ts"])
 
     def test_exclusions(self):
         for f in (".git/file.ts", ".codex/cache/x.ts", "node_modules/x.ts", "dist/x.ts",

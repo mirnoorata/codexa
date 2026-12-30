@@ -350,10 +350,10 @@ dispatch_union(id: i32,t: i32,key: str,guard: i32,n: i32) -> i32 = {
   }
   0
 }
-@static let receiver_result, reassigned: i32[8193] = {0}
+@static let receiver_result, reassigned: i32[65537] = {0}
 // Assignment changes a binding. A property write changes the object shared
 // by existing aliases. Allocate identities only where the distinction matters.
-@static let receiver_object: i32[8193] = {0}
+@static let receiver_object: i32[65537] = {0}
 @static let changed_member: str[65552] = {""}
 @static let objects: i32[1] = {0}
 object_id(b: i32) -> i32 = {
@@ -515,7 +515,7 @@ dispatch_receiver(id: i32,i: i32,b: i32,key: str,n: i32) -> i32 = {
 
 // Keep external hooks in lexical scope without inventing a repository
 // module. An alias is valid only on a named runtime import from React.
-@static let react_current: i32[8193] = {0}
+@static let react_current: i32[65537] = {0}
 react_import(start: i32,end: i32,n: i32) -> void = {
   if (same(sx[start],"type")) { return }
   let open: i32 = same(sx[start+1],",") ? start+2 : start
