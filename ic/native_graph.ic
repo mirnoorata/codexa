@@ -18,10 +18,17 @@
 @static let graph_ids: str[262144] = {""}
 @static let graph_source: i32[1] = {0}
 
+// Keep the first failure. Publishing is all-or-nothing, even if a later
+// pass could still extract some of the symbols.
+@static let graph_problem, graph_path: str[1] = {""}
+graph_fail(reason: str) -> void = {
+  if (graph_failed[0] == 0) { graph_problem[0] = reason }
+  graph_failed[0] = 1
+}
 graph_copy(text: str) -> str = {
   let a: i32 = graph_used[0]
   let n: i32 = ic_str_len(text)
-  if (n > 8388608-a) { graph_failed[0] = 1; return "" }
+  if (n > 8388608-a) { graph_fail("exceeded the 8 MiB graph name and ID pool"); return "" }
   ic_copy_at(graph_pool,a,text)
   graph_used[0] += n
   part(ic_str_view(graph_pool,a+n),a,a+n)
@@ -57,7 +64,7 @@ graph_unique(key: str) -> i32 = {
     if (same(graph_ids[graph_seen[h]-1],key)) { return 0 }
     h = (h+1)%524288
   }
-  if (graph_rows[0] >= 262144) { graph_failed[0] = 1; return 0 }
+  if (graph_rows[0] >= 262144) { graph_fail("exceeded 262144 unique graph records"); return 0 }
   graph_touched[graph_rows[0]] = h
   graph_ids[graph_rows[0]] = graph_copy(key)
   graph_rows[0] += 1; graph_seen[h] = graph_rows[0]
@@ -69,7 +76,9 @@ graph_end() -> void = {
   let start: i32 = graph_mark[0]
   let n: i32 = written[0]-start
   graph_lines[0] += 1
-  if (graph_lines[0] > 262144 || overflow[0] || n <= 1 || n > 65536 || n > 134217728-graph_size[0]) { graph_failed[0] = 1 }
+  if (graph_lines[0] > 262144) { graph_fail("exceeded 262144 graph records") }
+  else if (overflow[0] || n <= 1 || n > 65536) { graph_fail("could not fit a graph record in 65536 bytes") }
+  else if (n > 134217728-graph_size[0]) { graph_fail("exceeded the 128 MiB graph size limit") }
   if (graph_failed[0] == 0) {
     ic_copy_at(facts_bytes,graph_size[0],part(output(),start,written[0]))
     graph_size[0] += n
@@ -231,7 +240,7 @@ graph_declare(id: i32,name: str,is_default: i32) -> void = {
 @static let graph_direct: i32[65537] = {0}
 graph_symbol(id: i32,name: str,qualified: str,kind: str,key: str,is_default: i32,scoped: i32) -> void = {
   if (graph_unique(key) == 0) { return }
-  if (graph_symbols[0] >= 65536) { graph_failed[0] = 1; return }
+  if (graph_symbols[0] >= 65536) { graph_fail("exceeded 65536 declarations in the graph"); return }
   graph_symbols[0] += 1
   let i: i32 = graph_symbols[0]
   factory_target[i] = 0; graph_result[i] = ""; callback_key[i] = ""; callback_type[i] = ""
@@ -499,6 +508,7 @@ graph_reset() -> void = {
   facts_files[0] = 0; facts_count[0] = 0; facts_edges[0] = 0; fact_pairs[0] = 0
   type_edges[0] = 0; factory_count[0] = 0; forward_n[0] = 0; signature_count[0] = 0
   for i in 0..4096 { signature_head[i] = 0; source_head[i] = 0 }
+  graph_problem[0] = ""; graph_path[0] = ""
   graph_failed[0] = 0; graph_used[0] = 0; graph_symbols[0] = 0; graph_edges[0] = 0
   for i in 0..graph_rows[0] { graph_seen[graph_touched[i]] = 0 }
   graph_rows[0] = 0; graph_size[0] = 0; graph_lines[0] = 0
@@ -524,7 +534,8 @@ graph_build() -> i32 = {
   put("{\"type\":\"RepoSnapshot\",\"source\":\"instacalc\",\"graphVersion\":2,\"workspace\":")
   quoted(state()); put(",\"repoRoot\":"); quoted(rpc_checkout()); graph_end()
   for id in 0..file_count[0] {
-    if (retained_end[id] < sizes[id] || sizes[id] < 0) { return 1 }
+    graph_path[0] = paths[id]
+    if (retained_end[id] < sizes[id] || sizes[id] < 0) { graph_fail("exceeded the 32 MiB retained source limit"); return 1 }
     graph_file_id[id] = graph_copy(graph_id("file",paths[id],"","","",-1))
     put("{\"type\":\"File\",\"source\":\"instacalc\",\"confidence\":\"derived\",\"id\":")
     quoted(graph_file_id[id]); put(",\"path\":"); quoted(paths[id]); put(",\"language\":"); quoted(graph_language(paths[id]))
@@ -542,7 +553,9 @@ graph_build() -> i32 = {
   }
   // Document links can point forward, so wait until every file has an ID.
   for id in 0..file_count[0] {
+    graph_path[0] = paths[id]
     if (graph_document(paths[id])) { graph_links(id) }
+    if (graph_failed[0]) { return 1 }
   }
   let saved: i32 = incomplete[0]
   incomplete[0] = 0
@@ -552,7 +565,9 @@ graph_build() -> i32 = {
       let lang: str = source_language(paths[id])
       if (same(lang,"typescript") == 0 && same(lang,"javascript") == 0 && same(lang,"python") == 0 && ends(paths[id],".ic") == 0) { continue }
       graph_enclosing[0] = 0; names_used[0] = 0; ev_n[0] = 0; overloads[0] = 0
+      graph_path[0] = paths[id]
       sem_file(id,id,"",1)
+      if (incomplete[0] && sem_steps[0] >= 1000000) { graph_fail("exceeded 1000000 analysis steps per file") }
       if (incomplete[0] || graph_failed[0]) { graph_failed[0] = 1; break }
     }
     if (graph_failed[0]) { break }
@@ -565,10 +580,11 @@ graph_publish(json: i32) -> i32 = {
   let rc: i32 = scan_state()
   if (rc) { return rc }
   if (graph_build()) { return 27 }
+  graph_path[0] = ""
   let n: i32 = graph_size[0]
   let body: str = ic_str_view(facts_bytes,n)
   let footer: str = graph_phrase("{\"checksum\":\"",digest(body),"\"}\n","")
-  if (n+ic_str_len(footer) > 134217728) { return 27 }
+  if (n+ic_str_len(footer) > 134217728) { graph_fail("exceeded the 128 MiB graph size limit"); return 27 }
   ic_copy_at(facts_bytes,n,footer)
   if (ic_area_publish(repo(),0,"@graph.ndjson",facts_bytes,n+ic_str_len(footer),1)) { return 15 }
   if (publish_index()) { return 15 }
@@ -584,6 +600,9 @@ graph_publish(json: i32) -> i32 = {
 }
 graph_load() -> i32 = {
   if (scan_state()) { return 1 }
+  graph_read()
+}
+graph_read() -> i32 = {
   let n: i32 = ic_area_read(repo(),0,"@graph.ndjson",facts_bytes,134217729)
   if (n < 82 || n > 134217728 || facts_bytes[n-1] != 10) { return 1 }
   let end: i32 = n-2

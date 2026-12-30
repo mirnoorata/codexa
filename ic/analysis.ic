@@ -55,7 +55,6 @@ sem_lex(n: i32,py: i32,check: i32) -> i32 = {
   let template: i32 = 0
   let expression: i32 = 0
   while (i < n) {
-    if (k >= 65540) { incomplete[0] = 1; break }
     let c: i32 = i32(source[i])
     if (template == 0 && (c == 10 || space(c))) {
       if (c == 10) { row += 1 }
@@ -105,6 +104,13 @@ sem_lex(n: i32,py: i32,check: i32) -> i32 = {
       } else if (ident(c) || c == '$') {
         while (i < n && (ident(i32(source[i])) || source[i] == '$')) { i += 1 }
       }
+    }
+    // Slots 0..3 are lookbehind guards. Count only emitted tokens,
+    // so trailing whitespace and comments do not trip the limit.
+    if (k >= 65540) {
+      incomplete[0] = 1
+      if (graph_phase[0]) { graph_fail("exceeded the limit of 65536 tokens per file") }
+      break
     }
     let opener: i32 = c == '(' || c == '{' || c == '['
     if (check == 0) {
@@ -201,7 +207,11 @@ sem_slot(s: str) -> i32 = {
   h
 }
 sem_bind(local: str,name: str,to: i32,start: i32,end: i32) -> void = {
-  if (bind_n[0] >= 8192) { incomplete[0] = 1; return }
+  if (bind_n[0] >= 8192) {
+    incomplete[0] = 1
+    if (graph_phase[0]) { graph_fail("exceeded the limit of 8192 bindings per file") }
+    return
+  }
   if (sem_word(local) == 0) { return }
   let h: i32 = sem_slot(local)
   bind_n[0] += 1
@@ -479,7 +489,7 @@ sem_declarations(id: i32,n: i32,py: i32,ic: i32,focus: str) -> void = {
       caller_at[arrow] = i
       // A default initializer runs on invocation, in the arrow's scope.
       if (graph_phase[0] == 2 && same(sx[arrow-3],")") && pair_at[arrow-3] > i) { caller_at[pair_at[arrow-3]] = i }
-      if (graph_phase[0] == 2 && same(sx[arrow],"{") == 0) {
+      if (same(sx[arrow],"{") == 0) {
         let stop: i32 = sem_arrow_end(arrow,n)
         for j in arrow..stop+1 { caller_at[j] = i }
       }
@@ -532,7 +542,21 @@ sem_declarations(id: i32,n: i32,py: i32,ic: i32,focus: str) -> void = {
     let body: i32 = close ? close+1 : i+1
     let last: i32 = close ? close : i
     if (exported_call) { last = close }
-    else if (py) {
+    else if (ic_fn) {
+      // IC functions can have an expression body after the return type.
+      // Stop at the end of that expression, not the next function's block.
+      while (body < n && sl[body] == sl[close] && same(sx[body],"=") == 0 && same(sx[body],"{") == 0) { body += 1 }
+      if (same(sx[body],"=")) { body += 1 }
+      if (body < n && same(sx[body],"{") && pair_at[body]) { last = pair_at[body] }
+      else if (body < n && same(sx[body-1],"=")) {
+        last = body
+        while (last < n) {
+          if (pair_at[last] > last) { last = pair_at[last] }
+          if (last+1 >= n || sl[last+1] != sl[last] || same(sx[last+1],";")) { break }
+          last += 1
+        }
+      }
+    } else if (py) {
       let indent: i32 = sa[start]
       while (indent > 0 && source[indent-1] != 10) { indent -= 1 }
       indent = sa[start]-indent
@@ -572,10 +596,10 @@ sem_declarations(id: i32,n: i32,py: i32,ic: i32,focus: str) -> void = {
       if (graph_phase[0] == 2) { member_heritage(i,body) }
       member_owner[body] = i; member_class[body] = same(prev,"class") ? 1 : 2
     }
-    if (fn && exported_call == 0 && close && last >= body && (py || same(sx[body],"{"))) {
+    if (fn && exported_call == 0 && close && last >= body && (py || ic_fn || same(sx[body],"{"))) {
       if (graph_phase[0] == 2 && py == 0 && ic == 0) { caller_at[open] = i }
       if (same(prev,"function") && bind_n[0] < 8192) { function_args[bind_n[0]] = open }
-      if (py) {
+      if (py || (ic_fn && same(sx[body],"{") == 0)) {
         for j in body..last+1 { caller_at[j] = i }
       } else { caller_at[body] = i }
       // Only top-level separators advance a parameter position. A comma
@@ -909,6 +933,7 @@ sem_file(id: i32,origin: i32,focus: str,outgoing: i32) -> void = {
   let len: i32 = sem_read(id)
   if (len < 0) { return }
   let n: i32 = sem_tokens(len,py)
+  if (graph_phase[0] && incomplete[0]) { graph_fail("could not parse balanced delimiters"); return }
   if (graph_phase[0] == 1 && graph_decorated[id]) {
     graph_decorated[id] = 0
     for j in 4..n { if (same(sx[j],"@")) { graph_decorated[id] = 1; break } }

@@ -84,7 +84,10 @@ native_version() -> str = { "0.21.1" } // x-release-please-version
 
 @static let cmd_arg: u8[4096] = {0}
 fail(code: i32) -> i32 = {
-  ic_eprint_s(problem(code))
+  if (code == 27 && ic_str_len(graph_path[0])) { ic_eprint_s(graph_path[0]); ic_eprint_s(": ") }
+  if (code == 27 && ic_str_len(graph_problem[0])) {
+    ic_eprint_s(graph_problem[0]); ic_eprint_s(". Native graph was not updated.")
+  } else { ic_eprint_s(problem(code)) }
   ic_eprint_s("\n")
   2
 }
@@ -121,7 +124,7 @@ main() -> i32 = {
     ic_print_s("  Optional network access: --semantic-provider openai or --typesafe sends source data\n")
     ic_print_s("  Optional LSP assist: explain --symbol NAME --lsp or serve --lsp\n")
     ic_print_s("  github-release publishes by default with GH_TOKEN or GITHUB_TOKEN. Preview with --dry-run.\n")
-    ic_print_s("Native preview. Graph relationships are file imports.\n")
+    ic_print_s("Native preview. File traversal follows imports. Use --symbol for call sites.\n")
     return 0
   }
   let index: i32 = help ? 2 : 1

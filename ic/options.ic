@@ -215,7 +215,8 @@ command_help(cmd: str,spec: str) -> i32 = {
       put("\n"); a = i+1
     }
   }
-  if (command_id(cmd) == 1) { put("Use --graph to save the native symbol and dependency graph for serve --use-graph.\n") }
+  if (mode == 1) { put("Use --graph to save the native graph for symbol calls and serve --use-graph.\n") }
+  if (mode == 6 || mode == 7) { put("Use --file for imports or --symbol for call sites, including calls in the same file.\n") }
   if (same(cmd,"serve")) { put("Use --use-graph for the saved IC graph or --use-facts for trusted Codexa facts. --read-session ID exposes one original session read-only.\n") }
   if (same(cmd,"verification-artifact")) { put("--file PATH imports a summary. --portable also saves the full Git-bound manifest for the original CLI.\n") }
   if (same(cmd,"review")) { put("Choose --base REF and a clean checkout. --mode observe|warn|fail --format text|json|github\n") }

@@ -95,7 +95,9 @@ fact_add(doc: i32) -> i32 = {
     let conf: str = prop(doc,"confidence")
     fact_kind[i] = fact_rank(prop(doc,"edgeKind"))*3+(same(conf,"authoritative") ? 0 : same(conf,"derived") ? 1 : 2)
     fact_to[i] = dest
+    // Edge rows use the two symbol key slots for their endpoint IDs.
     fact_key[i] = fact_string(doc,"toSymbolId")
+    fact_qualified[i] = fact_string(doc,"fromSymbolId")
     fact_order[facts_edges[0]] = i; facts_edges[0] += 1
   } else if (same(kind,"Symbol")) {
     if (path < 0) { return 1 }
@@ -106,8 +108,9 @@ fact_add(doc: i32) -> i32 = {
     let type_name: str = prop(doc,"kind")
     fact_public[i] = same(raw[field(doc,"exported")],"true") || same(type_name,"route") || same(type_name,"test") || same(type_name,"node")
   } else if (same(kind,"UsageSite")) {
+    if (path < 0) { return 1 }
     fact_kind[i] = -2; fact_key[i] = fact_string(doc,"targetSymbolId")
-    if (path >= 0 && ic_str_len(prop(doc,"id"))) {
+    if (ic_str_len(prop(doc,"id"))) {
       usage_name[i] = fact_string(doc,"name")
       usage_text[i] = fact_string(doc,"text")
     } else if (ic_str_len(fact_key[i]) == 0) { return 0 }
@@ -130,7 +133,7 @@ fact_add(doc: i32) -> i32 = {
 // Usage and import rows are disjoint from symbol rows. Use their free
 // link slots to index by target ID or destination file. Prepend in reverse
 // so limits, truncation and tie order agree with a scan of the source rows.
-@static let first_use: i32[4096] = {0}
+@static let first_use, first_symbol_id: i32[4096] = {0}
 @static let first_import: i32[65536] = {0}
 facts_index() -> void = {
   let j: i32 = facts_edges[0]
@@ -191,12 +194,17 @@ facts_decode(n: i32) -> i32 = {
     if (open_history() || same(head_oid(),ic_str_view(facts_head,40)) == 0 || dirty()) { return 1 }
   } else if (facts_files[0] != file_count[0]) { return 1 }
   ic_copy_at(facts_digest,0,state())
-  for k in 0..4096 { first_use[k] = 0 }
+  for k in 0..4096 { first_use[k] = 0; first_symbol_id[k] = 0 }
   for k in 0..file_count[0] { first_import[k] = 0 }
   let i: i32 = facts_count[0]
   while (i) {
     i -= 1
-    if (fact_kind[i] == -2) {
+    if (fact_kind[i] == -1) {
+      // Symbols have no adjacency links. Index their IDs in the unused
+      // incoming link so resolving a call never scans a whole file.
+      let h: i32 = sem_slot(fact_id[i])
+      fact_next_in[i] = first_symbol_id[h]; first_symbol_id[h] = i+1
+    } else if (fact_kind[i] == -2) {
       let h: i32 = sem_slot(fact_key[i])
       fact_next_symbol[i] = first_use[h]; first_use[h] = i+1
     } else if (fact_kind[i] == -3) {
@@ -300,6 +308,51 @@ fact_symbol(origin: i32,focus: str) -> i32 = {
     symbol = i
   }
   symbol
+}
+fact_call_name(file: i32,key: str) -> str = {
+  if (ic_str_len(key) != 18) { return "" }
+  let next: i32 = first_symbol_id[sem_slot(key)]
+  while (next) {
+    let j: i32 = next-1
+    if (fact_from[j] == file && same(fact_id[j],key)) {
+      let label: str = fact_qualified[j]
+      if (ic_str_len(label) > 2) { return part(label,1,ic_str_len(label)-1) }
+    }
+    next = fact_next_in[j]
+  }
+  ""
+}
+// A validated native graph can resolve receivers that the live file
+// walk cannot. Merge by call site, keeping live aliases and caller names.
+fact_calls(mode: i32,origin: i32,focus: str) -> void = {
+  let symbol: i32 = fact_symbol(origin,focus)
+  if (symbol < 0 || ic_str_len(fact_id[symbol]) != 18) { return }
+  let outgoing: i32 = mode == 7
+  let cursor: i32 = outgoing ? fact_out[origin] : fact_in[origin]
+  let saved: i32 = used[0]
+  ic_copy_at(saved_strings,0,ic_str_view(decoded,saved))
+  while (cursor) {
+    let i: i32 = cursor-1
+    cursor = outgoing ? fact_next_out[i] : fact_next_in[i]
+    if (fact_kind[i]/3 != 4 || same(outgoing ? fact_qualified[i] : fact_key[i],fact_id[symbol]) == 0) { continue }
+    let doc: i32 = store_doc(fact_body[i])
+    let span: i32 = field(doc,"range")
+    let start: i32 = integer(raw[field(span,"startByte")])
+    let end: i32 = integer(raw[field(span,"endByte")])
+    let line: i32 = integer(raw[field(span,"startLine")])
+    let last: i32 = integer(raw[field(span,"endLine")])
+    if (line < 1 || last < line || start < 0 || end <= start || end > sizes[fact_from[i]]) { continue }
+    let known: i32 = 0
+    for k in 1..ev_n[0]+1 {
+      if (ev_from[k] == fact_from[i] && ev_to[k] == fact_to[i] && ev_lo[k] == start && ev_hi[k] == end && same(ev_kind[k],"CALLS")) { known = 1; break }
+    }
+    if (known) { continue }
+    if (ev_n[0] >= 512) { incomplete[0] = 1; break }
+    let name: str = outgoing ? fact_call_name(fact_to[i],fact_key[i]) : fact_call_name(fact_from[i],fact_qualified[i])
+    if (outgoing && ic_str_len(name) == 0) { continue }
+    sem_record(fact_from[i],fact_to[i],"CALLS",start,end,line,last,outgoing ? focus : name,outgoing ? name : focus)
+  }
+  ic_copy_at(decoded,0,ic_str_view(saved_strings,saved)); used[0] = saved
 }
 // Detailed native symbol projections are safe when the compiler graph can
 // identify the imported binding without an alias or namespace indirection.

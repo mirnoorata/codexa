@@ -114,6 +114,23 @@ query_heading(cmd: str,n: i32,mode: i32,search: i32,focused: i32,sentence: i32,o
   if (skipped[0]) { put(" | skipped "); num(skipped[0]) }
   put("\n")
 }
+// File traversal deliberately excludes its origin. Render call sites
+// separately so two calls on the same line remain distinct.
+query_matches(mode: i32,symbol: i32,count: i32,limit: i32) -> void = {
+  if (symbol && (mode == 6 || mode == 7)) {
+    let shown: i32 = 0
+    for k in 1..ev_n[0]+1 {
+      if (same(ev_kind[k],"CALLS") == 0) { continue }
+      if (shown == limit) { put("More call sites available. Increase the limit.\n"); return }
+      put("CALLS  "); put(paths[ev_from[k]]); put(":"); num(ev_line[k]); put("  ")
+      if (ic_str_len(ev_caller[k])) { put(ev_caller[k]); put(" -> ") }
+      put(ev_target[k]); put("\n")
+      shown += 1
+    }
+    if (incomplete[0]) { put("Partial semantic evidence. Inspect the source for additional calls.\n") }
+    else if (shown == 0) { put("No resolved call sites.\n") }
+  } else if (count == 0 && mode > 2) { put("No matches.\n") }
+}
 run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,snippets: i32) -> i32 = {
   lane_active[0] = 0
   let previous_response: i32 = response_size[0]
@@ -151,8 +168,11 @@ run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,sn
     if (status) { return status }
   }
   qualified_request[0] = mode == 11 && symbol && ic_byte_index(pattern_at(0),46,0) > 0
-  if (qualified_request[0] && serving[0] == 0) { rpc_root_len[0] = ic_absolute(repo(),rpc_root) }
-  let inventory: i32 = (qualified_request[0] || (serving[0] && (response_format[0] == 2 || view_size[0] || (mode >= 6 && facts_files[0] && graph_source[0] != 3)))) && capture[0] < 2 && mode != 2 && task_overlay[0] == 0 && provider == 0
+  // A standalone symbol query can validate a saved graph against the
+  // same inventory it already scans. No second source read is needed.
+  let saved_calls: i32 = serving[0] == 0 && symbol && (mode == 6 || mode == 7) && ic_area_read(repo(),0,"@index",saved_hash,65) == 64
+  if ((qualified_request[0] || saved_calls) && serving[0] == 0) { rpc_root_len[0] = ic_absolute(repo(),rpc_root) }
+  let inventory: i32 = (saved_calls || qualified_request[0] || (serving[0] && (response_format[0] == 2 || view_size[0] || (mode >= 6 && facts_files[0] && graph_source[0] != 3)))) && capture[0] < 2 && mode != 2 && task_overlay[0] == 0 && provider == 0
   let n: i32 = list_sources(mode != 2)
   if (n < 0) { return 3 }
   if (task_overlay[0]) {
@@ -362,7 +382,9 @@ run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,sn
   if (inventory && (mode == 3 || mode == 4) && graph_source[0] == 1 && facts_files[0] == n && facts_current()) {
     facts_live[0] = 1
   }
-  if (inventory && mode >= 3 && mode != 4 && mode != 5 && scip == 0 && graph_available()) {
+  if (saved_calls && inventory && scip == 0 && skipped[0] == 0 && same(ic_str_view(saved_hash,64),state())) {
+    if (graph_read() == 0) { facts_live[0] = 1 }
+  } else if (inventory && mode >= 3 && mode != 4 && mode != 5 && scip == 0 && graph_available()) {
     facts_live[0] = 1
     // The lexical search cannot see Owner.method as a declaration.
     // Consult only a verified graph and reject conflicting owner paths.
@@ -477,6 +499,9 @@ run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,sn
       risk_collect[0] = report_risks
       risk_count[0] = 0; risk_total[0] = 0; risk_sum[0] = 0; risk_available[0] = 0
       sem_analyze(mode,origin,symbol ? pattern_at(0) : "")
+      if (symbol && (mode == 6 || mode == 7) && facts_live[0] && graph_source[0] != 1) {
+        fact_calls(mode,origin,pattern_at(0))
+      }
       for j in 1..(scip_matches[0]+1) { seen_usage[scip_origins[j]] = 1 }
     }
     let forward: i32 = (mode == 7 || mode == 10) ? 1 : 0
@@ -517,7 +542,7 @@ run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,sn
     let mark: i32 = written[0]
     query_heading(cmd,n,mode,search,focused,sentence,origin,symbol)
     for i in 0..count { emit_file(ranked[i],i,0,mode,snippets) }
-    if (count == 0 && mode > 2) { put("No matches.\n") }
+    query_matches(mode,symbol,count,limit)
     if (mode != 10 && match_count[0] > count) {
       put("Showing "); num(count); put(" of "); num(match_count[0]); put(" matches. Increase the limit for more.\n")
     }
@@ -525,7 +550,7 @@ run_query(cmd: str,q: str,target: str,to: str,limit: i32,depth: i32,json: i32,sn
   }
   for i in 0..count { emit_file(ranked[i],i,json,mode,snippets) }
   if (json) { put("]") }
-  else if (count == 0 && mode > 2) { put("No matches.\n") }
+  else { query_matches(mode,symbol,count,limit) }
   if (mode == 10) { match_count[0] = count }
   if (json && serving[0] && mode == 8) {
     put(",\"depth\":"); num(depth)
