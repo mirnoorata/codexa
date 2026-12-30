@@ -43,7 +43,7 @@ prompt_method_name(task: str) -> str = {
 @static let prompt_dependency: i32[257] = {0}
 // Collect only locations in the existing scan. Never keep source slices.
 @static let prompt_column: i32[1028] = {0}
-@static let prompt_call_file, prompt_call_line: i32[4112] = {0}
+@static let prompt_use_file, prompt_use_line, prompt_use_reference: i32[4112] = {0}
 // Four slots per candidate: declaration, implementation, source use, test use.
 @static let prompt_source, prompt_line, prompt_priority, prompt_reference, prompt_indirect: i32[1028] = {0}
 prompt_declaration(t: i32,name: str) -> void = {
@@ -135,9 +135,10 @@ prompt_usage(id: i32,t: i32,a: i32,b: i32,kind: str) -> void = {
   }
   // Keep evidence even if the top-ranked use is in the declaration file.
   if (implementation || indirect || lane == k*4+3 || id != graph_owner[t]) { prompt_dependency[k] = 1 }
-  if ((prompt_signature[0] || prompt_change_name[0]) && implementation == 0 && reference == 0 && prompt_uses[k] < 16) {
+  if ((prompt_signature[0] || prompt_change_name[0]) && implementation == 0 && prompt_uses[k] < 16) {
     let slot: i32 = k*16+prompt_uses[k]
-    prompt_call_file[slot] = id; prompt_call_line[slot] = sl[a]
+    prompt_use_file[slot] = id; prompt_use_line[slot] = sl[a]
+    prompt_use_reference[slot] = reference
   }
   prompt_uses[k] += 1
   if (score <= prompt_priority[lane]) { return }
@@ -145,14 +146,23 @@ prompt_usage(id: i32,t: i32,a: i32,b: i32,kind: str) -> void = {
   prompt_column[lane] = prompt_change_name[0] && implementation == 0 ? prompt_rename_column(a,b,reference) : 0
   prompt_reference[lane] = reference; prompt_indirect[lane] = indirect
 }
-// Only a specific signature edit warrants asking for a caller. A scan
-// limit or an unresolved receiver alone cannot establish ambiguity.
-prompt_clarify(confirmed: i32) -> void = {
-  if (prompt_signature[0] == 0 || prompt_pin[0] >= 0 || ic_clock_ns() > prompt_deadline[0] || auto_current() == 0) { return }
+// A file alone cannot disambiguate overloads declared together.
+prompt_clarify(confirmed: i32,same_file: i32) -> void = {
+  let owner: i32 = ic_str_len(prompt_receiver[0]) == 0
+  if (prompt_signature[0] == 0 || ic_clock_ns() > prompt_deadline[0] || auto_current() == 0) { return }
+  if (prompt_pin[0] >= 0 && (owner == 0 || same_file == 0)) { return }
   reset_output()
   put("{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"")
-  put(confirmed ? "Codexa found multiple declarations for this call." : "Codexa could not isolate this call.")
-  put(" Ask which caller file to use before changing the signature.\"}}\n")
+  if (owner && same_file) {
+    put("Codexa found multiple declarations in one file. Confirm the exact signature before editing.")
+  } else if (owner) {
+    put(confirmed ? "Codexa found multiple declarations." : "Codexa could not isolate this declaration.")
+    put(" Confirm the declaration file before changing the signature.")
+  } else {
+    put(confirmed ? "Codexa found multiple declarations for this call." : "Codexa could not isolate this call.")
+    put(" Ask which caller file to use before changing the signature.")
+  }
+  put("\"}}\n")
   ic_write_stdout(result,written[0])
 }
 // Present alternatives only when each file can disambiguate a follow-up.
@@ -168,10 +178,10 @@ prompt_choices() -> void = {
     bytes += ic_str_len(paths[id])
     if (count == 3 || bytes > 360 || prompt_line[k*4] < 1 || prompt_path(paths[id]) == 0 ||
         (prompt_resolved[id] > 0 && prompt_resolved[id] != k)) {
-      prompt_clarify(1); return
+      prompt_clarify(1,0); return
     }
     for j in 0..count {
-      if (prompt_source[ids[j]*4] == id) { prompt_clarify(1); return }
+      if (prompt_source[ids[j]*4] == id) { prompt_clarify(1,1); return }
     }
     ids[count] = k; count += 1
   }
@@ -189,25 +199,25 @@ prompt_choices() -> void = {
   put(" Confirm which file before editing.\"}}\n")
   ic_write_stdout(result,written[0])
 }
-// Group additional invocations under paths already shown. The first
+// Group additional calls and references under paths already shown. The first
 // location in each lane stays the most relevant one, even for callbacks.
-prompt_other_calls(k: i32,lane: i32,append: i32) -> i32 = {
+prompt_other_uses(k: i32,lane: i32,append: i32,reference: i32) -> i32 = {
   let id: i32 = prompt_source[lane]
   let base: i32 = k*4
   for j in base..lane { if (prompt_line[j] && prompt_source[j] == id) { return 0 } }
   let count: i32 = 0
   for i in k*16..k*16+16 {
-    let line: i32 = prompt_call_line[i]
-    if (line == 0 || prompt_call_file[i] != id) { continue }
+    let line: i32 = prompt_use_line[i]
+    if (line == 0 || prompt_use_file[i] != id || prompt_use_reference[i] != reference) { continue }
     let duplicate: i32 = 0
     for j in base+2..base+4 {
-      if (prompt_source[j] == id && prompt_line[j] == line) { duplicate = 1 }
+      if (prompt_source[j] == id && prompt_line[j] == line && prompt_reference[j] == reference) { duplicate = 1 }
     }
     for j in k*16..i {
-      if (prompt_call_file[j] == id && prompt_call_line[j] == line) { duplicate = 1 }
+      if (prompt_use_file[j] == id && prompt_use_line[j] == line && prompt_use_reference[j] == reference) { duplicate = 1 }
     }
     if (duplicate) { continue }
-    put((append || count) ? "," : " Calls "); num(line)
+    put((append || count) ? "," : (reference ? " References " : " Calls ")); num(line)
     count += 1
   }
   if (count && append == 0) { put(".") }
@@ -218,17 +228,18 @@ prompt_method_result(deep: i32) -> i32 = {
   for k in 1..prompt_count[0]+1 {
     if (prompt_matched[k] == 0 || prompt_in_file[k] == 0) { continue }
     if (target) {
-      if (ic_str_len(prompt_receiver[0])) { prompt_choices() }
+      if (prompt_source[target*4] == prompt_source[k*4]) { prompt_clarify(1,1); return 0 }
+      prompt_choices()
       return 0
     }
     target = k
   }
-  if (prompt_limited[0]) { prompt_clarify(0); return 0 }
+  if (prompt_limited[0]) { prompt_clarify(0,0); return 0 }
   // A second caller behind an unsupported import can conceal a conflict.
   // Never recommend the one declaration that happened to resolve.
   if (target && prompt_pin[0] < 0 && ic_str_len(prompt_receiver[0])) {
     for id in 0..file_count[0] {
-      if (prompt_resolved[id] < 0) { prompt_clarify(0); return 0 }
+      if (prompt_resolved[id] < 0) { prompt_clarify(0,0); return 0 }
     }
   }
   let base: i32 = target*4
@@ -267,19 +278,21 @@ prompt_method_result(deep: i32) -> i32 = {
     // declaration line or imply the whole list is an indirect call.
     let column: i32 = j == 0 && local ? prompt_column[caller] : prompt_column[lane]
     let append: i32 = column == 0 && ((j == 0 && local) || (j >= 2 && prompt_indirect[lane] == 0 && prompt_reference[lane] == 0))
-    if (extra && append) { shown += prompt_other_calls(target,lane,1) }
+    if (extra && append) { shown += prompt_other_uses(target,lane,1,0) }
     put(j == 3 ? " (not run)." : ".")
     if (column) { put(" Repeated name. Member at byte column "); num(column); put(".") }
     if (prompt_indirect[lane]) { put(" Indirect call.") }
-    if (extra && append == 0) { shown += prompt_other_calls(target,lane,0) }
+    if (extra && append == 0) { shown += prompt_other_uses(target,lane,0,0) }
+    if (extra && prompt_change_name[0]) { shown += prompt_other_uses(target,lane,0,1) }
     locations += 1
     if (j) { shown += 1 }
   }
   if (deep && prompt_uses[target] > shown) { put(" More uses found.") }
   if (migration && shown) {
     put(" Batch initial inspection into one tool call. Search source and tests once for the exact member")
-    if (prompt_change_name[0]) { put(" and rename destination") }
-    put(". Reuse hits. Check only unresolved gaps.")
+    if (prompt_change_name[0]) {
+      put(" and rename destination. Verify the declaration and uses share the new name.")
+    } else { put(". Reuse hits. Check only unresolved gaps.") }
   }
   put("\"}}\n")
   ic_write_stdout(result,written[0])
@@ -408,13 +421,13 @@ prompt_focus(n: i32,overflow: i32) -> i32 = {
     prompt_role[id] = 3
     bytes += sizes[id]
     if (count == 48 || bytes > 262144) {
-      if (count) { prompt_clarify(0) }
+      if (count) { prompt_clarify(0,0) }
       return 0
     }
     queue[count] = id; count += 1
   }
   if (count == 0) {
-    if (prompt_limited[0]) { prompt_clarify(0) }
+    if (prompt_limited[0]) { prompt_clarify(0,0) }
     return 0
   }
   let cursor: i32 = 0

@@ -273,8 +273,11 @@ stricter threshold for unsolicited context.
   Repeat the request with a path, for example
   `Change the signature of client.send() in src/cart.ts`. Codexa checks
   the path against the declaration, an implementation or a resolved use.
-  If the choices cannot be distinguished by file or the list is too
-  large, the hook can ask for a caller file without suggesting a target.
+  If the list is too large, the hook asks for a caller file for an
+  instance such as `client.send()`, or a declaration file for an owner
+  such as `Channel.send`. If several declarations of `Channel.send`
+  share a file, it asks which signature to change. It never picks
+  an overload for you.
 * The hook skips generated files and analyzes at most 48 candidate files
   totaling 256 KiB. When a common method name attracts too many matches,
   Codexa prioritizes files that use the named receiver and their imports.
@@ -288,14 +291,18 @@ stricter threshold for unsolicited context.
   in the same file. For owner-qualified edits, “Calls 12,18” points to
   calls in the declaration file. For signature changes and renames, “Likely caller
   view.ts:12,18” groups calls in one file. An indirect call keeps its own
-  label. Codexa checks the first 16 uses for extra lines. “More uses
+  label. For renames, “References 4,8,9” identifies additional member
+  accesses such as saved callbacks and test overrides in the same file.
+  Signature changes point to callback invocations instead.
+  Codexa checks the first 16 uses for extra lines. “More uses
   found” means some evidence was omitted.
 * When a rename or signature change has related sites, the hook suggests
   one initial search of source and tests for the exact member and,
   for renames, the proposed name. This also checks for name conflicts.
   Reuse those matches and check unresolved callers, aliases and tests.
-  For a rename, if an earlier token on the line has the same name, the
-  hook can mark the member access with a one-based UTF-8 byte column.
+  For a rename, verify the declaration and its uses share the new name.
+  If an earlier token on the line has the same name, the rename hook
+  can mark the member access with a one-based UTF-8 byte column.
   This helps distinguish a wrapper key from the method it calls.
   The hook does not intercept searches or suppress later verification.
   File names can be sensitive. No snippets, command suggestions,
